@@ -10,7 +10,8 @@ use axum::{
 };
 
 use crate::{
-    Error, Result, accounts, app::App, backup, browse, db::Db, jobs, listen, scan, services, web,
+    Error, Result, accounts, app::App, backup, browse, db::Db, import, jobs, listen, scan,
+    services, web,
 };
 
 /// `hosts` are the domain names that the server is reached by, if any.
@@ -37,6 +38,7 @@ fn api(app: &App) -> Router<App> {
         .merge(accounts::admin_routes())
         .merge(backup::admin_routes())
         .merge(browse::admin_routes())
+        .merge(import::admin_routes())
         .merge(jobs::admin_routes())
         .merge(scan::admin_routes())
         .merge(services::admin_routes())

@@ -13,6 +13,11 @@ pub const MAX_PAGE: u32 = 200;
 /// Of a letter to start from. The rest of it is not read.
 const MAX_FROM: usize = 32;
 
+/// The extensions of the files that are sound. Nothing else is ever sent from
+/// the folder of a library.
+pub const AUDIO: [&str; 12] =
+    ["mp3", "m4b", "m4a", "mp4", "aac", "flac", "ogg", "oga", "opus", "wav", "aif", "aiff"];
+
 /// What `Item::read` expects at the start of a row. A list may select more
 /// columns after these: the first one is number `Item::COLUMNS`.
 macro_rules! item_columns {
