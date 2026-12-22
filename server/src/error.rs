@@ -26,6 +26,10 @@ pub enum Error {
     Conflict(&'static str),
     #[error("unknown host name: declare it in CHAPITON_HOSTS")]
     UnknownHost,
+    /// Another program refused, or did not answer. The client reads this text:
+    /// no key and no address in it.
+    #[error("{0}")]
+    Service(String),
     #[error("database: {0}")]
     Database(#[from] rusqlite::Error),
     #[error("the database was written by a newer version ({found}, this one knows {known})")]
@@ -39,6 +43,23 @@ pub enum Error {
     Interrupted,
 }
 
+/// The address may hold a key, so it is taken off.
+impl From<reqwest::Error> for Error {
+    fn from(error: reqwest::Error) -> Self {
+        let what = if error.is_timeout() {
+            "it did not answer in time"
+        } else if error.is_connect() {
+            "no connection"
+        } else if error.is_decode() {
+            "the answer is not the expected one"
+        } else {
+            "the call failed"
+        };
+        tracing::warn!(error = %error.without_url(), "call to another program");
+        Self::Service(what.to_owned())
+    }
+}
+
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let status = match self {
@@ -48,10 +69,11 @@ impl IntoResponse for Error {
             Self::TooManyTries => StatusCode::TOO_MANY_REQUESTS,
             Self::Forbidden | Self::UnknownHost => StatusCode::FORBIDDEN,
             Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Service(_) => StatusCode::BAD_GATEWAY,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         // The cause of a server error goes to the log, never to the client.
-        let message = if status.is_server_error() {
+        let message = if status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(error = %self, "request failed");
             "internal error".to_owned()
         } else {

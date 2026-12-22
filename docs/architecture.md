@@ -74,8 +74,9 @@ library, and that a small home machine does not notice.
 - **Audio files.** Write a new file next to the old one, check it (duration, chapters), then replace the old one by a
   rename. Do not start ffmpeg to change a tag.
 - **Requests and library share the database.** Whether a book is already there is one query, made before any search.
-- **Existing apps.** The Audiobookshelf mobile apps should work with this server. Their API lives beside ours, in its own
-  module, and is written from what a running server answers. Ours is under `/api/v1`.
+- **Moving in from Audiobookshelf.** One module reads the answers of a running server and writes people and positions
+  here. There is no API compatible with its apps.
+- **Other programs.** `services/` has one file for each program that the server talks to, and one shared HTTP client.
 
 ## Why Rust and Svelte
 
