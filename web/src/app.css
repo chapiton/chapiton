@@ -1,0 +1,24 @@
+:root {
+	color-scheme: light dark;
+	--ground: light-dark(#faf7f2, #16141f);
+	--ink: light-dark(#231f30, #ece8f4);
+	--quiet: light-dark(#625c72, #a9a2bb);
+	--line: light-dark(#e2dbd0, #2e2a3d);
+	--ember: light-dark(#a34f00, #f4a340);
+	font: 1rem/1.5 system-ui, sans-serif;
+	background: var(--ground);
+	color: var(--ink);
+}
+
+body {
+	margin: 0;
+}
+
+a {
+	color: var(--ember);
+}
+
+:focus-visible {
+	outline: 2px solid var(--ember);
+	outline-offset: 2px;
+}

@@ -1,0 +1,9 @@
+**
+!Cargo.toml
+!Cargo.lock
+!server
+!bench
+!web
+web/node_modules
+web/.svelte-kit
+web/build

@@ -1,0 +1,8 @@
+/target
+/data
+node_modules
+/web/.svelte-kit
+/web/build
+.DS_Store
+.idea
+.env

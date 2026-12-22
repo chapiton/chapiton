@@ -1,0 +1,41 @@
+# Design rules
+
+One process, one SQLite file, one container. The goal is a server that stays in the tens of megabytes with a large
+library, and that a small home machine does not notice.
+
+## Memory
+
+- **Never load a whole library, or a whole object with everything attached to it.** Every list has pages of 200 rows at
+  most, and lists do not read descriptions, files or chapters.
+- **Continue after the last row** (`where (sort_title, id) > (?, ?)`) instead of skipping rows with `offset`, which reads
+  everything it skips.
+- **Every list has an index, and a test checks the query plan.** While choosing the language, one query corrected this way
+  went from 57 ms to 0.6 ms on 10,000 books. No change of language gave as much.
+- `bench/` runs the release binary on 10,000 books with 16 clients. CI refuses a change that goes over the budget. To
+  raise the limit, say why in the commit.
+
+## Reliability
+
+- **One writer.** Every write goes through one thread, in a transaction. There is no "database is locked".
+- **A panic fails one request, not the server.** Panics unwind, the write is rolled back, the reader returns to its pool.
+- **No HTTP answer hides an error.** An unknown API path is a 404 in JSON, never the web page.
+
+## Rules for what comes next
+
+- **Scan.** Compare path, size and date first. Open a file only if one of them changed. Inodes may help to recognise a
+  renamed file, but they are not stable on network shares and never decide alone.
+- **Background jobs.** The queue is in the database and survives a restart. Every job has a time limit and a number of
+  tries. One limit for the whole server covers the heavy ones (ffmpeg, hashing, copies).
+- **Audio files.** Write a new file next to the old one, check it (duration, chapters), then replace the old one by a
+  rename. Do not start ffmpeg to change a tag.
+- **Requests and library share the database.** Whether a book is already there is one query, made before any search.
+- **Existing apps.** The Audiobookshelf mobile apps should work with this server. Their API lives beside ours, in its own
+  module, and is written from what a running server answers. Ours is under `/api/v1`.
+
+## Why Rust and Svelte
+
+The same small server was written in five languages, on the same database. Highest memory under load: Rust 22 MB, Bun 49,
+Go 50, C# 126, Elixir 317 (measured before the query above was corrected). Only Rust and Go had been tuned for it. Rust
+also has maintained libraries for the two parts that would be long to write, Socket.IO and audio tags.
+
+The page is built to static files that the binary embeds, already compressed: nothing runs for it on the server.
