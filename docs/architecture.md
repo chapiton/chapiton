@@ -21,6 +21,22 @@ library, and that a small home machine does not notice.
 - **Unknown domain names are refused**, so that another site cannot read the API through the browser of a user.
 - **No HTTP answer hides an error.** An unknown API path is a 404 in JSON, never the web page.
 
+## Accounts
+
+- **An address is closed until someone opens it.** Routes go in `routes` or `admin_routes` of their module, and both need
+  a session. A test reads the addresses in the code and tries each one without an account.
+- The first administrator proves that they can read the log of the server, where the setup code is.
+- The page gets a cookie that no script can read. The apps get a token. The database only has its hash.
+- Hashing a password takes 7 MiB, so one at a time.
+
+## One place for each thing
+
+- `metadata.rs` is the only code that writes what a book is. The lists, series, people and search follow from it. What a
+  person corrected wins over what a scan finds.
+- `text.rs` gives the three forms of a text: `fold` to search, `sort_key` to sort, `key` to compare.
+- `jobs.rs` runs all the work that goes on without a client. No module starts a loop of its own.
+- Dates are in milliseconds since 1970, positions and durations in milliseconds.
+
 ## Rules for what comes next
 
 - **Scan.** Compare path, size and date first. Open a file only if one of them changed. Inodes may help to recognise a

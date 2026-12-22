@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use chapiton::{config::Config, db::Db, http};
+use chapiton::{accounts, app::App, config::Config, db::Db, http};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
@@ -20,7 +20,8 @@ fn main() -> ExitCode {
             println!("chapiton {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Some(_) => Err("usage: chapiton [healthcheck | --version]".into()),
+        Some("reset-password") => reset_password(std::env::args().nth(2)),
+        Some(_) => Err("usage: chapiton [healthcheck | reset-password NAME | --version]".into()),
     };
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
@@ -56,13 +57,17 @@ fn serve() -> Outcome {
 
 async fn run(config: Config) -> Result<std::thread::JoinHandle<()>, Box<dyn std::error::Error>> {
     let (db, writer) = Db::open(&config.data_dir.join("chapiton.db"))?;
+    let app = App::new(db, &config.data_dir);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(address = %listener.local_addr()?, "listening");
+    if let Some(code) = accounts::prepare_setup(&app).await? {
+        tracing::info!("no account yet: open the page and enter this code: {code}");
+    }
 
     let (stopping, stopped) = tokio::sync::oneshot::channel();
     let mut terminate = signal(SignalKind::terminate())?;
     let server =
-        axum::serve(listener, http::router(db, config.hosts)).with_graceful_shutdown(async move {
+        axum::serve(listener, http::router(app, config.hosts)).with_graceful_shutdown(async move {
             tokio::select! {
                 _ = terminate.recv() => {}
                 _ = tokio::signal::ctrl_c() => {}
@@ -81,6 +86,20 @@ async fn run(config: Config) -> Result<std::thread::JoinHandle<()>, Box<dyn std:
         () = deadline => tracing::warn!("closing the connections that are still open"),
     }
     Ok(writer)
+}
+
+/// For an administrator who lost their password. The server may be running.
+fn reset_password(name: Option<String>) -> Outcome {
+    let name = name.ok_or("usage: chapiton reset-password NAME")?;
+    let path = Config::from_env()?.data_dir.join("chapiton.db");
+    if !path.exists() {
+        return Err(format!("there is no database at {}", path.display()).into());
+    }
+    let mut connection = Db::connect(&path)?;
+    let password = accounts::reset_password(&mut connection, &name)
+        .map_err(|error| format!("{name}: {error}"))?;
+    println!("New password of {name}: {password}");
+    Ok(())
 }
 
 /// Asks the running server, for container images that have no HTTP client.

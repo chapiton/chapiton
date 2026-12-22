@@ -17,7 +17,7 @@ People who get lost easily must be able to use Chapiton alone. This rule wins ov
 
 ## 1. Server
 
-1. **Accounts**, before anything can be exposed: administrator and listener.
+1. **Accounts**, before anything can be exposed: administrator and listener. *Done.*
 2. **Folder scan**: tags, chapters, covers, series, several files per book. Volume 2 comes before volume 10.
 3. **Listening**: streaming that can start anywhere, a position that is never lost and is the same on every device.
 4. **Search**, series, authors, and lists such as in progress and finished.
@@ -25,6 +25,10 @@ People who get lost easily must be able to use Chapiton alone. This rule wins ov
    again.
 6. **Moving in and staying safe**: import positions from Audiobookshelf, back up and restore the database.
 7. **Audiobookshelf apps** work with this server until ours exist.
+8. Later: **photos of authors and narrators**. The database has a place for them (`person.photo`).
+
+It must be easy to install: one container, one folder of books, and everything else chosen in the page. Nothing is set
+in a file that can be found by itself or tested with a button.
 
 [Problems to avoid](lessons.md) says what each step must not get wrong. The memory budget applies to all of them.
 

@@ -13,6 +13,17 @@ pub enum Error {
     NotFound,
     #[error("{0}")]
     BadRequest(&'static str),
+    /// No session, or a session that ended.
+    #[error("sign in first")]
+    Unauthorized,
+    #[error("wrong name or password")]
+    WrongPassword,
+    #[error("too many tries: wait a moment")]
+    TooManyTries,
+    #[error("not allowed")]
+    Forbidden,
+    #[error("{0}")]
+    Conflict(&'static str),
     #[error("unknown host name: declare it in CHAPITON_HOSTS")]
     UnknownHost,
     #[error("database: {0}")]
@@ -21,6 +32,8 @@ pub enum Error {
     NewerDatabase { found: u32, known: u32 },
     #[error("i/o: {0}")]
     Io(#[from] std::io::Error),
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
     /// The database closure panicked, or the database is shutting down.
     #[error("the database operation did not finish")]
     Interrupted,
@@ -31,7 +44,10 @@ impl IntoResponse for Error {
         let status = match self {
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
-            Self::UnknownHost => StatusCode::FORBIDDEN,
+            Self::Unauthorized | Self::WrongPassword => StatusCode::UNAUTHORIZED,
+            Self::TooManyTries => StatusCode::TOO_MANY_REQUESTS,
+            Self::Forbidden | Self::UnknownHost => StatusCode::FORBIDDEN,
+            Self::Conflict(_) => StatusCode::CONFLICT,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         // The cause of a server error goes to the log, never to the client.

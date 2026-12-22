@@ -11,18 +11,19 @@ use axum::{
 use serde::Deserialize;
 
 use crate::{
-    Error, Result,
+    Error, Result, accounts,
+    app::App,
+    backup, browse,
     catalog::{self, Library, Page, Sort},
     db::Db,
-    web,
+    jobs, listen, scan, web,
 };
 
 /// `hosts` are the domain names that the server is reached by, if any.
-pub fn router(db: Db, hosts: Vec<String>) -> Router {
+pub fn router(app: App, hosts: Vec<String>) -> Router {
     let not_found = || any(async || Error::NotFound);
     Router::new()
-        .route("/api/v1/libraries", get(libraries))
-        .route("/api/v1/libraries/{id}/items", get(items))
+        .nest("/api/v1", api(&app))
         // An unknown API path is an error, never the web page.
         .route("/api", not_found())
         .route("/api/", not_found())
@@ -32,7 +33,29 @@ pub fn router(db: Db, hosts: Vec<String>) -> Router {
         // Outside of the check: monitoring tools call it by a container name,
         // and it reveals nothing.
         .route("/healthcheck", get(healthcheck))
-        .with_state(db)
+        .with_state(app)
+}
+
+/// A new address is closed by default: it goes in the routes of its module, and
+/// those need an account.
+fn api(app: &App) -> Router<App> {
+    let admin = Router::new()
+        .merge(accounts::admin_routes())
+        .merge(backup::admin_routes())
+        .merge(browse::admin_routes())
+        .merge(jobs::admin_routes())
+        .merge(scan::admin_routes())
+        .route_layer(middleware::from_fn(accounts::require_admin));
+    Router::new()
+        .route("/libraries", get(libraries))
+        .route("/libraries/{id}/items", get(items))
+        .merge(accounts::routes())
+        .merge(browse::routes())
+        .merge(listen::routes())
+        .merge(scan::routes())
+        .merge(admin)
+        .route_layer(middleware::from_fn_with_state(app.clone(), accounts::require_user))
+        .merge(accounts::public_routes())
 }
 
 /// Refuses the domain names that nobody declared.

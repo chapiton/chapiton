@@ -12,8 +12,8 @@ A self-hosted audiobook server and request manager, in one small binary.
 database, while using as little memory as possible. It is written in Rust, not in Python.
 
 > [!WARNING]
-> This is the very beginning. The server lists libraries and books, and nothing can add any yet. There are **no user
-> accounts**: do not expose it to the internet.
+> This is the very beginning, and the page cannot sign in yet: only the API can be used. Do not expose it to the
+> internet.
 
 ## Build and run
 
@@ -37,7 +37,11 @@ docker run -p 127.0.0.1:7733:7733 -v chapiton:/data chapiton
 | `CHAPITON_LISTEN` | `127.0.0.1:7733` | Address and port. The image listens on every address of its container |
 | `CHAPITON_DATA` | `data` | Folder of the database. Keep it on a local disk, not on a network share |
 | `CHAPITON_HOSTS` | | Domain names of the server, separated by commas. Needed behind a reverse proxy: other names are refused |
+| `CHAPITON_BOOKS` | | Folder of the first library, created when the server first starts |
 | `CHAPITON_LOG` | `info` | Level of the log: `warn`, `debug`… |
+
+When it first starts, the server writes a code in its log. The first administrator needs it to create their account. If
+they lose their password: `chapiton reset-password NAME`.
 
 ## Work on it
 

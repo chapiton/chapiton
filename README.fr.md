@@ -12,8 +12,8 @@ d'[Audiobookshelf](https://github.com/advplyr/audiobookshelf) (bibliothèque, é
 une seule base de données, en utilisant le moins de mémoire possible. Il est écrit en Rust, pas en Python.
 
 > [!WARNING]
-> Le projet démarre tout juste. Le serveur affiche les bibliothèques et les livres, mais rien ne permet encore d'en
-> ajouter. Il n'y a **pas de comptes utilisateurs** : ne l'exposez pas sur Internet.
+> Le projet démarre tout juste, et la page ne permet pas encore de se connecter : seule l'API est utilisable. Ne
+> l'exposez pas sur Internet.
 
 ## Compiler et lancer
 
@@ -37,7 +37,11 @@ docker run -p 127.0.0.1:7733:7733 -v chapiton:/data chapiton
 | `CHAPITON_LISTEN` | `127.0.0.1:7733` | Adresse et port. L'image écoute sur toutes les adresses de son conteneur |
 | `CHAPITON_DATA` | `data` | Dossier de la base. Gardez-le sur un disque local, pas sur un partage réseau |
 | `CHAPITON_HOSTS` | | Noms de domaine du serveur, séparés par des virgules. À remplir derrière un proxy : les autres noms sont refusés |
+| `CHAPITON_BOOKS` | | Dossier de la première bibliothèque, créée au premier démarrage |
 | `CHAPITON_LOG` | `info` | Niveau du journal : `warn`, `debug`… |
+
+Au premier démarrage, le serveur écrit un code dans son journal. Le premier administrateur en a besoin pour créer son
+compte. S'il perd son mot de passe : `chapiton reset-password NOM`.
 
 L'organisation du dépôt et les commandes de développement sont dans le [README anglais](README.md#work-on-it).
 

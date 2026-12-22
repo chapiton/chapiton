@@ -19,6 +19,10 @@ use crate::{Error, Result};
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_item_by_added.sql"),
+    include_str!("../migrations/0003_accounts.sql"),
+    include_str!("../migrations/0004_books.sql"),
+    include_str!("../migrations/0005_listening.sql"),
+    include_str!("../migrations/0006_jobs.sql"),
 ];
 
 /// Each connection keeps its own page cache: more readers cost more memory.
@@ -59,11 +63,7 @@ impl Db {
     /// Opens the database, creating or upgrading it if needed. The thread ends
     /// once every clone of the returned `Db` is dropped.
     pub fn open(path: &Path) -> Result<(Self, JoinHandle<()>)> {
-        let mut connection = Connection::open(path)?;
-        configure(&connection)?;
-        connection.pragma_update(None, "journal_mode", "wal")?;
-        connection.pragma_update(None, "synchronous", "normal")?;
-        migrate(&mut connection)?;
+        let connection = Self::connect(path)?;
 
         let mut idle = Vec::with_capacity(READERS);
         for _ in 0..READERS {
@@ -82,6 +82,16 @@ impl Db {
             permits: Arc::new(Semaphore::new(READERS)),
         });
         Ok((Self { readers, writer }, thread))
+    }
+
+    /// One connection that writes, for a command that runs beside the server.
+    pub fn connect(path: &Path) -> Result<Connection> {
+        let mut connection = Connection::open(path)?;
+        configure(&connection)?;
+        connection.pragma_update(None, "journal_mode", "wal")?;
+        connection.pragma_update(None, "synchronous", "normal")?;
+        migrate(&mut connection)?;
+        Ok(connection)
     }
 
     pub async fn read<T, F>(&self, work: F) -> Result<T>

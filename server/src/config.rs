@@ -5,13 +5,16 @@ pub struct Config {
     pub listen: SocketAddr,
     pub data_dir: PathBuf,
     pub hosts: Vec<String>,
+    /// The folder of the first library, created when the server first starts.
+    pub books: Option<PathBuf>,
 }
 
 impl Config {
-    /// Reads `CHAPITON_LISTEN`, `CHAPITON_DATA` and `CHAPITON_HOSTS`.
+    /// Reads `CHAPITON_LISTEN`, `CHAPITON_DATA`, `CHAPITON_HOSTS` and
+    /// `CHAPITON_BOOKS`.
     ///
-    /// The default address is local only: there are no user accounts yet, so
-    /// nothing may be reachable from the network unless it is asked for.
+    /// The default address is local only: nothing is reachable from the network
+    /// unless it is asked for.
     pub fn from_env() -> Result<Self, String> {
         let listen = env::var("CHAPITON_LISTEN").unwrap_or_else(|_| "127.0.0.1:7733".to_owned());
         Ok(Self {
@@ -25,6 +28,7 @@ impl Config {
                 .map(|name| name.trim().to_owned())
                 .filter(|name| !name.is_empty())
                 .collect(),
+            books: env::var_os("CHAPITON_BOOKS").map(PathBuf::from),
         })
     }
 }

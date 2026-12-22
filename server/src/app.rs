@@ -1,0 +1,39 @@
+//! What every request and every background job can use.
+
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use axum::extract::FromRef;
+
+use crate::{accounts::Gate, db::Db, jobs::Jobs};
+
+/// Cheap to clone.
+#[derive(Clone)]
+pub struct App {
+    pub db: Db,
+    /// Holds the database and the pictures.
+    pub data_dir: Arc<Path>,
+    pub jobs: Jobs,
+    pub(crate) gate: Arc<Gate>,
+}
+
+impl App {
+    pub fn new(db: Db, data_dir: &Path) -> Self {
+        Self { db, data_dir: data_dir.into(), jobs: Jobs::default(), gate: Arc::default() }
+    }
+}
+
+impl FromRef<App> for Db {
+    fn from_ref(app: &App) -> Self {
+        app.db.clone()
+    }
+}
+
+/// Every date in the database and in the API: milliseconds since 1970, UTC.
+pub fn now_ms() -> i64 {
+    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    elapsed.as_millis() as i64
+}

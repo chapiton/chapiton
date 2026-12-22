@@ -2,7 +2,20 @@
 yanked = "deny"
 
 [licenses]
-allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0", "Unlicense", "Zlib"]
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    # jpeg-encoder: this software is based in part on the work of the
+    # Independent JPEG Group.
+    "IJG",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
 private = { ignore = true }
 
 [bans]

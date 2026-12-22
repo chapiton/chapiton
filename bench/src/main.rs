@@ -11,7 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chapiton::db::Db;
+use chapiton::{
+    accounts::{self, Role},
+    db::Db,
+};
 use rusqlite::params;
 use serde_json::Value;
 
@@ -35,7 +38,7 @@ impl Drop for Server {
 fn main() -> Outcome<()> {
     let binary = std::env::args().nth(1).unwrap_or_else(|| "target/release/chapiton".to_owned());
     let data = tempfile::tempdir()?;
-    seed(data.path())?;
+    let token = seed(data.path())?;
 
     let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     let child = Command::new(&binary)
@@ -52,8 +55,8 @@ fn main() -> Outcome<()> {
 
     let clients: Vec<_> = (0..CLIENTS)
         .map(|_| {
-            let base = base.clone();
-            std::thread::spawn(move || walk(&base))
+            let (base, token) = (base.clone(), token.clone());
+            std::thread::spawn(move || walk(&base, &token))
         })
         .collect();
     let mut times = Vec::new();
@@ -78,16 +81,18 @@ fn main() -> Outcome<()> {
     Ok(())
 }
 
-fn seed(data: &std::path::Path) -> Outcome<()> {
+/// Returns the token of a listener.
+fn seed(data: &std::path::Path) -> Outcome<String> {
     let (db, writer) = Db::open(&data.join("chapiton.db"))?;
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-    runtime.block_on(db.write(|t| {
-        t.execute("insert into library values (1, 'Bench', 0)", [])?;
+    let token = runtime.block_on(db.write(|t| {
+        t.execute("insert into library (id, name, created_at) values (1, 'Bench', 0)", [])?;
         let mut item = t.prepare(
             "insert into item (id, library_id, title, sort_title, author, added_at)
              values (?1, 1, ?2, ?2, ?3, 0)",
         )?;
-        let mut detail = t.prepare("insert into item_detail values (?1, ?2)")?;
+        let mut detail =
+            t.prepare("insert into item_detail (item_id, description) values (?1, ?2)")?;
         let description = "une longue description ".repeat(40);
         for id in 0..BOOKS {
             // Not in order of id, as in a real library.
@@ -95,11 +100,12 @@ fn seed(data: &std::path::Path) -> Outcome<()> {
             item.execute(params![id, title, format!("auteur {}", id % 500)])?;
             detail.execute(params![id, description])?;
         }
-        Ok(())
+        let user = accounts::create_user(t, "bench", "", Role::Listener)?;
+        accounts::create_session(t, user, "bench")
     }))?;
     drop(db);
     writer.join().map_err(|_| "the database thread panicked")?;
-    Ok(())
+    Ok(token)
 }
 
 fn wait_until_ready(base: &str) -> Outcome<()> {
@@ -114,11 +120,13 @@ fn wait_until_ready(base: &str) -> Outcome<()> {
 }
 
 /// Reads the whole library page by page and returns the time of each page.
-fn walk(base: &str) -> Outcome<Vec<Duration>> {
+fn walk(base: &str, token: &str) -> Outcome<Vec<Duration>> {
     let agent = ureq::Agent::new_with_defaults();
     let (mut times, mut books, mut after) = (Vec::new(), 0, None::<String>);
     loop {
-        let mut request = agent.get(format!("{base}/api/v1/libraries/1/items"));
+        let mut request = agent
+            .get(format!("{base}/api/v1/libraries/1/items"))
+            .header("authorization", format!("Bearer {token}"));
         if let Some(cursor) = &after {
             request = request.query("after", cursor);
         }
