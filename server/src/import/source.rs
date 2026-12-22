@@ -9,10 +9,10 @@ use std::io::{BufReader, Read};
 
 use axum::{body::Bytes, http::StatusCode};
 use reqwest::{Client, Response, Url};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use tokio::sync::mpsc;
 
-use super::loose::{flag, list, number, text};
+use super::loose::{Short, Text, flag, list, number};
 use crate::{Error, Result};
 
 /// Of one answer. It is never in memory as a whole.
@@ -20,6 +20,20 @@ const MAX_ANSWER: usize = 256 * 1024 * 1024;
 const MAX_ADDRESS: usize = 2000;
 const MAX_TOKEN: usize = 4096;
 const PAGE: &str = "200";
+
+type Name = Text<200>;
+type Title = Text<500>;
+/// Of all the authors, or of all the series.
+type Names = Text<2000>;
+/// Such as an ISBN, or a word.
+type Number = Text<100>;
+type FilePath = Text<4096>;
+/// As long as it may be here.
+type Note = Text<2000>;
+
+/// Why a person or a library is left out.
+pub const NO_NUMBER: &str = "Audiobookshelf gives no number for this one";
+pub const LONG_NAME: &str = "this name is too long";
 
 const BAD_ADDRESS: Error =
     Error::BadRequest("write the address like this: http://192.0.2.10:13378");
@@ -67,8 +81,8 @@ impl Source {
         struct Status {
             #[serde(rename = "isInit")]
             is_init: bool,
-            #[serde(default, rename = "serverVersion", deserialize_with = "text")]
-            version: String,
+            #[serde(default, rename = "serverVersion")]
+            version: Number,
         }
         let asked = self.url(&["status"])?;
         let origin = asked.origin();
@@ -81,25 +95,29 @@ impl Source {
             Ok(Status { is_init: true, .. }) if found && moved => Err(refused(
                 "this address leads to another one: write the one that a browser shows in the end",
             )),
-            Ok(Status { is_init: true, version }) if found => Ok(version),
+            Ok(Status { is_init: true, version }) if found => Ok(version.text),
             _ => Err(refused("there is no Audiobookshelf at this address")),
         }
     }
 
-    pub async fn people(&self) -> Result<Vec<Name>> {
+    pub async fn people(&self) -> Result<Vec<User>> {
         #[derive(Deserialize)]
         struct People {
             #[serde(default, deserialize_with = "list")]
-            users: Option<Vec<Name>>,
+            users: Option<Vec<User>>,
         }
         let people: People = self.get(&["api", "users"], &[]).await?;
-        let mut people = people.users.ok_or_else(unexpected)?;
-        people.retain(|person| !person.id.is_empty());
-        Ok(people)
+        people.users.ok_or_else(unexpected)
     }
 
     pub async fn person(&self, id: &str) -> Result<Person> {
+        if id.is_empty() {
+            return Err(refused(NO_NUMBER));
+        }
         let person: Person = self.get(&["api", "users", id], &[]).await?;
+        if person.name.is_cut {
+            return Err(refused(LONG_NAME));
+        }
         // Without this list, a person would seem to have listened to nothing.
         if person.positions.is_none() { Err(unexpected()) } else { Ok(person) }
     }
@@ -163,7 +181,7 @@ fn unexpected() -> Error {
 async fn read<T: DeserializeOwned + Send + 'static>(mut response: Response) -> Result<T> {
     let (sender, pieces) = mpsc::channel(4);
     let parser = tokio::task::spawn_blocking(move || {
-        serde_json::from_reader(BufReader::new(Pieces { pieces, piece: Bytes::new() }))
+        serde_json::from_reader(BufReader::new(Short::new(Pieces { pieces, piece: Bytes::new() })))
     });
     let mut size = 0;
     let arrived = loop {
@@ -208,18 +226,24 @@ impl Read for Pieces {
     }
 }
 
+/// One that is too long is none: it must not look like another one.
+fn id<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<String, D::Error> {
+    let id = Number::deserialize(deserializer)?;
+    Ok(if id.is_cut { String::new() } else { id.text })
+}
+
 #[derive(Deserialize)]
-pub struct Name {
-    #[serde(default, deserialize_with = "text")]
+pub struct User {
+    #[serde(default, deserialize_with = "id")]
     pub id: String,
-    #[serde(default, rename = "username", deserialize_with = "text")]
-    pub name: String,
+    #[serde(default, rename = "username")]
+    pub name: Name,
 }
 
 #[derive(Deserialize)]
 pub struct Person {
-    #[serde(default, rename = "username", deserialize_with = "text")]
-    pub name: String,
+    #[serde(default, rename = "username")]
+    pub name: Name,
     #[serde(default, rename = "mediaProgress", deserialize_with = "list")]
     pub positions: Option<Vec<Position>>,
     #[serde(default, deserialize_with = "list")]
@@ -230,11 +254,11 @@ pub struct Person {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Position {
-    #[serde(default, rename = "libraryItemId", deserialize_with = "text")]
+    #[serde(default, rename = "libraryItemId", deserialize_with = "id")]
     pub book: String,
     /// Only for a podcast.
-    #[serde(default, rename = "episodeId", deserialize_with = "text")]
-    pub episode: String,
+    #[serde(default, rename = "episodeId")]
+    pub episode: Number,
     #[serde(default, deserialize_with = "number")]
     pub current_time: f64,
     #[serde(default, deserialize_with = "flag")]
@@ -252,10 +276,10 @@ pub struct Position {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Bookmark {
-    #[serde(default, rename = "libraryItemId", deserialize_with = "text")]
+    #[serde(default, rename = "libraryItemId", deserialize_with = "id")]
     pub book: String,
-    #[serde(default, rename = "title", deserialize_with = "text")]
-    pub note: String,
+    #[serde(default, rename = "title")]
+    pub note: Note,
     /// Missing, it would be the start of the book.
     #[serde(default = "nowhere", deserialize_with = "number")]
     pub time: f64,
@@ -269,13 +293,13 @@ fn nowhere() -> f64 {
 
 #[derive(Deserialize)]
 pub struct Library {
-    #[serde(default, deserialize_with = "text")]
+    #[serde(default, deserialize_with = "id")]
     pub id: String,
-    #[serde(default, deserialize_with = "text")]
-    pub name: String,
+    #[serde(default)]
+    pub name: Name,
     /// "book" or "podcast".
-    #[serde(default, rename = "mediaType", deserialize_with = "text")]
-    pub kind: String,
+    #[serde(default, rename = "mediaType")]
+    pub kind: Number,
 }
 
 #[derive(Deserialize)]
@@ -302,16 +326,18 @@ pub struct Book {
     /// The end of `path` that is below the folder of the library.
     pub path_in_library: String,
     pub duration_ms: i64,
+    /// One of the texts above is not whole.
+    pub is_cut: bool,
 }
 
 #[derive(Deserialize)]
 struct RawBook {
-    #[serde(default, deserialize_with = "text")]
+    #[serde(default, deserialize_with = "id")]
     id: String,
-    #[serde(default, deserialize_with = "text")]
-    path: String,
-    #[serde(default, rename = "relPath", deserialize_with = "text")]
-    path_in_library: String,
+    #[serde(default)]
+    path: FilePath,
+    #[serde(default, rename = "relPath")]
+    path_in_library: FilePath,
     media: Option<RawMedia>,
 }
 
@@ -323,33 +349,36 @@ struct RawMedia {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct RawMetadata {
-    #[serde(default, deserialize_with = "text")]
-    title: String,
-    #[serde(default, deserialize_with = "text")]
-    author_name: String,
-    #[serde(default, deserialize_with = "text")]
-    series_name: String,
-    #[serde(default, deserialize_with = "text")]
-    asin: String,
-    #[serde(default, deserialize_with = "text")]
-    isbn: String,
+    title: Title,
+    author_name: Names,
+    series_name: Names,
+    asin: Number,
+    isbn: Number,
 }
 
 impl From<RawBook> for Book {
     fn from(book: RawBook) -> Self {
         let media = book.media.unwrap_or_default();
-        let metadata = media.metadata.unwrap_or_default();
+        let RawMetadata { title, author_name, series_name, asin, isbn } =
+            media.metadata.unwrap_or_default();
         Self {
             id: book.id,
-            title: metadata.title,
-            author: metadata.author_name,
-            series: metadata.series_name,
-            asin: metadata.asin,
-            isbn: metadata.isbn,
-            path: book.path,
-            path_in_library: book.path_in_library,
+            is_cut: title.is_cut
+                || author_name.is_cut
+                || series_name.is_cut
+                || asin.is_cut
+                || isbn.is_cut
+                || book.path.is_cut
+                || book.path_in_library.is_cut,
+            title: title.text,
+            author: author_name.text,
+            series: series_name.text,
+            asin: asin.text,
+            isbn: isbn.text,
+            path: book.path.text,
+            path_in_library: book.path_in_library.text,
             duration_ms: milliseconds(media.duration),
         }
     }

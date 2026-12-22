@@ -33,12 +33,14 @@ use crate::{
     settings, text,
 };
 use matching::{Books, Library};
-use people::{Found, Written};
+use people::{Found, Owner, Written};
 use source::Source;
 
 /// People in one import.
 const MAX_PEOPLE: usize = 200;
 const MAX_BODY: usize = 256 * 1024;
+/// Somebody waits for the answer of a look.
+const PATIENCE: Duration = Duration::from_secs(2 * 60);
 /// Where the last import is kept, among the settings.
 const LAST: &str = "import.audiobookshelf";
 
@@ -71,12 +73,12 @@ impl Waiting {
 pub fn admin_routes() -> Router<App> {
     Router::new()
         .route("/import/audiobookshelf", get(last).post(start))
-        .route("/import/audiobookshelf/look", post(look))
+        .route("/import/audiobookshelf/look", post(answer_look))
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
 
 #[derive(Deserialize)]
-struct Server {
+pub struct Server {
     address: String,
     /// Of an administrator of that server.
     token: String,
@@ -90,7 +92,7 @@ impl Server {
 
 /// What an import would bring. Nothing is written.
 #[derive(Serialize)]
-struct Look {
+pub struct Look {
     /// Of Audiobookshelf. Empty if it does not say.
     version: String,
     libraries: Vec<Library>,
@@ -119,14 +121,26 @@ struct Account {
     name: String,
 }
 
-async fn look(State(app): State<App>, Json(server): Json<Server>) -> Result<Json<Look>> {
-    let source = server.source(&app)?;
+async fn answer_look(State(app): State<App>, Json(server): Json<Server>) -> Result<Json<Look>> {
+    look(&app, &server, PATIENCE).await.map(Json)
+}
+
+/// A server that sends one byte from time to time never seems to be gone, so
+/// `limit` is for the whole of it.
+pub async fn look(app: &App, server: &Server, limit: Duration) -> Result<Look> {
+    let slow = "this Audiobookshelf is too slow: it did not tell everything in 2 minutes";
+    let look = tokio::time::timeout(limit, read_all(app, server)).await;
+    look.unwrap_or_else(|_| Err(Error::Service(slow.to_owned())))
+}
+
+async fn read_all(app: &App, server: &Server) -> Result<Look> {
+    let source = server.source(app)?;
     let version = source.version().await?;
     let names = source.people().await?;
-    let books = Books::read(&app, &source, None).await?;
+    let books = Books::read(app, &source, None).await?;
     let mut people = Vec::with_capacity(names.len());
     for person in names {
-        let key = text::key(&person.name);
+        let key = text::key(&person.name.text);
         let account = app.db.read(move |connection| account_named(connection, &key)).await?;
         let (found, error) = match source.person(&person.id).await {
             Ok(person) => (Found::new(person, &books), String::new()),
@@ -135,7 +149,7 @@ async fn look(State(app): State<App>, Json(server): Json<Server>) -> Result<Json
         };
         people.push(Person {
             id: person.id,
-            name: person.name,
+            name: person.name.text,
             account,
             positions: found.positions.len(),
             bookmarks: found.bookmarks.len(),
@@ -144,7 +158,7 @@ async fn look(State(app): State<App>, Json(server): Json<Server>) -> Result<Json
         });
     }
     let Books { libraries, left_out, .. } = books;
-    Ok(Json(Look { version, libraries, left_out, people }))
+    Ok(Look { version, libraries, left_out, people })
 }
 
 fn account_named(connection: &Connection, key: &str) -> Result<Option<Account>> {
@@ -224,6 +238,11 @@ async fn start(
     if !form.people.iter().all(|choice| seen.insert(choice.id.as_str())) {
         return Err(Error::BadRequest("somebody is there twice"));
     }
+    // Their positions would mix, and nobody could tell them apart afterwards.
+    let mut accounts = HashSet::new();
+    if !form.people.iter().filter_map(|choice| choice.account).all(|id| accounts.insert(id)) {
+        return Err(Error::BadRequest("two people cannot move into the same account"));
+    }
     // Wrong names and passwords are said before the long part.
     for choice in &form.people {
         match (&choice.account, &choice.new) {
@@ -234,7 +253,9 @@ async fn start(
     }
     // A token that is refused must not leave new accounts behind.
     source.version().await?;
-    let known: HashSet<_> = source.people().await?.into_iter().map(|person| person.id).collect();
+    let mut known: HashSet<_> =
+        source.people().await?.into_iter().map(|person| person.id).collect();
+    known.remove("");
     if !form.people.iter().all(|choice| known.contains(&choice.id)) {
         return Err(Error::BadRequest("somebody is not on this Audiobookshelf"));
     }
@@ -283,14 +304,15 @@ async fn start(
     Ok((StatusCode::CREATED, last(State(app)).await?))
 }
 
-fn account_of(t: &rusqlite::Transaction, goal: Goal) -> Result<i64> {
-    match goal {
-        Goal::New { name, hash, role } => accounts::create_user(t, &name, &hash, role),
-        Goal::Account(id) => t
-            .query_row("select id from user where id = ?1", [id], |row| row.get(0))
-            .optional()?
-            .ok_or(Error::BadRequest("there is no such account")),
-    }
+fn account_of(t: &rusqlite::Transaction, goal: Goal) -> Result<Owner> {
+    let id = match goal {
+        Goal::New { name, hash, role } => accounts::create_user(t, &name, &hash, role)?,
+        Goal::Account(id) => id,
+    };
+    let sql = "select id, created_at from user where id = ?1";
+    t.query_row(sql, [id], |row| Ok(Owner { id: row.get(0)?, created_at: row.get(1)? }))
+        .optional()?
+        .ok_or(Error::BadRequest("there is no such account"))
 }
 
 #[derive(Serialize)]
@@ -382,17 +404,17 @@ async fn save(app: &App, import: &Import) -> Result<()> {
 }
 
 async fn bring(app: &App, task: &Task, source: &Source, import: &mut Import) -> Result<()> {
-    let people: Vec<(String, i64)> = serde_json::from_value(task.payload.clone())?;
+    let people: Vec<(String, Owner)> = serde_json::from_value(task.payload.clone())?;
     let mut books = Books::read(app, source, Some(task)).await?;
     import.libraries = std::mem::take(&mut books.libraries);
     import.left_out = std::mem::take(&mut books.left_out);
     let mut first_error = None;
     let all = people.len();
-    for (done, (id, account)) in people.into_iter().enumerate() {
+    for (done, (id, owner)) in people.into_iter().enumerate() {
         task.stop.check()?;
         let mut imported = Imported {
             id,
-            account,
+            account: owner.id,
             name: String::new(),
             written: Written::default(),
             left_out: people::LeftOut::default(),
@@ -400,10 +422,10 @@ async fn bring(app: &App, task: &Task, source: &Source, import: &mut Import) -> 
         };
         let outcome = match source.person(&imported.id).await {
             Ok(person) => {
-                imported.name.clone_from(&person.name);
+                imported.name.clone_from(&person.name.text);
                 let mut found = Found::new(person, &books);
                 imported.left_out = std::mem::take(&mut found.left_out);
-                people::write(app, task, account, found, &mut imported.written).await
+                people::write(app, task, owner, found, &mut imported.written).await
             }
             Err(error) => Err(error),
         };

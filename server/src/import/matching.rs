@@ -8,7 +8,7 @@ use std::{
     path::Path,
 };
 
-use rusqlite::{Connection, OptionalExtension, Row};
+use rusqlite::{Connection, Row};
 use serde::{Deserialize, Serialize};
 
 use super::source::{self, Source};
@@ -50,6 +50,8 @@ pub enum Reason {
     OtherDuration,
     /// An ebook, or a book without its files.
     NoAudio,
+    /// It has no number there, or one of its texts is too long.
+    Unreadable,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -67,6 +69,8 @@ pub struct Library {
     books: usize,
     /// Those that are also here.
     found: usize,
+    /// Why its books were not read, or empty.
+    error: String,
 }
 
 /// From the best one to the weakest.
@@ -89,8 +93,10 @@ type Outcome = std::result::Result<Match, Reason>;
 struct Place {
     library: usize,
     found: Match,
-    /// There.
+    /// There, as what follows.
     duration_ms: i64,
+    title: String,
+    author: String,
 }
 
 /// What became of every book of the other server.
@@ -109,16 +115,30 @@ impl Books {
         let mut books = Self::default();
         let libraries = source.libraries().await?;
         for (rank, library) in libraries.iter().enumerate() {
-            let podcasts = library.kind == "podcast";
-            let name = library.name.clone();
-            books.libraries.push(Library { name, podcasts, books: 0, found: 0 });
-            if podcasts || library.id.is_empty() {
+            let podcasts = library.kind.text == "podcast";
+            let error = match library {
+                source::Library { id, .. } if id.is_empty() => source::NO_NUMBER,
+                source::Library { name, .. } if name.is_cut => source::LONG_NAME,
+                _ => "",
+            };
+            books.libraries.push(Library {
+                name: library.name.text.clone(),
+                podcasts,
+                books: 0,
+                found: 0,
+                error: error.to_owned(),
+            });
+            if podcasts || !error.is_empty() {
                 continue;
             }
             for page in 0.. {
                 let answer = source.books(&library.id, page).await?;
                 let mut new = answer.results.unwrap_or_default();
-                new.retain(|book| !book.id.is_empty() && !books.places.contains_key(&book.id));
+                for book in new.extract_if(.., |book| book.id.is_empty()) {
+                    books.libraries[rank].books += 1;
+                    books.leave_out(book.title, book.author, Reason::Unreadable);
+                }
+                new.retain(|book| !books.places.contains_key(&book.id));
                 // Rather than counting: a server may give smaller pages than
                 // asked for, or always the same one.
                 if new.is_empty() {
@@ -143,7 +163,7 @@ impl Books {
                 }
             }
         }
-        books.leave_shared(app).await?;
+        books.leave_shared();
         Ok(books)
     }
 
@@ -157,7 +177,8 @@ impl Books {
         let place = match outcome {
             Ok(found) => {
                 self.libraries[library].found += 1;
-                Some(Place { library, found, duration_ms: book.duration_ms })
+                let source::Book { title, author, duration_ms, .. } = book;
+                Some(Place { library, found, duration_ms, title, author })
             }
             Err(reason) => {
                 self.leave_out(book.title, book.author, reason);
@@ -177,7 +198,7 @@ impl Books {
     /// the same title or the same ISBN, when only one of them is here. Their
     /// title proves nothing then. A better proof does, but only for copies of
     /// one recording.
-    async fn leave_shared(&mut self, app: &App) -> Result<()> {
+    fn leave_shared(&mut self) {
         // How many, and the shortest and the longest that have a better proof.
         let mut claims: HashMap<i64, (usize, i64, i64)> = HashMap::new();
         for place in self.places.values().flatten() {
@@ -195,34 +216,15 @@ impl Books {
         };
         let mut shared = Vec::new();
         for entry in self.places.values_mut() {
-            if let Some(place) = entry
-                && is_shared(place)
-            {
+            if let Some(place) = entry.take_if(|place| is_shared(place)) {
                 self.libraries[place.library].found -= 1;
-                shared.push(place.found.item);
-                *entry = None;
+                shared.push((place.title, place.author));
             }
         }
         shared.sort_unstable();
-        shared.truncate(MAX_LEFT_OUT);
-        // The title is mostly the same on both sides, and only this one is known now.
-        let names = app
-            .db
-            .read(move |connection| {
-                let sql = "select title, author from item where id = ?1";
-                let mut statement = connection.prepare_cached(sql)?;
-                let mut names = Vec::with_capacity(shared.len());
-                for item in shared {
-                    let name = statement.query_row([item], |row| Ok((row.get(0)?, row.get(1)?)));
-                    names.extend(name.optional()?);
-                }
-                Ok(names)
-            })
-            .await?;
-        for (title, author) in names {
+        for (title, author) in shared {
             self.leave_out(title, author, Reason::Several);
         }
-        Ok(())
     }
 }
 
@@ -247,6 +249,9 @@ fn find(
     book: &source::Book,
     isbns: &HashMap<String, Vec<Candidate>>,
 ) -> Result<Outcome> {
+    if book.is_cut {
+        return Ok(Err(Reason::Unreadable));
+    }
     if book.duration_ms <= 0 {
         return Ok(Err(Reason::NoAudio));
     }

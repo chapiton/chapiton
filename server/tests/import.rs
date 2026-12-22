@@ -5,6 +5,7 @@ mod common;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use axum::{
@@ -17,7 +18,7 @@ use axum::{
 use chapiton::{
     Result,
     app::now_ms,
-    import::{KIND, matching},
+    import::{self, KIND, matching},
     jobs::{Stop, Task},
     metadata::{self, Metadata, Volume},
 };
@@ -48,6 +49,8 @@ enum Trouble {
     Answer(Value),
     /// The connection ends in the middle.
     Cut,
+    /// A piece after the other, for ever.
+    Endless,
     /// The same path on another server.
     Elsewhere(String),
 }
@@ -129,6 +132,13 @@ async fn answer(State(shelf): State<Arc<Mutex<Shelf>>>, request: Request) -> Res
             let pieces = futures_util::stream::iter(pieces).then(async |piece| {
                 tokio::task::yield_now().await;
                 piece
+            });
+            return Body::from_stream(pieces).into_response();
+        }
+        Some(Trouble::Endless) => {
+            let pieces = futures_util::stream::repeat(" ").then(async |piece| {
+                tokio::task::yield_now().await;
+                Ok::<_, std::convert::Infallible>(piece)
             });
             return Body::from_stream(pieces).into_response();
         }
@@ -337,8 +347,8 @@ async fn a_look_tells_what_would_come_and_writes_nothing() {
         json!({
             "version": "2.30.0",
             "libraries": [
-                { "name": "Livres", "podcasts": false, "books": 3, "found": 1 },
-                { "name": "Émissions", "podcasts": true, "books": 0, "found": 0 },
+                { "name": "Livres", "podcasts": false, "books": 3, "found": 1, "error": "" },
+                { "name": "Émissions", "podcasts": true, "books": 0, "found": 0, "error": "" },
             ],
             "left_out": [
                 { "title": "La digue", "author": "Ada Morel", "reason": "not_found" },
@@ -384,7 +394,7 @@ async fn an_import_brings_positions_finished_books_and_bookmarks() {
         // Marked as finished without having been listened to here.
         with(at("d", 0.0, day(60)), json!({ "isFinished": true, "finishedAt": null })),
     ]);
-    let note = "é".repeat(3000);
+    let note = "é".repeat(2000);
     let bookmarks = json!([mark("a", 12, " Le début "), mark("b", 9, &note), mark("gone", 1, "")]);
     fake.add_person("zoe", "Zoé", positions, bookmarks);
     fake.add_person("leo", "Léo", json!([at("a", 30.0, DAY)]), json!([]));
@@ -572,20 +582,25 @@ async fn an_import_never_moves_back_who_listens_here() {
 #[tokio::test]
 async fn a_book_that_is_no_longer_finished_stays_so() {
     let server = start().await;
-    here(&server, 1, "Le phare", "Le phare").await;
-    let fake = Fake::start(vec![there("a", "Le phare", json!({}))]).await;
     let finished = json!({ "isFinished": true, "finishedAt": day(80) });
-    fake.add_person("zoe", "Zoé", json!([with(at("a", 36_000.4, day(90)), finished)]), json!([]));
-    import(&server, &fake).await;
-    assert_eq!(progress(&server, 1).await["finished_at"], day(80));
+    // At 0, the book was marked as finished without being heard.
+    for (item, position) in [(1, 36_000.4), (2, 0.0)] {
+        let title = format!("Livre {item}");
+        here(&server, item, &title, &title).await;
+        let fake = Fake::start(vec![there("a", &title, json!({}))]).await;
+        let position = with(at("a", position, day(90)), finished.clone());
+        fake.add_person("zoe", "Zoé", json!([position]), json!([]));
+        import(&server, &fake).await;
+        assert_eq!(progress(&server, item).await["finished_at"], day(80));
 
-    let report = json!({ "listened_at": now_ms(), "finished": false });
-    let uri = "/api/v1/me/progress/1";
-    let (_, before) = server.call(&server.listener, Method::PUT, uri, Some(report)).await;
-    assert_eq!(before["finished_at"], Value::Null, "{before}");
-    let done = import(&server, &fake).await;
-    assert_eq!(done["people"][0]["positions_unchanged"], 1, "{done}");
-    assert_eq!(progress(&server, 1).await, before);
+        let report = json!({ "listened_at": now_ms(), "finished": false });
+        let uri = format!("/api/v1/me/progress/{item}");
+        let (_, before) = server.call(&server.listener, Method::PUT, &uri, Some(report)).await;
+        assert_eq!(before["finished_at"], Value::Null, "{before}");
+        let done = import(&server, &fake).await;
+        assert_eq!(done["people"][0]["positions_unchanged"], 1, "{done}");
+        assert_eq!(progress(&server, item).await, before);
+    }
 }
 
 /// A date that is missing or absurd never wins over what was heard here.
@@ -827,10 +842,10 @@ async fn a_doubt_is_not_a_match() {
         ("Sans auteur", "not_found"),
         ("", "not_found"),
         ("Troisième", "several"),
+        ("Cycle 1", "several"),
+        ("Cycle 2", "several"),
         ("Partagé", "several"),
         ("Partagé", "several"),
-        ("Cycle 1", "several"),
-        ("Cycle 1", "several"),
     ];
     assert_eq!(reasons, expected.map(|(title, reason)| (Some(title), Some(reason))));
 
@@ -954,6 +969,111 @@ async fn what_is_wrong_is_said_in_plain_words() {
     assert_eq!(dump(&server), accounts);
 }
 
+/// Never cut: another book may begin with the same words.
+#[tokio::test]
+async fn what_cannot_be_read_is_left_out_and_said() {
+    let server = start().await;
+    let long = |characters: usize| "é".repeat(characters);
+    here(&server, 1, "Le phare", "Le phare").await;
+    here(&server, 2, "x", &long(500)).await;
+    let nameless = |title: &str, id: Value| with(there("", title, json!({})), json!({ "id": id }));
+    let fake = Fake::start(vec![
+        there("a", "Le phare", json!({ "description": long(300_000) })),
+        // As long as it may be.
+        there("b", &long(500), json!({})),
+        there("title", &long(501), json!({})),
+        there("path", "Chemin", json!({ "path": long(5000) })),
+        there("isbn", "Numéro", json!({ "isbn": "9".repeat(300_000) })),
+        nameless("Sans numéro", json!(null)),
+        nameless("Sans numéro non plus", json!("")),
+        nameless("Long numéro", json!(long(101))),
+        nameless("Autre long numéro", json!(long(102))),
+    ])
+    .await;
+    fake.change(|shelf| {
+        shelf.libraries.push(json!({ "id": "x", "name": long(201), "mediaType": "book" }));
+        shelf.libraries.push(json!({ "name": "Sans numéro", "mediaType": "book" }));
+    });
+    let positions = json!([
+        at("a", 60.0, day(1)),
+        at("b", 60.0, day(1)),
+        at("title", 60.0, day(1)),
+        at(&long(101), 60.0, day(1)),
+        with(at("a", 90.0, day(2)), json!({ "episodeId": long(101) })),
+    ]);
+    fake.add_person("zoe", "Zoé", positions, json!([mark("a", 5, &long(2001)), mark("a", 6, "")]));
+    fake.add_person("leo", &long(201), json!([at("a", 60.0, day(1))]), json!([]));
+    fake.add_person("", "Sans numéro", json!([]), json!([]));
+
+    let form = fake.form(json!([
+        { "id": "zoe", "account": LISTENER },
+        { "id": "leo", "account": ADMIN },
+    ]));
+    let (_, found) = server.call(&server.admin, Method::POST, LOOK, Some(form.clone())).await;
+    let begins = |text: &Value, characters: usize| {
+        let whole = format!("{}…", long(characters));
+        assert_eq!(text.as_str(), Some(whole.as_str()));
+    };
+    assert_eq!(
+        (&found["libraries"][0]["books"], &found["libraries"][0]["found"]),
+        (&json!(9), &json!(2))
+    );
+    let left_out = found["left_out"].as_array().unwrap();
+    let mut titles: Vec<_> = left_out.iter().map(|book| book["title"].as_str().unwrap()).collect();
+    titles.sort_unstable();
+    assert_eq!(titles.len(), 7, "{found}");
+    assert_eq!(
+        titles[..6],
+        [
+            "Autre long numéro",
+            "Chemin",
+            "Long numéro",
+            "Numéro",
+            "Sans numéro",
+            "Sans numéro non plus"
+        ]
+    );
+    begins(&json!(titles[6]), 500);
+    assert!(left_out.iter().all(|book| book["reason"] == "unreadable"), "{found}");
+    begins(&found["libraries"][1]["name"], 200);
+    let error = |value: &Value| value["error"].as_str().unwrap().to_owned();
+    assert!(error(&found["libraries"][1]).contains("too long"), "{found}");
+    assert!(error(&found["libraries"][2]).contains("no number"), "{found}");
+    assert_eq!(
+        (&found["people"][0]["positions"], error(&found["people"][0])),
+        (&json!(2), String::new())
+    );
+    assert_eq!(
+        found["people"][0]["left_out"],
+        json!({ "podcasts": 1, "not_started": 0, "not_here": 2, "bookmarks": 1 })
+    );
+    assert!(error(&found["people"][1]).contains("too long"), "{found}");
+    assert!(error(&found["people"][2]).contains("no number"), "{found}");
+
+    let (status, started) = start_import(&server, form).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    assert!(run_job(&server, Stop::default()).await.is_err());
+    let done = last(&server).await;
+    assert_eq!(done["left_out"].as_array().unwrap().len(), 7);
+    assert_eq!(done["people"][0]["positions"], 2, "{done}");
+    assert_eq!(
+        (&done["people"][1]["positions"], error(&done["people"][1])),
+        (&json!(0), error(&found["people"][1]))
+    );
+    assert_eq!(server.get("/api/v1/me/progress?items=2").await.1[0]["position_ms"], MINUTE);
+}
+
+/// A server that sends one byte from time to time never seems to be gone.
+#[tokio::test]
+async fn a_look_ends_even_if_the_other_server_does_not() {
+    let server = start().await;
+    let fake = Fake::start(Vec::new()).await;
+    fake.trouble("/api/users", Trouble::Endless);
+    let form = serde_json::from_value(fake.form(json!([]))).unwrap();
+    let error = import::look(&server.app, &form, Duration::from_millis(100)).await.err().unwrap();
+    assert!(error.to_string().contains("too slow"), "{error}");
+}
+
 #[tokio::test]
 async fn an_import_that_cannot_start_creates_no_account() {
     let server = start().await;
@@ -971,6 +1091,8 @@ async fn an_import_that_cannot_start_creates_no_account() {
         (json!([{ "id": "zoe", "new": good }, { "id": "zoe", "account": LISTENER }]), 400),
         (json!([{ "id": "zoe", "new": good }, { "id": "leo", "new": new("Léo", "short") }]), 400),
         (json!([{ "id": "zoe", "new": good }, { "id": "leo", "account": 99 }]), 400),
+        // Their positions would mix.
+        (json!([{ "id": "zoe", "account": ADMIN }, { "id": "leo", "account": ADMIN }]), 400),
         (json!([{ "id": "zoe", "new": good }, { "id": "nobody", "account": LISTENER }]), 400),
         (
             json!([{ "id": "zoe", "new": good }, { "id": "leo", "new": new("ADMIN", "a good password") }]),
@@ -1074,7 +1196,9 @@ async fn an_account_removed_meanwhile_does_not_stop_the_others() {
     run(&server, "insert into user values (3, 'max', 'max', '', 'listener', 0, 0)").await;
     let people = json!([{ "id": "max", "account": 3 }, { "id": "zoe", "account": LISTENER }]);
     assert_eq!(start_import(&server, fake.form(people)).await.0, StatusCode::CREATED);
+    // The next account gets the same number.
     run(&server, "delete from user where id = 3").await;
+    run(&server, "insert into user values (3, 'nina', 'nina', '', 'listener', 0, 1)").await;
     assert!(run_job(&server, Stop::default()).await.is_err());
     let done = last(&server).await;
     assert_eq!(done["state"], "failed");
@@ -1084,6 +1208,7 @@ async fn an_account_removed_meanwhile_does_not_stop_the_others() {
         (&json!(1), &json!(""))
     );
     assert_eq!(progress(&server, 1).await["position_ms"], MINUTE);
+    assert!(!dump(&server).iter().any(|row| row.starts_with("3/1/")), "it is not theirs");
 }
 
 #[tokio::test]

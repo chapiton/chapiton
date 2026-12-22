@@ -72,6 +72,9 @@ library, and that a small home machine does not notice.
   restart interrupts is failed and must be started again. This is safe: what is already here does not change.
 - An answer can have every file of every book that a person started. It is parsed while it arrives (`source.rs`), and
   only the fields that are named there stay in memory. A field may be missing or have another type (`loose.rs`).
+- Each kind of text has a maximum length, and the end of a longer one is passed over while it arrives (`loose::Short`).
+  What has such a text, or no number, is left out and reported. A title is never cut to be compared.
+- A look lasts 2 minutes at most, whatever the other server does. Two people never move into one account.
 - **A book that may be one of two is no match**, in both directions. ASIN, ISBN, path, then title and author. The
   durations must agree to 1 % or one minute in every case, because a position is a place in a recording.
 - A position goes through `listen::progress::apply` as five seconds heard on a device called "Audiobookshelf", at the
