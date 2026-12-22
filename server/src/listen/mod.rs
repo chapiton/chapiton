@@ -1,6 +1,6 @@
 //! Plays the files, and remembers where each person is.
 
-mod bookmarks;
+pub mod bookmarks;
 mod files;
 pub mod history;
 pub mod lists;

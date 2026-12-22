@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::path::Path;
+
 use axum::{
     body::Body,
     http::{Method, Request, StatusCode, header},
@@ -10,13 +12,14 @@ use chapiton::{
     accounts,
     app::now_ms,
     http,
-    listen::{history, lists},
+    listen::{bookmarks, history, lists},
 };
 use common::{ADMIN, LISTENER, Server};
 use futures_util::future::join_all;
 use http_body_util::BodyExt;
 use rusqlite::{ToSql, params};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use tower::ServiceExt;
 
 const SECOND: i64 = 1000;
@@ -125,20 +128,21 @@ async fn sign_in(server: &Server, device: &'static str) -> String {
 
 // Files
 
-/// A folder with one book in two files, and a file beside it that is not part
-/// of the library.
-async fn start_with_files() -> Server {
+/// A folder with one book, and a file beside it that is not part of the library.
+/// Neither is in the folder of the server.
+async fn start_with_files() -> (Server, TempDir) {
     let server = start(1).await;
-    let folder = server.dir.path().join("books");
+    let disk = TempDir::new().unwrap();
+    let folder = disk.path().join("books");
     std::fs::create_dir_all(folder.join("Un livre")).unwrap();
     let bytes: Vec<u8> = (0..100_000_u32).map(|n| (n % 251) as u8).collect();
     std::fs::write(folder.join("Un livre/01 100%.mp3"), &bytes).unwrap();
-    std::fs::write(server.dir.path().join("secret.mp3"), "secret").unwrap();
+    std::fs::write(disk.path().join("secret.mp3"), "secret").unwrap();
     let sql = "insert into library_folder (id, library_id, path) values (1, 1, ?1)";
     run(&server, sql, params![folder.to_str().unwrap()]).await;
     run(&server, "update item set folder_id = 1, path = 'Un livre'", params![]).await;
     add_file(&server, 1, "Un livre/01 100%.mp3").await;
-    server
+    (server, disk)
 }
 
 async fn add_file(server: &Server, id: i64, path: &str) {
@@ -150,7 +154,7 @@ async fn add_file(server: &Server, id: i64, path: &str) {
 
 #[tokio::test]
 async fn a_file_plays_from_anywhere() {
-    let server = start_with_files().await;
+    let (server, _disk) = start_with_files().await;
     let send = async |method: Method, headers: &[(&str, &str)]| {
         server.send(method, "/api/v1/files/1", headers, None).await
     };
@@ -160,15 +164,25 @@ async fn a_file_plays_from_anywhere() {
     assert_eq!(whole.headers[header::ACCEPT_RANGES], "bytes");
     assert_eq!(whole.headers[header::CACHE_CONTROL], "private, no-cache");
 
-    for (range, expected) in
-        [("bytes=70000-", 70_000..100_000), ("bytes=5-9", 5..10), ("bytes=-3", 99_997..100_000)]
-    {
+    for (range, expected) in [
+        ("bytes=70000-", 70_000..100_000),
+        ("bytes=5-9", 5..10),
+        ("bytes=-3", 99_997..100_000),
+        ("bytes=0-0", 0..1),
+        ("bytes=99999-", 99_999..100_000),
+        ("bytes=99998-200000", 99_998..100_000),
+    ] {
         let part = send(Method::GET, &[("range", range)]).await;
-        assert_eq!(part.status, StatusCode::PARTIAL_CONTENT);
-        assert_eq!(part.body, whole.body[expected], "{range}");
+        assert_eq!(part.status, StatusCode::PARTIAL_CONTENT, "{range}");
+        assert_eq!(part.body, whole.body[expected.clone()], "{range}");
+        let place = format!("bytes {}-{}/100000", expected.start, expected.end - 1);
+        assert_eq!(part.headers[header::CONTENT_RANGE], place, "{range}");
     }
-    let beyond = send(Method::GET, &[("range", "bytes=100000-")]).await;
-    assert_eq!(beyond.status, StatusCode::RANGE_NOT_SATISFIABLE);
+    for range in ["bytes=100000-", "bytes=-0", "bytes=5-2", "bytes=99999999999999999999-"] {
+        let beyond = send(Method::GET, &[("range", range)]).await;
+        assert_eq!(beyond.status, StatusCode::RANGE_NOT_SATISFIABLE, "{range}");
+        assert_eq!(beyond.headers[header::CONTENT_RANGE], "bytes */100000", "{range}");
+    }
 
     let head = send(Method::HEAD, &[]).await;
     assert_eq!((head.status, head.body.len()), (StatusCode::OK, 0));
@@ -178,7 +192,7 @@ async fn a_file_plays_from_anywhere() {
 /// The end of a new file after the start of the old one would be noise.
 #[tokio::test]
 async fn a_download_does_not_go_on_with_another_file() {
-    let server = start_with_files().await;
+    let (server, _disk) = start_with_files().await;
     let resume = async |known: &str| {
         let headers = [("range", "bytes=99990-"), ("if-range", known)];
         server.send(Method::GET, "/api/v1/files/1", &headers, None).await
@@ -193,15 +207,14 @@ async fn a_download_does_not_go_on_with_another_file() {
 
 #[tokio::test]
 async fn a_file_outside_of_the_library_does_not_exist() {
-    let server = start_with_files().await;
-    let folder = server.dir.path().join("books");
-    std::os::unix::fs::symlink(server.dir.path().join("secret.mp3"), folder.join("out.mp3"))
-        .unwrap();
+    let (server, disk) = start_with_files().await;
+    let folder = disk.path().join("books");
+    std::os::unix::fs::symlink(disk.path().join("secret.mp3"), folder.join("out.mp3")).unwrap();
     std::os::unix::fs::symlink("Un livre/01 100%.mp3", folder.join("in.mp3")).unwrap();
     // A folder whose name starts like the one of the library.
-    std::fs::create_dir(server.dir.path().join("books2")).unwrap();
-    std::fs::write(server.dir.path().join("books2/a.mp3"), "secret").unwrap();
-    let secret = server.dir.path().join("secret.mp3");
+    std::fs::create_dir(disk.path().join("books2")).unwrap();
+    std::fs::write(disk.path().join("books2/a.mp3"), "secret").unwrap();
+    let secret = disk.path().join("secret.mp3");
     let paths = [
         ("in.mp3", StatusCode::OK),
         ("out.mp3", StatusCode::NOT_FOUND),
@@ -225,10 +238,61 @@ async fn a_file_outside_of_the_library_does_not_exist() {
     assert_eq!(server.get("/api/v1/files/1").await.0, StatusCode::NOT_FOUND);
 }
 
+/// The database may come from another machine: what it says of the folders and
+/// of the files is not trusted.
+#[tokio::test]
+async fn only_sound_is_sent() {
+    let (server, disk) = start_with_files().await;
+    let folder = disk.path().join("books");
+    for name in ["LOUD.MP3", "passwd", "notes.txt", ".mp3"] {
+        std::fs::write(folder.join(name), "content").unwrap();
+    }
+    std::os::unix::fs::symlink("notes.txt", folder.join("link.mp3")).unwrap();
+    let everything = "update library_folder set path = '/'";
+    run(&server, everything, params![]).await;
+    let real = folder.canonicalize().unwrap();
+    for (id, (name, expected)) in (2..).zip([
+        ("LOUD.MP3", StatusCode::OK),
+        ("passwd", StatusCode::NOT_FOUND),
+        ("notes.txt", StatusCode::NOT_FOUND),
+        ("link.mp3", StatusCode::NOT_FOUND),
+        (".mp3", StatusCode::NOT_FOUND),
+    ]) {
+        add_file(&server, id, &real.join(name).to_string_lossy()[1..]).await;
+        assert_eq!(server.get(&format!("/api/v1/files/{id}")).await.0, expected, "{name}");
+    }
+    // A page that a browser would run, with the rights of the person.
+    run(&server, "update file set mime = 'text/html'", params![]).await;
+    let answer = server.send(Method::GET, "/api/v1/files/2", &[], None).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(answer.headers[header::CONTENT_TYPE], "audio/mpeg");
+}
+
+/// Not even when the folder of a library holds it.
+#[tokio::test]
+async fn nothing_in_the_folder_of_the_server_is_sent() {
+    let (server, disk) = start_with_files().await;
+    let own = server.dir.path().canonicalize().unwrap();
+    let folder = disk.path().join("books");
+    let file = own.join("a.mp3");
+    std::fs::write(&file, "secret").unwrap();
+    std::os::unix::fs::symlink(&own, folder.join("link")).unwrap();
+    for (folder, path) in [
+        (folder.as_path(), "link/a.mp3"),
+        (Path::new("/"), &file.to_str().unwrap()[1..]),
+        (own.as_path(), "a.mp3"),
+    ] {
+        run(&server, "update library_folder set path = ?1", params![folder.to_str()]).await;
+        run(&server, "update file set path = ?1", params![path]).await;
+        let (status, _) = server.get("/api/v1/files/1").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path} in {folder:?}");
+    }
+}
+
 /// Up to 16 pieces wait in memory for a client that reads slowly.
 #[tokio::test]
 async fn a_file_is_sent_in_small_pieces() {
-    let server = start_with_files().await;
+    let (server, _disk) = start_with_files().await;
     let request = Request::get("/api/v1/files/1")
         .header("host", "localhost")
         .header("authorization", format!("Bearer {}", server.listener))
@@ -245,7 +309,7 @@ async fn a_file_is_sent_in_small_pieces() {
 
 #[tokio::test]
 async fn a_player_gets_everything_at_once() {
-    let server = start_with_files().await;
+    let (server, _disk) = start_with_files().await;
     add_file(&server, 2, "gone.mp3").await;
     for start in [2000, 0, 500] {
         let sql = "insert into chapter (item_id, start_ms, title) values (1, ?1, 'c' || ?1)";
@@ -484,6 +548,187 @@ async fn a_new_duration_does_not_move_anyone() {
     assert_eq!(hear(&server, 2, 10_000, now).await["finished_at"], Value::Null);
 }
 
+/// A player that starts at 0 and only then goes to the right place, or a tap
+/// that is corrected at once.
+#[tokio::test]
+async fn a_moment_at_the_wrong_place_moves_nothing() {
+    let server = start(3).await;
+    let start = now_ms() - HOUR;
+    let moment = |position: i64, at: i64, listened: i64| json!({ "position_ms": position, "listened_at": at, "listened_ms": listened });
+    hear(&server, 1, 5 * HOUR, start).await;
+    put(&server, 2, json!({ "listened_at": start, "finished": true })).await;
+    for (place, at) in [(250, MINUTE), (9 * HOUR, 2 * MINUTE), (HOUR, 3 * MINUTE)] {
+        let answer = put(&server, 1, moment(place, start + at, 250)).await;
+        assert_eq!(answer["position_ms"], 5 * HOUR, "{place}");
+    }
+    // A moment at the right place counts.
+    let answer = put(&server, 1, moment(5 * HOUR + 250, start + 4 * MINUTE, 250)).await;
+    assert_eq!(answer["position_ms"], 5 * HOUR + 250);
+    // Whoever stays there has chosen it, also with a player that reports often.
+    let mut answer = Value::Null;
+    for n in 1..=8 {
+        answer =
+            put(&server, 1, moment(HOUR + n * 1000, start + 5 * MINUTE + n * 1000, 1000)).await;
+    }
+    assert_eq!(answer["position_ms"], HOUR + 8000);
+    // A finished book is not played again because it was opened.
+    let answer = put(&server, 2, moment(250, start + MINUTE, 250)).await;
+    assert_eq!(answer["finished_at"], start);
+    // Nothing to lose in a book that was never heard.
+    let answer = put(&server, 3, moment(HOUR, start + MINUTE, 250)).await;
+    assert_eq!(answer["position_ms"], HOUR);
+}
+
+/// A phone that leaves the house waits for an answer that never comes, and the
+/// person goes on with something else.
+#[tokio::test]
+async fn a_slow_network_is_not_a_wrong_clock() {
+    let server = start(1).await;
+    let tablet = sign_in(&server, "tablet").await;
+    let now = now_ms();
+    let uri = "/api/v1/me/progress/1";
+    let (_, answer) =
+        server.call(&tablet, Method::PUT, uri, Some(heard(2 * HOUR, now - 5000))).await;
+    assert_eq!(answer["position_ms"], 2 * HOUR);
+    let mut late = heard(HOUR, now - 45_000);
+    late["sent_at"] = (now - 45_000).into();
+    let answer = put(&server, 1, late.clone()).await;
+    assert_eq!(
+        (&answer["position_ms"], &answer["listened_at"]),
+        (&json!(2 * HOUR), &json!(now - 5000))
+    );
+    // Sent again, and faster.
+    late["sent_at"] = now.into();
+    put(&server, 1, late).await;
+    assert_eq!(sittings(&server, 1).await.len(), 2);
+}
+
+/// The phone was offline while somebody changed its clock, and changed it back.
+#[tokio::test]
+async fn a_wrong_date_does_not_win_over_what_came_after_it() {
+    let server = start(3).await;
+    let now = now_ms();
+    for (id, wrong) in [(1, now + 3 * DAY), (2, 5 * HOUR)] {
+        let reports = [
+            queued(id, HOUR, wrong),
+            queued(id, HOUR + 10_000, wrong + 10_000),
+            queued(id, 5 * HOUR, now - 10 * MINUTE),
+        ];
+        let answer = put_queue(&server, &reports).await;
+        assert_eq!(answer[0]["position_ms"], 5 * HOUR);
+        assert_eq!(answer[0]["listened_at"], now - 10 * MINUTE);
+        let places: Vec<_> = sittings(&server, id).await.iter().map(|sitting| sitting.1).collect();
+        assert_eq!(places, [5 * HOUR, HOUR + 10_000]);
+    }
+    // An empty battery, a flight, and the date comes back with the network.
+    hear(&server, 3, HOUR, now - DAY).await;
+    let reports: Vec<_> =
+        (1..=20).map(|n| queued(3, HOUR + n * 10_000, 3 * DAY + n * 10_000)).collect();
+    let answer = put_queue(&server, &reports).await;
+    assert_eq!(answer[0]["position_ms"], HOUR + 200_000);
+    assert_eq!(sittings(&server, 3).await[0].2, 200_000);
+}
+
+/// Without a battery for its clock, a device is in 1970 each time it starts.
+#[tokio::test]
+async fn a_clock_that_starts_again_keeps_the_order() {
+    let server = start(1).await;
+    hear(&server, 1, HOUR, now_ms() - DAY).await;
+    let first = (1..=100).map(|n| queued(1, HOUR + n * 10_000, n * 10_000));
+    let second = (101..=120).map(|n| queued(1, HOUR + n * 10_000, (n - 100) * 10_000));
+    let answer = put_queue(&server, &first.chain(second).collect::<Vec<_>>()).await;
+    assert_eq!(answer[0]["position_ms"], HOUR + 1_200_000);
+    let heard: Vec<_> = sittings(&server, 1).await.iter().map(|sitting| sitting.2).collect();
+    assert_eq!(heard.iter().sum::<i64>(), 1_210_000, "{heard:?}");
+}
+
+/// And it still is when it sends what it kept.
+#[tokio::test]
+async fn a_clock_that_was_never_set_keeps_the_order() {
+    let server = start(1).await;
+    let reports = [
+        queued(1, HOUR, 30 * MINUTE),
+        queued(1, HOUR + 10_000, 30 * MINUTE + 10_000),
+        // Started again.
+        queued(1, 5 * HOUR, 5 * MINUTE),
+        queued(1, 5 * HOUR + 10_000, 5 * MINUTE + 10_000),
+    ];
+    let body = Some(json!({ "sent_at": 60 * MINUTE, "reports": reports }));
+    let uri = "/api/v1/me/progress";
+    let now = now_ms();
+    let (_, answer) = server.call(&server.listener, Method::PUT, uri, body).await;
+    assert_eq!(answer[0]["position_ms"], 5 * HOUR + 10_000);
+    // The device knows how long ago it was: a newer position elsewhere wins.
+    let late = now - answer[0]["listened_at"].as_i64().unwrap();
+    assert!((53 * MINUTE..56 * MINUTE).contains(&late), "{late}");
+    let places: Vec<_> = sittings(&server, 1).await.iter().map(|s| (s.1, s.2)).collect();
+    assert_eq!(places, [(5 * HOUR + 10_000, 20_000), (HOUR + 10_000, 20_000)]);
+}
+
+/// In 1970 after a start, then set by hand to a wrong day.
+#[tokio::test]
+async fn two_kinds_of_wrong_dates_lose_no_book() {
+    let server = start(2).await;
+    let ahead = now_ms() + 3 * DAY;
+    let reports = [
+        queued(1, 5 * HOUR, 5 * HOUR),
+        queued(1, 5 * HOUR + 10_000, 5 * HOUR + 10_000),
+        queued(2, HOUR, ahead),
+        queued(2, HOUR + 10_000, ahead + 10_000),
+    ];
+    let answer = put_queue(&server, &reports).await;
+    assert_eq!(answer[0]["position_ms"], 5 * HOUR + 10_000, "{answer}");
+    assert_eq!(answer[1]["position_ms"], HOUR + 10_000);
+    for id in [1, 2] {
+        assert_eq!(sittings(&server, id).await[0].2, 20_000);
+    }
+}
+
+/// The app does not say what time it thinks it is, but its last report does.
+#[tokio::test]
+async fn one_wrong_date_does_not_change_the_others() {
+    let server = start(1).await;
+    let now = now_ms();
+    let reports = [
+        queued(1, HOUR, now - 3 * HOUR),
+        queued(1, HOUR + 10_000, now + 3 * DAY),
+        queued(1, 5 * HOUR, now - HOUR),
+    ];
+    let body = Some(json!({ "reports": reports }));
+    let uri = "/api/v1/me/progress";
+    let (_, answer) = server.call(&server.listener, Method::PUT, uri, body).await;
+    assert_eq!(
+        (&answer[0]["position_ms"], &answer[0]["listened_at"]),
+        (&json!(5 * HOUR), &json!(now - HOUR))
+    );
+}
+
+/// Less than a minute is not corrected, and must not hold up the other devices.
+#[tokio::test]
+async fn a_clock_a_little_ahead_does_not_refuse_the_others() {
+    let server = start(1).await;
+    let tablet = sign_in(&server, "tablet").await;
+    let now = now_ms();
+    let mut ahead = heard(HOUR, now + 40_000);
+    ahead["sent_at"] = (now + 40_000).into();
+    let uri = "/api/v1/me/progress/1";
+    server.call(&tablet, Method::PUT, uri, Some(ahead)).await;
+    let answer = hear(&server, 1, 5 * HOUR, now_ms()).await;
+    assert_eq!(answer["position_ms"], 5 * HOUR);
+}
+
+/// Nothing that is tapped by mistake loses a position.
+#[tokio::test]
+async fn a_book_marked_by_mistake_still_gets_its_position() {
+    let server = start(1).await;
+    let now = now_ms();
+    put(&server, 1, json!({ "listened_at": now - 2000, "finished": true })).await;
+    put(&server, 1, json!({ "listened_at": now - 1000, "finished": false })).await;
+    // The phone was offline until now.
+    let answer = hear(&server, 1, 5 * HOUR, now - HOUR).await;
+    assert_eq!(answer["position_ms"], 5 * HOUR);
+}
+
 #[tokio::test]
 async fn the_place_before_a_wrong_tap_is_kept() {
     let server = start(1).await;
@@ -621,35 +866,151 @@ async fn a_book_is_finished_when_only_the_credits_remain() {
 #[tokio::test]
 async fn a_finished_book_can_be_played_again() {
     let server = start(2).await;
-    let now = now_ms();
+    let start = now_ms() - HOUR;
     let mark = |finished: bool, at: i64| json!({ "listened_at": at, "finished": finished });
     let lists = async || {
         (ids(&get(&server, "/me/listening").await), ids(&get(&server, "/me/finished").await))
     };
-    hear(&server, 1, 9 * HOUR, now - 9000).await;
+    hear(&server, 1, 9 * HOUR, start + MINUTE).await;
     // From the page of the book, which does not know the position.
-    let answer = put(&server, 1, mark(true, now - 8000)).await;
+    let answer = put(&server, 1, mark(true, start + 2 * MINUTE)).await;
     assert_eq!(
         (&answer["position_ms"], &answer["finished_at"]),
-        (&json!(9 * HOUR), &json!(now - 8000))
+        (&json!(9 * HOUR), &json!(start + 2 * MINUTE))
     );
     assert_eq!(lists().await, (vec![], vec![1]));
     // Heard before, on a phone that was offline.
-    let answer = hear(&server, 1, 8 * HOUR, now - 8500).await;
-    assert_eq!(answer["finished_at"], now - 8000);
+    let answer = hear(&server, 1, 8 * HOUR, start + MINUTE + 30_000).await;
+    assert_eq!(answer["finished_at"], start + 2 * MINUTE);
 
-    let answer = put(&server, 1, mark(false, now - 7000)).await;
+    let answer = put(&server, 1, mark(false, start + 3 * MINUTE)).await;
     assert_eq!((&answer["position_ms"], &answer["finished_at"]), (&json!(8 * HOUR), &Value::Null));
     assert_eq!(lists().await, (vec![1], vec![]));
 
-    put(&server, 1, mark(true, now - 6000)).await;
-    hear(&server, 1, MINUTE, now - 5000).await;
+    put(&server, 1, mark(true, start + 4 * MINUTE)).await;
+    hear(&server, 1, MINUTE, start + 5 * MINUTE).await;
     assert_eq!(lists().await, (vec![1], vec![]), "played again");
 
     // A book listened to elsewhere.
-    let answer = put(&server, 2, mark(true, now - 4000)).await;
-    assert_eq!((&answer["position_ms"], &answer["finished_at"]), (&json!(0), &json!(now - 4000)));
+    let answer = put(&server, 2, mark(true, start + 6 * MINUTE)).await;
+    assert_eq!(
+        (&answer["position_ms"], &answer["finished_at"]),
+        (&json!(0), &json!(start + 6 * MINUTE))
+    );
     assert_eq!(lists().await, (vec![1], vec![2]));
+}
+
+/// The player says what was heard until it closed, a little after the tap.
+#[tokio::test]
+async fn closing_the_player_does_not_undo_finished() {
+    let server = start(1).await;
+    let start = now_ms() - HOUR;
+    hear(&server, 1, 9 * HOUR, start).await;
+    put(&server, 1, json!({ "listened_at": start + 8000, "finished": true })).await;
+    let answer = hear(&server, 1, 9 * HOUR + 10_000, start + 10_000).await;
+    assert_eq!(answer["finished_at"], start + 8000);
+    assert_eq!(answer["position_ms"], 9 * HOUR + 10_000);
+    let answer = hear(&server, 1, 9 * HOUR + 20_000, start + 20_000).await;
+    assert_eq!(answer["finished_at"], Value::Null, "still listening");
+}
+
+#[tokio::test]
+async fn a_book_that_was_never_started_is_not_in_progress() {
+    let server = start(1).await;
+    let body =
+        json!({ "position_ms": 0, "listened_at": now_ms(), "listened_ms": 0, "finished": false });
+    assert_eq!(put(&server, 1, body).await, Value::Null);
+    assert_eq!(ids(&get(&server, "/me/listening").await), [0_i64; 0]);
+    // Marked as finished by mistake: "resume" must not play it.
+    let now = now_ms();
+    put(&server, 1, json!({ "listened_at": now - 2000, "finished": true })).await;
+    let answer = put(&server, 1, json!({ "listened_at": now - 1000, "finished": false })).await;
+    assert_eq!((&answer["position_ms"], &answer["finished_at"]), (&json!(0), &Value::Null));
+    assert_eq!(ids(&get(&server, "/me/listening").await), [0_i64; 0]);
+    // Heard at last.
+    hear(&server, 1, MINUTE, now).await;
+    assert_eq!(ids(&get(&server, "/me/listening").await), [1]);
+}
+
+/// A finished book often comes from another server without a position, and with
+/// the date when it was started.
+#[tokio::test]
+async fn undoing_finished_keeps_the_date_when_a_book_was_started() {
+    let server = start(1).await;
+    let now = now_ms();
+    let sql = "insert into progress
+                   (user_id, item_id, position_ms, listened_at, started_at, finished_at)
+               values (?1, 1, 0, ?2, ?3, ?2)";
+    run(&server, sql, params![LISTENER, now - 300 * DAY, now - 330 * DAY]).await;
+    put(&server, 1, json!({ "listened_at": now - 1000, "finished": false })).await;
+    assert_eq!(ids(&get(&server, "/me/listening").await), [0_i64; 0]);
+    let answer = hear(&server, 1, MINUTE, now).await;
+    assert_eq!(answer["started_at"], now - 330 * DAY);
+}
+
+/// The clock of a computer is often a little late: the tap comes after the last
+/// position of the phone, and seems to come before it.
+#[tokio::test]
+async fn a_tap_on_a_device_a_little_late_is_not_ignored() {
+    let server = start(2).await;
+    let computer = sign_in(&server, "computer").await;
+    let now = now_ms();
+    let tap = async |item: i64, finished: bool, at: i64| {
+        let mut body = heard(3 * HOUR, at);
+        body["finished"] = finished.into();
+        let uri = format!("/api/v1/me/progress/{item}");
+        server.call(&computer, Method::PUT, &uri, Some(body)).await.1
+    };
+    hear(&server, 1, 9 * HOUR, now).await;
+    // Too old to be a late clock.
+    assert_eq!(tap(1, true, now - 70_000).await["finished_at"], Value::Null);
+    let answer = tap(1, true, now - 50_000).await;
+    assert_eq!(answer["finished_at"], now - 50_000);
+    assert_eq!((&answer["position_ms"], &answer["listened_at"]), (&json!(9 * HOUR), &json!(now)));
+    // The phone went through the credits, and that finished the book.
+    hear(&server, 2, 10 * HOUR - 70_000, now - 10_000).await;
+    assert_eq!(hear(&server, 2, 10 * HOUR, now).await["finished_at"], now);
+    assert_eq!(tap(2, false, now - 50_000).await["finished_at"], Value::Null);
+    // On one device, what the player says when it closes may arrive first.
+    let answer = put(&server, 2, json!({ "listened_at": now - 300, "finished": true })).await;
+    assert_eq!(answer["finished_at"], now - 300);
+}
+
+#[tokio::test]
+async fn the_last_tap_wins() {
+    let server = start(1).await;
+    let computer = sign_in(&server, "computer").await;
+    let now = now_ms();
+    hear(&server, 1, 9 * HOUR, now - 30_000).await;
+    put(&server, 1, json!({ "listened_at": now, "finished": true })).await;
+    // Before the other tap, and before or after what was heard last.
+    for at in [now - 40_000, now - 20_000] {
+        let body = Some(json!({ "listened_at": at, "finished": false }));
+        let uri = "/api/v1/me/progress/1";
+        let (_, answer) = server.call(&computer, Method::PUT, uri, body).await;
+        assert_eq!(answer["finished_at"], now);
+    }
+}
+
+/// The same device knows the order of what it says.
+#[tokio::test]
+async fn a_tap_sent_again_does_not_win_over_what_came_after_it() {
+    let server = start(1).await;
+    let now = now_ms();
+    let reports = [
+        queued(1, 9 * HOUR, now - 60_000),
+        json!({ "item_id": 1, "listened_at": now - 40_000, "finished": true }),
+        // Played again.
+        queued(1, HOUR, now - 20_000),
+        queued(1, HOUR + 10_000, now - 10_000),
+    ];
+    let first = put_queue(&server, &reports).await;
+    assert_eq!(
+        (&first[0]["position_ms"], &first[0]["finished_at"]),
+        (&json!(HOUR + 10_000), &Value::Null)
+    );
+    assert_eq!(put_queue(&server, &reports).await, first);
+    assert_eq!(put_queue(&server, &reports[1..2]).await, first);
 }
 
 // Lists
@@ -750,6 +1111,26 @@ async fn the_next_volume_of_each_series() {
     assert_eq!(next().await, [0_i64; 0]);
 }
 
+/// Marked by mistake, and corrected: it was not started.
+#[tokio::test]
+async fn a_volume_that_was_only_marked_still_comes_next() {
+    let server = start(2).await;
+    let sql =
+        "insert into series (id, library_id, name, key, sort_name) values (1, 1, 's', 's', 's')";
+    run(&server, sql, params![]).await;
+    let at = now_ms() - HOUR;
+    let mark = async |id: i64, finished: bool, at: i64| {
+        put(&server, id, json!({ "listened_at": at, "finished": finished })).await;
+        ids(&get(&server, "/me/next").await)
+    };
+    for id in [1, 2] {
+        add_volume(&server, 1, id, id as f64).await;
+    }
+    assert_eq!(mark(1, true, at).await, [2]);
+    assert_eq!(mark(2, true, at + 1000).await, [0_i64; 0]);
+    assert_eq!(mark(2, false, at + 2000).await, [2]);
+}
+
 #[tokio::test]
 async fn every_page_of_the_next_volumes_is_reached() {
     let server = start(0).await;
@@ -816,6 +1197,12 @@ async fn lists_only_walk_their_index() {
         (
             history::SINCE,
             vec!["SEARCH listening USING INDEX listening_by_user (user_id=? AND updated_at>?)"],
+        ),
+        (
+            bookmarks::OF_ITEM,
+            vec![
+                "SEARCH bookmark USING INDEX sqlite_autoindex_bookmark_1 (user_id=? AND item_id=? AND position_ms>?)",
+            ],
         ),
     ] {
         assert_eq!(plan(sql).await, expected);
