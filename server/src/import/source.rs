@@ -89,7 +89,8 @@ impl Source {
         // chose.
         if response.status().is_redirection() {
             return Err(refused(
-                "this address leads to another one: write the one that a browser shows in the end",
+                "this address leads to another one: write the one that a browser shows in the end, \
+                 without /login",
             ));
         }
         let found = response.status().is_success();

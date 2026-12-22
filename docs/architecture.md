@@ -113,7 +113,8 @@ What must stay true:
 - After a wrong password nothing tries it again by itself: qBittorrent would ban the server.
 - Each indexer is asked apart, because Prowlarr answers once the slowest one has.
 - A file of TorBox grows as `.chapiton-{id}` in its folder, and gets its name once it is whole. Another call goes on
-  from there.
+  from there. What comes without its length may be an error: until its end it is in `.chapiton-{id}.doubtful`, which no
+  other call reads.
 - The tests never call the real programs: `app.outside.fix` says where theirs are.
 
 ## Moving in from Audiobookshelf

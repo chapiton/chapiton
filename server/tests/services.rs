@@ -25,7 +25,9 @@ use chapiton::{
     jobs::{Stop, Task},
     services::{
         File, Fixed, Link, Place, PrivateToTorbox, Problem, Program, Service, State, Torrent,
-        audible, is_set, prowlarr, torbox,
+        audible, is_set,
+        prowlarr::{self, Release},
+        torbox,
     },
 };
 use common::Server;
@@ -892,6 +894,8 @@ struct Qbittorrent {
     late: usize,
     /// It does not understand the filters, and gives everything.
     simple: bool,
+    /// Another torrent comes after each list, before all the others.
+    grows: bool,
     files: Value,
     /// Its usual folder, that everybody shares.
     folder: String,
@@ -942,11 +946,16 @@ fn qbittorrent(state: &Shared<Qbittorrent>, seen: &Seen) -> Response {
         "app/defaultSavePath" => state.folder.clone().into_response(),
         "torrents/info" => {
             let (category, all) = (seen.query("category"), state.simple);
-            let rows = state.rows.iter();
-            let rows = rows.filter(|row| all || category.is_empty() || row["category"] == category);
+            let mut rows = state.rows.clone();
+            rows.retain(|row| all || category.is_empty() || row["category"] == category);
             let number = |name| seen.query(name).parse::<usize>().unwrap();
-            let rows = rows.skip(number("offset")).take(number("limit"));
-            let mut rows: Vec<_> = rows.cloned().collect();
+            // As from 4.3.3 to 5.1.4: from the end on, it starts again.
+            let offset = Some(number("offset")).filter(|at| *at < rows.len()).unwrap_or(0);
+            let mut rows: Vec<_> = rows.into_iter().skip(offset).take(number("limit")).collect();
+            if state.grows {
+                let new = row(&format!("{:040x}", 1_000_000 + state.rows.len()), "chapiton");
+                state.rows.insert(0, new);
+            }
             if state.late > 0 && !category.is_empty() && rows.pop().is_some() {
                 state.late -= 1;
             }
@@ -1190,14 +1199,27 @@ async fn a_torrent_that_changes_its_number_is_not_lost() {
 
 #[tokio::test]
 async fn a_long_list_is_read_to_its_end() {
-    let rows = (0..1000).map(|at| row(&format!("{at:040x}"), "chapiton")).collect();
-    let (tested, fake, _) = with_qbittorrent(rows).await;
-    let ids = [0, 499, 500, 999, 1000].map(|at| format!("{at:040x}"));
-    let states = DOWNLOAD.states(&tested.server.app, &ids).await.unwrap();
-    let states: Vec<_> = states.iter().map(|download| download.state).collect();
-    let (here, gone) = (State::Running, State::Gone);
-    assert_eq!(states, [here, here, here, here, gone]);
-    assert_eq!(fake.count("/api/v2/torrents/info"), 3);
+    // How many there are, and how many calls that takes.
+    for (count, calls) in [(199, 1), (200, 2), (499, 3), (500, 3), (501, 3), (1000, 6)] {
+        let ids: Vec<_> = (0..=count).map(|at| format!("{at:040x}")).collect();
+        let rows = ids[..count].iter().map(|id| row(id, "chapiton")).collect();
+        let (tested, fake, state) = with_qbittorrent(rows).await;
+        let app = &tested.server.app;
+        let here = async || {
+            let states = DOWNLOAD.states(app, &ids).await.unwrap();
+            let here = states.iter().take_while(|download| download.state == State::Running);
+            (here.count(), states.last().unwrap().state)
+        };
+        assert_eq!(here().await, (count, State::Gone));
+        assert_eq!(fake.count("/api/v2/torrents/info"), calls, "for {count}");
+        // One that comes between two pages moves the others, and hides none.
+        state.lock().unwrap().grows = true;
+        assert_eq!(here().await, (count, State::Gone));
+        state.lock().unwrap().grows = false;
+
+        let id = DOWNLOAD.add(app, &magnet(HASH), NO).await.unwrap();
+        assert!(DOWNLOAD.remove(app, &id, true).await.unwrap(), "with {count} others");
+    }
 }
 
 #[tokio::test]
@@ -1674,15 +1696,30 @@ async fn torbox_says_where_the_downloads_are() {
         assert_eq!(problem(BOX.files(app, "5").await), Problem::BadRelease, "{name}");
     }
 
-    let hashes: Vec<_> = (0..150).map(|at| format!("{at:040x}")).collect();
-    let hashes = [hashes, vec![hash('a'), hash('b'), "bad".to_owned()]].concat();
-    let ready = torbox::ready(app, &hashes).await.unwrap();
+    let release = |hash: String, private| Release {
+        key: hash.clone(),
+        title: "The Salt Road".to_owned(),
+        size: 5000,
+        indexer: "Site 1".to_owned(),
+        indexer_id: 1,
+        private,
+        freeleech: false,
+        seeders: None,
+        age_days: 12,
+        info_hash: Some(hash),
+        link: Link { private, place: Place::Magnet(String::new()) },
+    };
+    let mut releases: Vec<_> = (0..150).map(|at| release(format!("{at:040x}"), false)).collect();
+    releases.extend([hash('a'), hash('b'), "bad".to_owned()].map(|hash| release(hash, false)));
+    releases.push(release(hash('c'), true));
+    let ready = torbox::ready(app, &releases).await.unwrap();
     assert_eq!(
         ready.into_iter().collect::<Vec<_>>(),
         [hash('a')],
         "and nothing that was not asked"
     );
     assert_eq!(fake.count("/v1/api/torrents/checkcached"), 2);
+    assert!(!fake.seen().iter().any(|seen| seen.text().contains(&hash('c'))), "it is private");
     tested.no_secret_came_out();
 }
 
@@ -1902,8 +1939,9 @@ async fn only_the_announced_file_is_kept() {
     ];
     for (at, site) in good.into_iter().enumerate() {
         let folder = folder();
-        let (result, _, _) = fetching.fetch(folder.path(), site).await;
+        let (result, _, links) = fetching.fetch(folder.path(), site).await;
         assert!(result.is_ok(), "{at}: {result:?}");
+        assert_eq!(links, if at == 2 { 1 } else { 2 }, "{at}: an error needs a new link");
         check_book(folder.path());
     }
 
@@ -1927,6 +1965,27 @@ async fn only_the_announced_file_is_kept() {
         assert!(left.iter().all(|name| fs::metadata(name).unwrap().len() == 0), "{at}");
     }
     fetching.tested.no_secret_came_out();
+}
+
+/// The server is killed while such an error comes, and most of it is written.
+#[tokio::test]
+async fn an_error_is_not_the_start_of_a_book_after_a_kill() {
+    let (fetching, folder) = (Fetching::start().await, folder());
+    let path = folder.path();
+    let is_written = async {
+        let has_some = |name: &String| fs::metadata(name).is_ok_and(|found| found.len() > 0);
+        while !names(path).iter().any(has_some) {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        _ = fetching.fetch(path, |_, _| broken(&[b'<'; 300_000], None, true)) => panic!("it ends"),
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("nothing is written"),
+        () = is_written => {}
+    }
+    let (result, ..) = fetching.fetch(path, |_, seen| give(seen, &book())).await;
+    result.unwrap();
+    check_book(path);
 }
 
 /// It would last for ever.

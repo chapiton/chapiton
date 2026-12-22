@@ -945,7 +945,7 @@ async fn what_is_wrong_is_said_in_plain_words() {
     front.trouble("/status", Elsewhere(fake.address.clone()));
     front.trouble("/api/users", Elsewhere(fake.address.clone()));
     let moved = with(form.clone(), json!({ "address": front.address }));
-    is_said(LOOK, &moved, 502, "leads to another one").await;
+    is_said(LOOK, &moved, 502, "without /login").await;
     is_said(IMPORT, &moved, 502, "leads to another one").await;
     // Something else that says yes to everything.
     fake.trouble("/status", Answer(json!({ "isInit": false })));

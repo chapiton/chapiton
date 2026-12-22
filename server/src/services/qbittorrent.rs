@@ -1,6 +1,8 @@
 //! qBittorrent downloads torrents, and may hold many others that are not ours.
 //! What Chapiton adds has a category of its own. Nothing else is ever changed.
 
+use std::collections::HashSet;
+
 use reqwest::{
     Method, RequestBuilder, StatusCode,
     header::{AUTHORIZATION, COOKIE, HeaderName, HeaderValue, SET_COOKIE},
@@ -21,8 +23,8 @@ const CATEGORY: &str = "chapiton";
 /// Of the web API: the one of qBittorrent 4.3.3.
 const OLDEST: (u32, u32) = (2, 8);
 /// Each one may take several kilobytes: it repeats all its trackers.
-const ROWS_IN_A_CALL: usize = 500;
-const MAX_ROWS: usize = 100_000;
+const ROWS_IN_A_CALL: usize = 200;
+const MAX_CALLS: usize = 500;
 /// "Nobody knows", in seconds.
 const NEVER: i64 = 8_640_000;
 /// How many times to look for a torrent that was just added.
@@ -194,13 +196,18 @@ fn hashes_of(id: &str) -> Vec<String> {
 
 /// Every torrent, or those of a category.
 async fn list(app: &App, category: Option<&str>) -> Result<Vec<Row>> {
-    let mut all: Vec<Row> = Vec::new();
-    while all.len() < MAX_ROWS {
+    let (mut all, mut known) = (Vec::<Row>::new(), HashSet::new());
+    for _ in 0..MAX_CALLS {
         let (limit, offset) = (ROWS_IN_A_CALL.to_string(), all.len().to_string());
         let mut query = vec![("limit", limit.as_str()), ("offset", offset.as_str())];
         query.extend(category.map(|category| ("category", category)));
-        let rows: Vec<Row> = read(app, "torrents/info", &query).await?;
-        let is_last = rows.len() < ROWS_IN_A_CALL;
+        let mut rows: Vec<Row> = read(app, "torrents/info", &query).await?;
+        let is_full = rows.len() >= ROWS_IN_A_CALL;
+        // Asked for what comes after the last one, qBittorrent before 5.2 starts
+        // again from the first one. And when one is added between two calls, the
+        // others move: some of them come twice.
+        rows.retain(|row| known.insert(row.hash.clone()));
+        let is_last = !is_full || rows.is_empty();
         all.extend(rows);
         if is_last {
             // We send it back later on, and "all" is every torrent.

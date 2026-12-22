@@ -51,6 +51,7 @@ use super::{
     Download, File, PrivateToTorbox, Problem, Service, State, Torrent,
     download::all_apart,
     lost,
+    prowlarr::Release,
     public::{self, MAX_REDIRECTIONS},
     settings::{Access, Secret, access, save_key},
     short,
@@ -239,10 +240,12 @@ pub(super) async fn test(app: &App, access: &Access) -> Result<String> {
     }
 }
 
-/// Those of these torrents that TorBox has already, so that it gives them at
-/// once. Each one is an info hash of 40 digits.
-pub async fn ready(app: &App, hashes: &[String]) -> Result<HashSet<String>> {
-    let asked: HashSet<_> = hashes.iter().filter_map(|hash| check_hash(hash)).collect();
+/// The info hashes of those of these releases that TorBox has already, so that
+/// it gives them at once. It is not told about the private ones.
+pub async fn ready(app: &App, releases: &[Release]) -> Result<HashSet<String>> {
+    let public = releases.iter().filter(|release| !release.private);
+    let hashes = public.filter_map(|release| release.info_hash.as_deref());
+    let asked: HashSet<_> = hashes.filter_map(check_hash).collect();
     let mut ready = HashSet::new();
     if asked.is_empty() {
         return Ok(ready);
@@ -572,6 +575,9 @@ impl Progress<'_> {
 /// A file that is not whole yet.
 struct Part {
     path: PathBuf,
+    /// Its name while it may receive a page with an error. No other call goes on
+    /// from there.
+    doubtful: PathBuf,
     file: fs::File,
     length: u64,
     size: u64,
@@ -579,9 +585,12 @@ struct Part {
 
 impl Part {
     async fn open(path: PathBuf, size: u64) -> Result<Self> {
+        let doubtful = path.with_extension("doubtful");
+        // The server may have been killed before it took its name back.
+        let _ = fs::remove_file(&doubtful).await;
         let file = OpenOptions::new().create(true).append(true).open(&path).await?;
         let length = file.metadata().await?.len();
-        let mut part = Self { path, file, length, size };
+        let mut part = Self { path, doubtful, file, length, size };
         if length > size {
             part.empty().await?;
         }
@@ -664,6 +673,9 @@ async fn receive(link: &Url, part: &mut Part, progress: &mut Progress<'_>) -> Re
     // Else it may be a page with an error.
     let says_what_it_is =
         answer.status() == StatusCode::PARTIAL_CONTENT || answer.content_length().is_some();
+    if !says_what_it_is {
+        fs::rename(&part.path, &part.doubtful).await?;
+    }
     let mut out = BufWriter::with_capacity(PIECE, &mut part.file);
     let end = loop {
         match unless_stopped(stop, answer.chunk()).await {
@@ -687,11 +699,14 @@ async fn receive(link: &Url, part: &mut Part, progress: &mut Progress<'_>) -> Re
     // What came before a cut is kept, and the next answer goes on from it: it must
     // be the start of the file.
     let is_the_start = says_what_it_is || part.length == part.size;
-    if !is_the_start || matches!(end, Err(Error::Outside(..))) {
+    let is_kept = is_the_start && !matches!(end, Err(Error::Outside(..)));
+    if !is_kept {
         part.empty().await?;
-        return end.map(|_| false);
     }
-    end
+    if !says_what_it_is {
+        fs::rename(&part.doubtful, &part.path).await?;
+    }
+    end.map(|is_good| is_good && is_kept)
 }
 
 /// Asks for a file from this byte on. The key does not go there.
