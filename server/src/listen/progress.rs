@@ -159,26 +159,31 @@ fn correct_dates(reports: &mut [Report], sent_at: Option<i64>, now: i64) {
     for report in &mut *reports {
         report.listened_at = report.listened_at.clamp(0, MAX_DATE);
     }
-    let newest = reports.iter().map(|report| report.listened_at).max().unwrap_or(0);
-    // Nobody listened in the future: without `sent_at`, a clock that is ahead
-    // is still noticed.
-    let clock = sent_at.map_or(newest.max(now), |sent_at| sent_at.clamp(0, MAX_DATE));
+    // Nobody listened in the future: without `sent_at`, a clock that is still
+    // ahead is noticed in the last report.
+    let last = reports.last().map_or(0, |report| report.listened_at);
+    let clock = sent_at.map_or(last.max(now), |sent_at| sent_at.clamp(0, MAX_DATE));
     let all = correction(now, clock);
     // Some dates may still be impossible: the clock was wrong for a while, and
     // is right again. They come just before what was heard next.
     let mut next = now;
-    let mut last_wrong = None;
+    // The wrong date that comes after this one, and what was added to it.
+    let mut wrong: Option<(i64, i64)> = None;
     for report in reports.iter_mut().rev() {
-        let at = report.listened_at + all;
-        if (MIN_DATE..=now + MINUTE_MS).contains(&at) {
-            report.listened_at = at;
-            next = at - MINUTE_MS;
-            last_wrong = None;
+        let said = report.listened_at;
+        if (MIN_DATE..=now + MINUTE_MS).contains(&(said + all)) {
+            report.listened_at = said + all;
+            wrong = None;
         } else {
-            let last = *last_wrong.get_or_insert(report.listened_at);
-            let at = report.listened_at + correction(next, last);
-            report.listened_at = at.clamp(0, now + MINUTE_MS);
+            // A clock that goes back was started again: another correction.
+            let add = match wrong {
+                Some((later, add)) if said <= later => add,
+                _ => correction(next, said),
+            };
+            wrong = Some((said, add));
+            report.listened_at = (said + add).max(0);
         }
+        next = report.listened_at - MINUTE_MS;
     }
     reports.sort_by_key(|report| report.listened_at);
 }
@@ -244,10 +249,7 @@ fn apply(t: &Transaction, user: &User, report: &Report, at: i64, now: i64) -> Re
     let last_heard = if stored.position_ms > 0 { past(stored.listened_at) } else { 0 };
     let last_finished = stored.finished_at.map_or(0, past);
     let moved = position.filter(|_| chosen && at >= last_heard);
-    let marked = report.finished.filter(|finished| {
-        // Nobody is in the middle of a book that was never started.
-        (*finished || !is_new) && at >= last_heard.max(last_finished)
-    });
+    let marked = report.finished.filter(|_| at >= last_heard.max(last_finished));
     if moved.is_none() && marked.is_none() {
         return Ok(());
     }
@@ -259,6 +261,13 @@ fn apply(t: &Transaction, user: &User, report: &Report, at: i64, now: i64) -> Re
         // Or it was marked as finished after this was heard, or while it was.
         in_credits(position, duration) && arrived || last_finished > at - heard
     });
+    if position == 0 && !finished {
+        // Nobody is in the middle of a book that was never started, nor of one
+        // that was only marked as finished by mistake.
+        t.prepare_cached("delete from progress where user_id = ?1 and item_id = ?2")?
+            .execute([user.id, report.item_id])?;
+        return Ok(());
+    }
     t.prepare_cached(
         "insert into progress (user_id, item_id, position_ms, listened_at, started_at, finished_at)
          values (?1, ?2, ?3, ?4, ?5, ?6)

@@ -41,7 +41,8 @@ library, and that a small home machine does not notice.
   there. Code that writes a position without a report (an import) must also write a sitting, or that place can be lost.
 - A device keeps its reports until the server answers 200, then forgets them. Sending them again changes nothing. It
   says `sent_at`, its own time, so that the server notices a wrong clock. It sends them in the order in which they were
-  heard: a date before 2020 or in the future takes its place from what comes after it in the same request.
+  heard: a date before 2020 or in the future takes its place from what comes after it in the same request. If such dates
+  need more than one request, the device corrects them itself: the server would keep the end of the first one.
 - A player reports every 10 to 30 seconds, when it stops, and just before a jump.
 
 ## Files

@@ -629,6 +629,52 @@ async fn a_wrong_date_does_not_win_over_what_came_after_it() {
     assert_eq!(sittings(&server, 3).await[0].2, 200_000);
 }
 
+/// Without a battery for its clock, a device is in 1970 each time it starts.
+#[tokio::test]
+async fn a_clock_that_starts_again_keeps_the_order() {
+    let server = start(1).await;
+    hear(&server, 1, HOUR, now_ms() - DAY).await;
+    let first = (1..=100).map(|n| queued(1, HOUR + n * 10_000, n * 10_000));
+    let second = (101..=120).map(|n| queued(1, HOUR + n * 10_000, (n - 100) * 10_000));
+    let answer = put_queue(&server, &first.chain(second).collect::<Vec<_>>()).await;
+    assert_eq!(answer[0]["position_ms"], HOUR + 1_200_000);
+    let heard: Vec<_> = sittings(&server, 1).await.iter().map(|sitting| sitting.2).collect();
+    assert_eq!(heard.iter().sum::<i64>(), 1_210_000, "{heard:?}");
+}
+
+/// The app does not say what time it thinks it is, but its last report does.
+#[tokio::test]
+async fn one_wrong_date_does_not_change_the_others() {
+    let server = start(1).await;
+    let now = now_ms();
+    let reports = [
+        queued(1, HOUR, now - 3 * HOUR),
+        queued(1, HOUR + 10_000, now + 3 * DAY),
+        queued(1, 5 * HOUR, now - HOUR),
+    ];
+    let body = Some(json!({ "reports": reports }));
+    let uri = "/api/v1/me/progress";
+    let (_, answer) = server.call(&server.listener, Method::PUT, uri, body).await;
+    assert_eq!(
+        (&answer[0]["position_ms"], &answer[0]["listened_at"]),
+        (&json!(5 * HOUR), &json!(now - HOUR))
+    );
+}
+
+/// Less than a minute is not corrected, and must not hold up the other devices.
+#[tokio::test]
+async fn a_clock_a_little_ahead_does_not_refuse_the_others() {
+    let server = start(1).await;
+    let tablet = sign_in(&server, "tablet").await;
+    let now = now_ms();
+    let mut ahead = heard(HOUR, now + 40_000);
+    ahead["sent_at"] = (now + 40_000).into();
+    let uri = "/api/v1/me/progress/1";
+    server.call(&tablet, Method::PUT, uri, Some(ahead)).await;
+    let answer = hear(&server, 1, 5 * HOUR, now_ms()).await;
+    assert_eq!(answer["position_ms"], 5 * HOUR);
+}
+
 /// Nothing that is tapped by mistake loses a position.
 #[tokio::test]
 async fn a_book_marked_by_mistake_still_gets_its_position() {
@@ -832,6 +878,12 @@ async fn a_book_that_was_never_started_is_not_in_progress() {
     let body =
         json!({ "position_ms": 0, "listened_at": now_ms(), "listened_ms": 0, "finished": false });
     assert_eq!(put(&server, 1, body).await, Value::Null);
+    assert_eq!(ids(&get(&server, "/me/listening").await), [0_i64; 0]);
+    // Marked as finished by mistake: "resume" must not play it.
+    let now = now_ms();
+    put(&server, 1, json!({ "listened_at": now - 2000, "finished": true })).await;
+    let answer = put(&server, 1, json!({ "listened_at": now - 1000, "finished": false })).await;
+    assert_eq!(answer, Value::Null);
     assert_eq!(ids(&get(&server, "/me/listening").await), [0_i64; 0]);
 }
 
