@@ -105,6 +105,15 @@ pub async fn add(app: &App, kind: &'static Kind, key: String, payload: Value) ->
     Ok(added)
 }
 
+/// Says how far a job is, from 0 to 1000. Not for each file: a few times per
+/// second at most.
+pub async fn report(app: &App, task: &Task, progress: u16) -> Result<()> {
+    let (id, progress) = (task.id, progress.min(1000));
+    let sql = "update job set progress = ?2 where id = ?1";
+    app.db.write(move |t| Ok(t.execute(sql, (id, progress))?)).await?;
+    Ok(())
+}
+
 pub fn admin_routes() -> Router<App> {
     Router::new()
 }

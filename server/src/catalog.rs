@@ -1,7 +1,7 @@
 //! Libraries and the items they hold.
 
 use rusqlite::{
-    Connection, OptionalExtension, params,
+    Connection, OptionalExtension, Row, params,
     types::{Value, ValueRef},
 };
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,16 @@ use crate::{Error, Result};
 
 /// The longest page a client may ask for. Nothing returns a whole library.
 pub const MAX_PAGE: u32 = 200;
+
+/// What `Item::read` expects at the start of a row. A list may select more
+/// columns after these: the first one is number `Item::COLUMNS`.
+macro_rules! item_columns {
+    () => {
+        "item.id, item.title, item.subtitle, item.author, item.duration_ms, item.size,
+         item.cover, item.color, item.missing_at is not null"
+    };
+}
+pub(crate) use item_columns;
 
 /// The order of a list. Each one needs its own index.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
@@ -26,20 +36,22 @@ impl Sort {
     /// skip, so the last page costs the same as the first one.
     pub const fn sql(self) -> &'static str {
         match self {
-            Self::Title => {
-                "select id, title, sort_title, author, duration_ms, size
-                 from item
+            Self::Title => concat!(
+                "select ",
+                item_columns!(),
+                ", sort_title from item
                  where library_id = ?1 and (sort_title, id) > (?2, ?3)
                  order by sort_title, id
                  limit ?4"
-            }
-            Self::Added => {
-                "select id, title, added_at, author, duration_ms, size
-                 from item
+            ),
+            Self::Added => concat!(
+                "select ",
+                item_columns!(),
+                ", added_at from item
                  where library_id = ?1 and (added_at, id) < (?2, ?3)
                  order by added_at desc, id desc
                  limit ?4"
-            }
+            ),
         }
     }
 
@@ -69,13 +81,40 @@ pub struct Library {
     pub items: i64,
 }
 
+/// A book as every list shows it.
 #[derive(Debug, Serialize)]
 pub struct Item {
     pub id: i64,
     pub title: String,
+    pub subtitle: String,
     pub author: String,
     pub duration_ms: i64,
     pub size: i64,
+    /// Changes with the picture. 0 without a cover.
+    pub cover: i64,
+    /// The main colour of the cover, as #rrggbb, or empty.
+    pub color: String,
+    /// Its files are gone. It cannot be played.
+    pub missing: bool,
+}
+
+impl Item {
+    pub const COLUMNS: usize = 9;
+
+    /// Reads the row of a query that starts with `item_columns!()`.
+    pub fn read(row: &Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            subtitle: row.get(2)?,
+            author: row.get(3)?,
+            duration_ms: row.get(4)?,
+            size: row.get(5)?,
+            cover: row.get(6)?,
+            color: row.get(7)?,
+            missing: row.get(8)?,
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -124,20 +163,14 @@ pub fn page(
         if items.len() == limit {
             return Ok(Page { items, next: last });
         }
-        let id = row.get(0)?;
+        let item = Item::read(row)?;
         if items.len() + 1 == limit {
-            last = Some(match row.get_ref(2)? {
-                ValueRef::Integer(key) => format!("{id}:{key}"),
-                key => format!("{id}:{}", key.as_str().map_err(rusqlite::Error::from)?),
+            last = Some(match row.get_ref(Item::COLUMNS)? {
+                ValueRef::Integer(key) => format!("{}:{key}", item.id),
+                key => format!("{}:{}", item.id, key.as_str().map_err(rusqlite::Error::from)?),
             });
         }
-        items.push(Item {
-            id,
-            title: row.get(1)?,
-            author: row.get(3)?,
-            duration_ms: row.get(4)?,
-            size: row.get(5)?,
-        });
+        items.push(item);
     }
     Ok(Page { items, next: None })
 }
