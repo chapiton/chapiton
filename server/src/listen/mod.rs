@@ -4,7 +4,7 @@ pub mod bookmarks;
 mod files;
 pub mod history;
 pub mod lists;
-mod progress;
+pub(crate) mod progress;
 
 use axum::{
     Json, Router,
@@ -22,7 +22,7 @@ const DAY_MS: i64 = 24 * 60 * MINUTE_MS;
 /// Enough for 200 reports, or for the longest note.
 const MAX_BODY: usize = 64 * 1024;
 /// 10,000 hours, for a position that a client sends.
-const MAX_POSITION_MS: i64 = 10_000 * 60 * MINUTE_MS;
+pub(crate) const MAX_POSITION_MS: i64 = 10_000 * 60 * MINUTE_MS;
 
 pub fn routes() -> Router<App> {
     Router::new()

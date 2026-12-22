@@ -32,6 +32,7 @@ use crate::{
     app::{App, now_ms},
     backup,
     catalog::MAX_PAGE,
+    import,
 };
 
 mod runner;
@@ -39,7 +40,7 @@ mod runner;
 pub use runner::{Jobs, Rules, start, start_with};
 
 /// Every kind of work that the server knows.
-pub const KINDS: &[&Kind] = &[&backup::DAILY];
+pub const KINDS: &[&Kind] = &[&backup::DAILY, &import::KIND];
 
 pub type Running = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 

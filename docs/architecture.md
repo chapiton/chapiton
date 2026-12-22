@@ -103,6 +103,22 @@ library, and that a small home machine does not notice.
   module starts by itself could write what it learnt from the old content in the new one. Adding a job from there is
   fine.
 
+## Moving in from Audiobookshelf
+
+- `import/` reads a running server, with GET only. There is no API compatible with its apps.
+- Its address and its token are in memory until the import starts (`App::import`), and nowhere else. An import that a
+  restart interrupts is failed and must be started again. This is safe: what is already here does not change.
+- An answer can have every file of every book that a person started. It is parsed while it arrives (`source.rs`), and
+  only the fields that are named there stay in memory. A field may be missing or have another type (`loose.rs`).
+- Each kind of text has a maximum length, and the end of a longer one is passed over while it arrives (`loose::Short`).
+  What has such a text, or no number, is left out and reported. A title is never cut to be compared.
+- A look lasts 2 minutes at most, whatever the other server does. Two people never move into one account.
+- **A book that may be one of two is no match**, in both directions. ASIN, ISBN, path, then title and author. The
+  durations must agree to 1 % or one minute in every case, because a position is a place in a recording.
+- A position goes through `listen::progress::apply` as five seconds heard on a device called "Audiobookshelf", at the
+  date of the other server. So the newest wins, and an older place is still in the history.
+- The result of the last import is in `setting`, not in the job, which may be deleted.
+
 ## Rules for what comes next
 
 - **Scan.** Compare path, size and date first. Open a file only if one of them changed. Inodes may help to recognise a
@@ -110,8 +126,6 @@ library, and that a small home machine does not notice.
 - **Audio files.** Write a new file next to the old one, check it (duration, chapters), then replace the old one by a
   rename. Do not start ffmpeg to change a tag.
 - **Requests and library share the database.** Whether a book is already there is one query, made before any search.
-- **Moving in from Audiobookshelf.** One module reads the answers of a running server and writes people and positions
-  here. There is no API compatible with its apps.
 - **Other programs.** `services/` has one file for each program that the server talks to, and one shared HTTP client.
 
 ## Why Rust and Svelte
