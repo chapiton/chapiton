@@ -7,6 +7,8 @@ use axum::{
 };
 use serde_json::json;
 
+use crate::services::{Problem, Service};
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
@@ -32,6 +34,9 @@ pub enum Error {
     /// no key and no address in it.
     #[error("{0}")]
     Service(String),
+    /// The same, for the programs of `services/`: the caller can tell why.
+    #[error("{0}: {1}")]
+    Outside(Service, Problem),
     /// Said in every case: only a person can do something about it.
     #[error("the disk is full")]
     DiskFull,
@@ -92,7 +97,7 @@ impl IntoResponse for Error {
             Self::TooManyTries => StatusCode::TOO_MANY_REQUESTS,
             Self::Forbidden | Self::UnknownHost => StatusCode::FORBIDDEN,
             Self::Conflict(_) => StatusCode::CONFLICT,
-            Self::Service(_) => StatusCode::BAD_GATEWAY,
+            Self::Service(_) | Self::Outside(..) => StatusCode::BAD_GATEWAY,
             Self::DiskFull => {
                 tracing::error!("the disk is full");
                 StatusCode::INSUFFICIENT_STORAGE
@@ -106,6 +111,11 @@ impl IntoResponse for Error {
         } else {
             self.to_string()
         };
-        (status, Json(json!({ "error": message }))).into_response()
+        let mut body = json!({ "error": message });
+        if let Self::Outside(service, problem) = self {
+            body["service"] = json!(service);
+            body["problem"] = json!(problem);
+        }
+        (status, Json(body)).into_response()
     }
 }

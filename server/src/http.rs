@@ -10,7 +10,8 @@ use axum::{
 };
 
 use crate::{
-    Error, Result, accounts, app::App, backup, browse, db::Db, import, jobs, listen, scan, web,
+    Error, Result, accounts, app::App, backup, browse, db::Db, import, jobs, listen, scan,
+    services, web,
 };
 
 /// `hosts` are the domain names that the server is reached by, if any.
@@ -40,12 +41,14 @@ fn api(app: &App) -> Router<App> {
         .merge(import::admin_routes())
         .merge(jobs::admin_routes())
         .merge(scan::admin_routes())
+        .merge(services::admin_routes())
         .route_layer(middleware::from_fn(accounts::require_admin));
     Router::new()
         .merge(accounts::routes())
         .merge(browse::routes())
         .merge(listen::routes())
         .merge(scan::routes())
+        .merge(services::routes())
         .merge(admin)
         .route_layer(user())
         .merge(accounts::public_routes())

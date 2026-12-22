@@ -109,6 +109,46 @@ library, and that a small home machine does not notice.
   restore` moves a damaged database aside, and an error after that says where it is. `Error::DiskFull` says that the
   disk is full in plain words everywhere, with the status 507.
 
+## Other programs
+
+`services/` has one file for each program that the server talks to, and one shared HTTP client. These types are all that
+the rest of the server needs from it:
+
+- `Release`: something that can be downloaded, found by `prowlarr::search`. Its `key` names it from one search to the
+  next. Its `link` may name an account of a tracker: store it, never send it to a client. It also keeps whether the
+  release is private: a magnet never tells it.
+- `Torrent`: what `prowlarr::torrent` makes of a link, with its info hash. It is private if the release or the file says
+  so.
+- `Program`: qBittorrent or TorBox. `add` gives an id, then `states`, `files` and `remove` take it. No trait: there are
+  two of them. `files` is an error while nobody knows them. `remove` gives `false` if nothing of ours was there.
+- `Download`: where one is. `State` is `waiting`, `running`, `done`, `stuck`, `failed` or `gone`.
+- `Problem`: why a program did not do what was asked. `is_of_the_release` tells a bad release from a program that is
+  away for a while: only the first one is worth another release.
+
+What must stay true:
+
+- **A secret never comes out**: not in an answer, a log, an error or a `Debug` output. Addresses are secrets too: many
+  hold a key. A stored key goes to the address it was typed for, and nowhere else: the client follows no redirection by
+  itself.
+- **Only what Chapiton added is changed.** In qBittorrent it has the category `chapiton`, in TorBox the tag `chapiton`.
+  Both are checked again on our side before each removal. A torrent that qBittorrent already has elsewhere is not added.
+- **Each download of qBittorrent has a folder of its own**, `chapiton/{info hash}` in its usual folder. The files are
+  only removed with the torrent if it is still there, and if no other torrent has its files in it. Else they stay.
+- **A private torrent does not go to TorBox**, whose servers would use the account of the person on the tracker. The
+  caller of `add` has to say that an administrator allowed it, for the tracker of this very torrent.
+- **What TorBox receives gets its tag, or is taken back**, whatever fails in between and even if nobody waits any more.
+  What cannot be taken back at once is tried again by the next `add`, until the server stops.
+- **An address that a stranger wrote only leads to the Internet**: a redirection, or a link in an answer. `public::ask`
+  is the only way to follow one. It checks numbers itself, and names at the moment of the connection, for each hop. Only
+  the address that an administrator typed may be private, and no link leads back to it.
+- **A path from outside is checked** by `Program::files`, and again before a file is written.
+- After a wrong password nothing tries it again by itself: qBittorrent would ban the server.
+- Each indexer is asked apart, because Prowlarr answers once the slowest one has.
+- A file of TorBox grows as `.chapiton-{id}` in its folder, and gets its name once it is whole. Another call goes on
+  from there. What comes without its length may be an error: until its end it is in `.chapiton-{id}.doubtful`, which no
+  other call reads.
+- The tests never call the real programs: `app.outside.fix` says where theirs are.
+
 ## Moving in from Audiobookshelf
 
 - `import/` reads a running server, with GET only. There is no API compatible with its apps.
@@ -132,7 +172,6 @@ library, and that a small home machine does not notice.
 - **Audio files.** Write a new file next to the old one, check it (duration, chapters), then replace the old one by a
   rename. Do not start ffmpeg to change a tag.
 - **Requests and library share the database.** Whether a book is already there is one query, made before any search.
-- **Other programs.** `services/` has one file for each program that the server talks to, and one shared HTTP client.
 
 ## Why Rust and Svelte
 
