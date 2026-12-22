@@ -19,23 +19,8 @@ use lofty::{
 use mp4ameta::{DataIdent, ReadConfig};
 
 use super::{cover, frames, id3, names, source::Source, tags::Tags};
-use crate::{Error, Result, jobs::Stop};
+use crate::{Error, Result, catalog::extension, jobs::Stop};
 
-/// The files that make a book, and what a browser calls them.
-const FORMATS: [(&str, &str); 12] = [
-    ("mp3", "audio/mpeg"),
-    ("m4b", "audio/mp4"),
-    ("m4a", "audio/mp4"),
-    ("mp4", "audio/mp4"),
-    ("aac", "audio/aac"),
-    ("flac", "audio/flac"),
-    ("ogg", "audio/ogg"),
-    ("oga", "audio/ogg"),
-    ("opus", "audio/ogg"),
-    ("wav", "audio/wav"),
-    ("aif", "audio/aiff"),
-    ("aiff", "audio/aiff"),
-];
 /// Sound that no browser plays: better said than left out in silence.
 const OTHERS: [&str; 8] = ["aax", "aaxc", "wma", "ape", "mka", "wv", "amr", "ra"];
 
@@ -59,16 +44,6 @@ pub struct Sound {
     pub chapters: Vec<(i64, String)>,
     pub tags: Tags,
     pub picture: Option<Vec<u8>>,
-}
-
-fn extension(name: &str) -> String {
-    name.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase()).unwrap_or_default()
-}
-
-/// `None` if it is not an audio file that can be played.
-pub fn mime(name: &str) -> Option<&'static str> {
-    let extension = extension(name);
-    FORMATS.iter().find(|(known, _)| *known == extension).map(|(_, mime)| *mime)
 }
 
 pub fn is_unplayable(name: &str) -> bool {

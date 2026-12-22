@@ -12,7 +12,7 @@ use std::{
 use sha2::{Digest, Sha256};
 
 use super::{Problem, Reason, audio, names};
-use crate::text;
+use crate::{catalog::mime, text};
 
 /// Not for people: thumbnails, bins and the like of file servers and systems.
 const IGNORED: [&str; 7] = [
@@ -240,7 +240,7 @@ impl Walk {
             }
             let picture = picture_rank(name).map(|rank| (u8::from(disc.is_some()), rank));
             let is_json = name == "metadata.json" && disc.is_none();
-            let is_sound = audio::mime(name).is_some();
+            let is_sound = mime(name).is_some();
             if audio::is_unplayable(name) {
                 self.problem(&path, Reason::FormatNotSupported);
             }
@@ -378,7 +378,7 @@ pub fn is_ignored(name: &str) -> bool {
 }
 
 fn is_wanted(name: &str) -> bool {
-    name == "metadata.json" || audio::mime(name).is_some() || picture_rank(name).is_some()
+    name == "metadata.json" || mime(name).is_some() || picture_rank(name).is_some()
 }
 
 fn picture_rank(name: &str) -> Option<usize> {

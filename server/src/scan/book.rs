@@ -13,7 +13,7 @@ use super::{
     names,
     walk::{Book, File},
 };
-use crate::{Error, Result, jobs::Stop, metadata::Metadata, text::key};
+use crate::{Error, Result, catalog::mime, jobs::Stop, metadata::Metadata, text::key};
 
 /// One audio file, as the database keeps it.
 #[derive(Default)]
@@ -277,7 +277,7 @@ fn describe(book: &Book, mut metadata: Metadata, tags: Metadata, title: String) 
     fill(&mut metadata, tags);
     fill(&mut metadata, Metadata { title, ..Metadata::default() });
     // The only file of the book gives it its name, without ".m4b".
-    let path = match audio::mime(&book.path).and_then(|_| book.path.rsplit_once('.')) {
+    let path = match mime(&book.path).and_then(|_| book.path.rsplit_once('.')) {
         Some((path, _)) if book.sounds.iter().any(|file| file.path == book.path) => path,
         _ => &book.path,
     };

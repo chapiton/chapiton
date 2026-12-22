@@ -33,15 +33,27 @@ library, and that a small home machine does not notice.
 ## Positions
 
 - **The newest wins, by the time when the person was there**, not by the time when the report arrives.
-- **Only what was heard moves a position.** A player that has just loaded, or that closes, says 0. A tap on a chapter
-  counts once something was heard there.
+- **Only what was heard moves a position.** A player that has just loaded, or that closes, says 0. A jump counts once
+  five seconds were heard there, in one report or in several: a player often starts at 0 for a moment.
 - Positions are stored as they came, and limited to the duration when they are read. A scan that loses a file for a day
   moves nobody. A scan must update the row of a book, never replace it: the positions go with the row.
 - `listening` has one row for each sitting. After a jump there is a new row, so the place before a wrong tap is still
   there. Code that writes a position without a report (an import) must also write a sitting, or that place can be lost.
 - A device keeps its reports until the server answers 200, then forgets them. Sending them again changes nothing. It
-  says `sent_at`, its own time, so that the server notices a wrong clock.
+  says `sent_at`, its own time, so that the server notices a wrong clock. It sends them in the order in which they were
+  heard: a date before 2020 or in the future takes its place from what comes after it in the same request. If such dates
+  need more than one request, the device corrects them itself: the server would keep the end of the first one.
+- A tap on "finished" or "not finished" may be up to one minute older than the last position: the clock of another device
+  is often a little late. A position may not.
+- A book that was only marked, then marked back, keeps its row at 0, off the home page. The row holds the date when the
+  book was started, and tells an import that somebody decided.
 - A player reports every 10 to 30 seconds, when it stops, and just before a jump.
+
+## Files
+
+- **The database is not trusted to say which file to send.** It may be a copy from another machine. `GET /files/{id}`
+  follows the links, then sends only a file below its library folder, with an extension of `catalog::AUDIO`, and never
+  one below the folder of the server. So a library folder inside `/data` cannot be played.
 
 ## One place for each thing
 
@@ -84,6 +96,62 @@ library, and that a small home machine does not notice.
 - A cover is named after its content. Its address never shows another picture, and a browser asks for it once. One that
   is lost, because an old backup came back, is made again by the next scan.
 
+## Other programs
+
+`services/` has one file for each program that the server talks to, and one shared HTTP client. These types are all that
+the rest of the server needs from it:
+
+- `Release`: something that can be downloaded, found by `prowlarr::search`. Its `key` names it from one search to the
+  next. Its `link` may name an account of a tracker: store it, never send it to a client. It also keeps whether the
+  release is private: a magnet never tells it.
+- `Torrent`: what `prowlarr::torrent` makes of a link, with its info hash. It is private if the release or the file says
+  so.
+- `Program`: qBittorrent or TorBox. `add` gives an id, then `states`, `files` and `remove` take it. No trait: there are
+  two of them. `files` is an error while nobody knows them. `remove` gives `false` if nothing of ours was there.
+- `Download`: where one is. `State` is `waiting`, `running`, `done`, `stuck`, `failed` or `gone`.
+- `Problem`: why a program did not do what was asked. `is_of_the_release` tells a bad release from a program that is
+  away for a while: only the first one is worth another release.
+
+What must stay true:
+
+- **A secret never comes out**: not in an answer, a log, an error or a `Debug` output. Addresses are secrets too: many
+  hold a key. A stored key goes to the address it was typed for, and nowhere else: the client follows no redirection by
+  itself.
+- **Only what Chapiton added is changed.** In qBittorrent it has the category `chapiton`, in TorBox the tag `chapiton`.
+  Both are checked again on our side before each removal. A torrent that qBittorrent already has elsewhere is not added.
+- **Each download of qBittorrent has a folder of its own**, `chapiton/{info hash}` in its usual folder. The files are
+  only removed with the torrent if it is still there, and if no other torrent has its files in it. Else they stay.
+- **A private torrent does not go to TorBox**, whose servers would use the account of the person on the tracker. The
+  caller of `add` has to say that an administrator allowed it, for the tracker of this very torrent.
+- **What TorBox receives gets its tag, or is taken back**, whatever fails in between and even if nobody waits any more.
+  What cannot be taken back at once is tried again by the next `add`, until the server stops.
+- **An address that a stranger wrote only leads to the Internet**: a redirection, or a link in an answer. `public::ask`
+  is the only way to follow one. It checks numbers itself, and names at the moment of the connection, for each hop. Only
+  the address that an administrator typed may be private, and no link leads back to it.
+- **A path from outside is checked** by `Program::files`, and again before a file is written.
+- After a wrong password nothing tries it again by itself: qBittorrent would ban the server.
+- Each indexer is asked apart, because Prowlarr answers once the slowest one has.
+- A file of TorBox grows as `.chapiton-{id}` in its folder, and gets its name once it is whole. Another call goes on
+  from there. What comes without its length may be an error: until its end it is in `.chapiton-{id}.doubtful`, which no
+  other call reads.
+- The tests never call the real programs: `app.outside.fix` says where theirs are.
+
+## Moving in from Audiobookshelf
+
+- `import/` reads a running server, with GET only. There is no API compatible with its apps.
+- Its address and its token are in memory until the import starts (`App::import`), and nowhere else. An import that a
+  restart interrupts is failed and must be started again. This is safe: what is already here does not change.
+- An answer can have every file of every book that a person started. It is parsed while it arrives (`source.rs`), and
+  only the fields that are named there stay in memory. A field may be missing or have another type (`loose.rs`).
+- Each kind of text has a maximum length, and the end of a longer one is passed over while it arrives (`loose::Short`).
+  What has such a text, or no number, is left out and reported. A title is never cut to be compared.
+- A look lasts 2 minutes at most, whatever the other server does. Two people never move into one account.
+- **A book that may be one of two is no match**, in both directions. ASIN, ISBN, path, then title and author. The
+  durations must agree to 1 % or one minute in every case, because a position is a place in a recording.
+- A position goes through `listen::progress::apply` as five seconds heard on a device called "Audiobookshelf", at the
+  date of the other server. So the newest wins, and an older place is still in the history.
+- The result of the last import is in `setting`, not in the job, which may be deleted.
+
 ## Rules for what comes next
 
 - **Background jobs.** The queue is in the database and survives a restart. Every job has a time limit and a number of
@@ -91,9 +159,6 @@ library, and that a small home machine does not notice.
 - **Audio files.** Write a new file next to the old one, check it (duration, chapters), then replace the old one by a
   rename. Do not start ffmpeg to change a tag.
 - **Requests and library share the database.** Whether a book is already there is one query, made before any search.
-- **Moving in from Audiobookshelf.** One module reads the answers of a running server and writes people and positions
-  here. There is no API compatible with its apps.
-- **Other programs.** `services/` has one file for each program that the server talks to, and one shared HTTP client.
 
 ## Why Rust and Svelte
 

@@ -121,7 +121,8 @@ pub const NEXT: &str = concat!(
              and (later.finished_at, later.item_id) > (done.finished_at, done.item_id))
        and not exists (select 1 from item_series edition
            cross join progress on user_id = ?1 and progress.item_id = edition.item_id
-           where edition.series_id = following.series_id and edition.number = following.number)
+           where edition.series_id = following.series_id and edition.number = following.number
+             and position_ms > 0)
      order by done.finished_at desc, done.item_id desc, volume.series_id desc"
 );
 

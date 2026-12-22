@@ -1,5 +1,7 @@
 //! Libraries and the items they hold.
 
+use std::{ffi::OsStr, path::Path};
+
 use rusqlite::{
     Connection, OptionalExtension, Row, Rows, params,
     types::{Value, ValueRef},
@@ -12,6 +14,34 @@ use crate::{Error, Result, text};
 pub const MAX_PAGE: u32 = 200;
 /// Of a letter to start from. The rest of it is not read.
 const MAX_FROM: usize = 32;
+
+/// The files that make a book, and what a browser calls them. Nothing else is
+/// ever sent from the folder of a library.
+const AUDIO: [(&str, &str); 12] = [
+    ("mp3", "audio/mpeg"),
+    ("m4b", "audio/mp4"),
+    ("m4a", "audio/mp4"),
+    ("mp4", "audio/mp4"),
+    ("aac", "audio/aac"),
+    ("flac", "audio/flac"),
+    ("ogg", "audio/ogg"),
+    ("oga", "audio/ogg"),
+    ("opus", "audio/ogg"),
+    ("wav", "audio/wav"),
+    ("aif", "audio/aiff"),
+    ("aiff", "audio/aiff"),
+];
+
+/// `None` if it is not an audio file that can be played.
+pub fn mime(name: &str) -> Option<&'static str> {
+    let extension = extension(name);
+    AUDIO.iter().find(|(known, _)| *known == extension).map(|(_, mime)| *mime)
+}
+
+pub fn extension(name: &str) -> String {
+    let extension = Path::new(name).extension().and_then(OsStr::to_str);
+    extension.unwrap_or_default().to_ascii_lowercase()
+}
 
 /// What `Item::read` expects at the start of a row. A list may select more
 /// columns after these: the first one is number `Item::COLUMNS`.

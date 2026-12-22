@@ -7,12 +7,11 @@ use std::collections::HashSet;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use super::{
-    audio,
     book::{Content, Track},
     cover::Cover,
     walk::Book,
 };
-use crate::{Error, Result, app::now_ms, metadata};
+use crate::{Error, Result, app::now_ms, catalog::mime, metadata};
 
 const PAGE: i64 = 200;
 /// Of a file: disc, track, and whether its tags describe the book.
@@ -277,7 +276,7 @@ fn write_files(t: &Transaction, item: i64, tracks: &[Track]) -> Result<()> {
             track.modified_at,
             start,
             track.duration_ms,
-            audio::mime(&track.path).unwrap_or_default(),
+            mime(&track.path).unwrap_or_default(),
             track.codec,
             (track.size as f64 * 8.0 / seconds) as i64,
             track.channels,

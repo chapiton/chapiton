@@ -20,11 +20,11 @@ use tokio::sync::Notify;
 use crate::{
     Error, Result,
     app::{App, now_ms},
-    scan,
+    import, scan,
 };
 
 /// Every kind of work that the server knows.
-pub const KINDS: &[&Kind] = &[&scan::LIBRARY, &scan::BOOK];
+pub const KINDS: &[&Kind] = &[&import::KIND, &scan::LIBRARY, &scan::BOOK];
 
 pub type Running = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 
