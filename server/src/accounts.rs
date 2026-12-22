@@ -167,7 +167,7 @@ impl Default for Gate {
 }
 
 impl Gate {
-    async fn hash(&self, password: String) -> Result<String> {
+    pub(crate) async fn hash(&self, password: String) -> Result<String> {
         self.blocking(move || hash_password(&password)).await?
     }
 
@@ -717,9 +717,14 @@ struct NewUser {
     role: Role,
 }
 
+/// Whether an account may have this name and this password.
+pub(crate) fn check_new(name: &str, password: &str) -> Result<()> {
+    check_name(name)?;
+    check_password(password)
+}
+
 async fn add_user(State(app): State<App>, Json(form): Json<NewUser>) -> Result<Response> {
-    check_name(&form.name)?;
-    check_password(&form.password)?;
+    check_new(&form.name, &form.password)?;
     let hash = app.gate.hash(form.password).await?;
     let mut created = app
         .db

@@ -63,14 +63,14 @@ pub fn find(connection: &Connection, user: i64, item: i64) -> Result<Option<Prog
 pub struct Report {
     /// Not in a report about the book of the address.
     #[serde(default)]
-    item_id: i64,
+    pub(crate) item_id: i64,
     /// Without it, or at 0, only `finished` counts.
-    position_ms: Option<i64>,
+    pub(crate) position_ms: Option<i64>,
     /// When the person was there, by the clock of the device.
-    listened_at: i64,
+    pub(crate) listened_at: i64,
     /// How much was heard since the last report, in real time at any speed.
-    listened_ms: Option<i64>,
-    finished: Option<bool>,
+    pub(crate) listened_ms: Option<i64>,
+    pub(crate) finished: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -174,7 +174,13 @@ struct Stored {
     finished_at: Option<i64>,
 }
 
-fn apply(t: &Transaction, user: &User, report: &Report, at: i64, now: i64) -> Result<()> {
+pub(crate) fn apply(
+    t: &Transaction,
+    user: &User,
+    report: &Report,
+    at: i64,
+    now: i64,
+) -> Result<()> {
     let duration = match duration(t, report.item_id) {
         Err(Error::NotFound) => return Ok(()),
         duration => duration?,
