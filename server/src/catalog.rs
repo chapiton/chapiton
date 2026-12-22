@@ -1,15 +1,17 @@
 //! Libraries and the items they hold.
 
 use rusqlite::{
-    Connection, OptionalExtension, Row, params,
+    Connection, OptionalExtension, Row, Rows, params,
     types::{Value, ValueRef},
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result};
+use crate::{Error, Result, text};
 
 /// The longest page a client may ask for. Nothing returns a whole library.
 pub const MAX_PAGE: u32 = 200;
+/// Of a letter to start from. The rest of it is not read.
+const MAX_FROM: usize = 32;
 
 /// What `Item::read` expects at the start of a row. A list may select more
 /// columns after these: the first one is number `Item::COLUMNS`.
@@ -19,7 +21,6 @@ macro_rules! item_columns {
          item.cover, item.color, item.missing_at is not null"
     };
 }
-#[allow(unused_imports)]
 pub(crate) use item_columns;
 
 /// The order of a list. Each one needs its own index.
@@ -56,22 +57,23 @@ impl Sort {
         }
     }
 
-    /// Where a list starts: before every row.
-    const fn start(self) -> (Value, i64) {
-        match self {
-            Self::Title => (Value::Text(String::new()), i64::MIN),
-            Self::Added => (Value::Integer(i64::MAX), i64::MAX),
+    /// Where a list starts: before every row, or before the first title that
+    /// has this letter or a later one.
+    fn start(self, from: Option<&str>) -> Result<(Value, i64)> {
+        match (self, from) {
+            (Self::Title, from) => Ok((Value::Text(first_key(from)), i64::MIN)),
+            (Self::Added, None) => Ok((Value::Integer(i64::MAX), i64::MAX)),
+            (Self::Added, Some(_)) => Err(Error::BadRequest("only titles start with a letter")),
         }
     }
 
-    /// Reads back the `id:key` that ended the page before.
-    fn parse(self, cursor: &str) -> Option<(Value, i64)> {
-        let (id, key) = cursor.split_once(':')?;
+    fn parse(self, cursor: &str) -> Result<(Value, i64)> {
+        let (id, key) = split_cursor(cursor)?;
         let key = match self {
             Self::Title => Value::Text(key.to_owned()),
-            Self::Added => Value::Integer(key.parse().ok()?),
+            Self::Added => Value::Integer(key.parse().map_err(|_| BAD_CURSOR)?),
         };
-        Some((key, id.parse().ok()?))
+        Ok((key, id))
     }
 }
 
@@ -118,12 +120,55 @@ impl Item {
     }
 }
 
+/// A part of a list: of books, or of anything else that has a name.
 #[derive(Debug, Serialize)]
-pub struct Page {
-    pub items: Vec<Item>,
+pub struct Page<T = Item> {
+    pub items: Vec<T>,
     /// Pass it back as `after` to get the next page. Absent on the last one.
     pub next: Option<String>,
 }
+
+impl<T> Page<T> {
+    /// `rows` must hold one more row than the page: it tells whether there is a
+    /// next one. `cursor` writes where the last row of the page is in the list.
+    pub fn read(
+        mut rows: Rows,
+        limit: usize,
+        read: impl Fn(&Row) -> rusqlite::Result<T>,
+        cursor: impl Fn(&Row) -> rusqlite::Result<String>,
+    ) -> Result<Self> {
+        let mut items = Vec::with_capacity(limit);
+        let mut last = None;
+        while let Some(row) = rows.next()? {
+            if items.len() == limit {
+                return Ok(Self { items, next: last });
+            }
+            items.push(read(row)?);
+            if items.len() == limit {
+                last = Some(cursor(row)?);
+            }
+        }
+        Ok(Self { items, next: None })
+    }
+}
+
+/// How many rows a page has when the client asks for this many.
+pub fn page_size(asked: Option<u32>) -> usize {
+    asked.unwrap_or(50).clamp(1, MAX_PAGE) as usize
+}
+
+/// Where a list in alphabetical order starts, to jump to a letter.
+pub fn first_key(from: Option<&str>) -> String {
+    text::fold(&from.unwrap_or_default().chars().take(MAX_FROM).collect::<String>())
+}
+
+/// Reads back the `id:key` that ended the page before.
+pub fn split_cursor(cursor: &str) -> Result<(i64, &str)> {
+    let (id, key) = cursor.split_once(':').ok_or(BAD_CURSOR)?;
+    Ok((id.parse().map_err(|_| BAD_CURSOR)?, key))
+}
+
+pub const BAD_CURSOR: Error = Error::BadRequest("invalid cursor");
 
 pub fn libraries(connection: &Connection) -> Result<Vec<Library>> {
     let mut statement = connection.prepare_cached(
@@ -140,38 +185,33 @@ pub fn page(
     connection: &Connection,
     library: i64,
     sort: Sort,
+    from: Option<&str>,
     after: Option<&str>,
-    limit: u32,
+    limit: usize,
 ) -> Result<Page> {
-    let known = connection
-        .prepare_cached("select 1 from library where id = ?1")?
-        .query_row([library], |_| Ok(()))
-        .optional()?;
-    known.ok_or(Error::NotFound)?;
-
+    check_library(connection, library)?;
     let (key, id) = match after {
-        Some(cursor) => sort.parse(cursor).ok_or(Error::BadRequest("invalid cursor"))?,
-        None => sort.start(),
+        Some(cursor) => sort.parse(cursor)?,
+        None => sort.start(from)?,
     };
-    let limit = limit.clamp(1, MAX_PAGE) as usize;
-
-    let mut items = Vec::with_capacity(limit);
-    let mut last = None;
     let mut statement = connection.prepare_cached(sort.sql())?;
-    // One more row than asked for tells whether there is a next page.
-    let mut rows = statement.query(params![library, key, id, limit as i64 + 1])?;
-    while let Some(row) = rows.next()? {
-        if items.len() == limit {
-            return Ok(Page { items, next: last });
+    let rows = statement.query(params![library, key, id, limit as i64 + 1])?;
+    Page::read(rows, limit, Item::read, |row| {
+        let id: i64 = row.get(0)?;
+        match row.get_ref(Item::COLUMNS)? {
+            ValueRef::Integer(key) => Ok(format!("{id}:{key}")),
+            key => Ok(format!("{id}:{}", key.as_str()?)),
         }
-        let item = Item::read(row)?;
-        if items.len() + 1 == limit {
-            last = Some(match row.get_ref(Item::COLUMNS)? {
-                ValueRef::Integer(key) => format!("{}:{key}", item.id),
-                key => format!("{}:{}", item.id, key.as_str().map_err(rusqlite::Error::from)?),
-            });
-        }
-        items.push(item);
-    }
-    Ok(Page { items, next: None })
+    })
+}
+
+/// The list of something that does not exist is an error, not an empty list.
+/// `sql` selects one row if it does.
+pub fn check_exists(connection: &Connection, sql: &str, id: i64) -> Result<()> {
+    let found = connection.prepare_cached(sql)?.query_row([id], |_| Ok(())).optional()?;
+    found.ok_or(Error::NotFound)
+}
+
+pub fn check_library(connection: &Connection, id: i64) -> Result<()> {
+    check_exists(connection, "select 1 from library where id = ?1", id)
 }

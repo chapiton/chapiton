@@ -25,6 +25,7 @@ library, and that a small home machine does not notice.
 
 - **An address is closed until someone opens it.** Routes go in `routes` or `admin_routes` of their module, and both need
   a session. A test reads the addresses in the code and tries each one without an account.
+- An address that everyone reads and only an administrator changes is in both, each time with its own methods.
 - The first administrator proves that they can read the log of the server, where the setup code is.
 - The page gets a cookie that no script can read. The apps get a token. The database only has its hash.
 - Hashing a password takes 7 MiB, so one at a time.
@@ -48,7 +49,21 @@ library, and that a small home machine does not notice.
   person corrected wins over what a scan finds.
 - `text.rs` gives the three forms of a text: `fold` to search, `sort_key` to sort, `key` to compare.
 - `jobs.rs` runs all the work that goes on without a client. No module starts a loop of its own.
+- `catalog.rs` has the shape of a book in a list (`Item`) and of a page (`Page`), and `browse/` what finds a book.
 - Dates are in milliseconds since 1970, positions and durations in milliseconds.
+
+## Search
+
+- What a person types becomes words between quotes before it reaches FTS5. Nothing they type is a command or an error.
+- Four short queries, from the best place to find a word to the others: title, author, series, anywhere. The number of a
+  volume is not in the index: the other words are looked up, and the number is compared in `item_series`.
+- Only when no book has every word: the closest word of the index that starts with the same letter, then the books that
+  have some of the words. The answer then says `exact: false`.
+
+## Lists that people make
+
+- The positions of the books have room between them. Adding or moving a book writes one of them. The whole list is
+  numbered again only after about twenty moves to the same place.
 
 ## Rules for what comes next
 
