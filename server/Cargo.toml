@@ -23,7 +23,7 @@ mp4ameta = "0.13"
 notify = "9"
 png = "0.18"
 # The one HTTP client of the server. The TorBox SDK brings it anyway.
-reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "query", "rustls", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["form", "json", "multipart", "query", "rustls", "stream"] }
 rusqlite.workspace = true
 rust-embed = { version = "8", features = ["include-exclude"] }
 serde.workspace = true

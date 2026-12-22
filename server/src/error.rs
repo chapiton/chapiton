@@ -5,6 +5,8 @@ use axum::{
 };
 use serde_json::json;
 
+use crate::services::{Problem, Service};
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
@@ -30,6 +32,9 @@ pub enum Error {
     /// no key and no address in it.
     #[error("{0}")]
     Service(String),
+    /// The same, for the programs of `services/`: the caller can tell why.
+    #[error("{0}: {1}")]
+    Outside(Service, Problem),
     #[error("database: {0}")]
     Database(#[from] rusqlite::Error),
     #[error("the database was written by a newer version ({found}, this one knows {known})")]
@@ -69,7 +74,7 @@ impl IntoResponse for Error {
             Self::TooManyTries => StatusCode::TOO_MANY_REQUESTS,
             Self::Forbidden | Self::UnknownHost => StatusCode::FORBIDDEN,
             Self::Conflict(_) => StatusCode::CONFLICT,
-            Self::Service(_) => StatusCode::BAD_GATEWAY,
+            Self::Service(_) | Self::Outside(..) => StatusCode::BAD_GATEWAY,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         // The cause of a server error goes to the log, never to the client.
@@ -79,6 +84,11 @@ impl IntoResponse for Error {
         } else {
             self.to_string()
         };
-        (status, Json(json!({ "error": message }))).into_response()
+        let mut body = json!({ "error": message });
+        if let Self::Outside(service, problem) = self {
+            body["service"] = json!(service);
+            body["problem"] = json!(problem);
+        }
+        (status, Json(body)).into_response()
     }
 }
