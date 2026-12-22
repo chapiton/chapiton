@@ -1,0 +1,292 @@
+//! How long MP3 and raw AAC files are. Nothing in them says it for sure: a
+//! header may be absent, or tell the length of the first of several files that
+//! were joined, and guessing from the bitrate is wrong when it varies.
+
+use std::{
+    fs::File,
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+};
+
+use crate::{Result, jobs::Stop};
+
+/// Enough for the header of any frame.
+const HEADER: usize = 7;
+/// Below this size every frame is counted. Above, only if the bitrate varies.
+const SMALL: u64 = 2 * 1024 * 1024;
+/// Where a large file is looked at, and how many frames each time.
+const PLACES: u64 = 16;
+const FRAMES: usize = 8;
+/// How far the size of the sound may be from what the first frame announces.
+const TOLERANCE: u64 = 4096;
+
+pub struct Sound {
+    pub duration_ms: i64,
+    pub channels: i64,
+    pub sample_rate: i64,
+}
+
+#[derive(Clone, Copy)]
+struct Frame {
+    /// In bytes.
+    length: u64,
+    samples: u64,
+    sample_rate: u64,
+    channels: u8,
+    /// In bits per second. 0 for AAC, where it always varies.
+    bitrate: u64,
+    /// Where an MP3 frame may announce the length of the whole file.
+    announce: u64,
+}
+
+type Parse = fn(&[u8; HEADER]) -> Option<Frame>;
+
+/// `None` if there is no sound in it.
+pub fn mp3(file: &File, stop: &Stop) -> Result<Option<Sound>> {
+    let mut stream = Stream::new(file, parse_mp3)?;
+    let Some((start, first)) = stream.next(0)? else { return Ok(None) };
+    let end = stream.end;
+    if let Some(samples) = stream.announced(start, first)? {
+        return Ok(Some(sound(first, samples)));
+    }
+    if end - start > SMALL && stream.is_constant(start, first)? {
+        let samples = (end - start) * 8 * first.sample_rate / first.bitrate;
+        return Ok(Some(sound(first, samples)));
+    }
+    stream.count(start, stop).map(|samples| Some(sound(first, samples)))
+}
+
+pub fn aac(file: &File, stop: &Stop) -> Result<Option<Sound>> {
+    let mut stream = Stream::new(file, parse_aac)?;
+    let Some((start, first)) = stream.next(0)? else { return Ok(None) };
+    stream.count(start, stop).map(|samples| Some(sound(first, samples)))
+}
+
+fn sound(frame: Frame, samples: u64) -> Sound {
+    Sound {
+        duration_ms: (samples * 1000 / frame.sample_rate) as i64,
+        channels: frame.channels.into(),
+        sample_rate: frame.sample_rate as i64,
+    }
+}
+
+struct Stream<'a> {
+    reader: BufReader<&'a File>,
+    at: u64,
+    end: u64,
+    parse: Parse,
+}
+
+impl<'a> Stream<'a> {
+    fn new(file: &'a File, parse: Parse) -> io::Result<Self> {
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut end = reader.seek(SeekFrom::End(0))?;
+        if end > 128 {
+            let mut tag = [0; 3];
+            reader.seek(SeekFrom::End(-128))?;
+            reader.read_exact(&mut tag)?;
+            // An old ID3 tag, which is always at the end.
+            end -= if &tag == b"TAG" { 128 } else { 0 };
+        }
+        reader.seek(SeekFrom::Start(0))?;
+        Ok(Self { reader, at: 0, end, parse })
+    }
+
+    /// Reads what there is at this place, up to the size of `bytes`.
+    fn read(&mut self, at: u64, bytes: &mut [u8]) -> io::Result<usize> {
+        // Relative, to keep what is already in memory.
+        self.reader.seek_relative(at as i64 - self.at as i64)?;
+        self.at = at;
+        let mut length = 0;
+        while length < bytes.len() {
+            match self.reader.read(&mut bytes[length..])? {
+                0 => break,
+                read => length += read,
+            }
+        }
+        self.at += length as u64;
+        Ok(length)
+    }
+
+    fn frame(&mut self, at: u64) -> io::Result<Option<Frame>> {
+        let mut header = [0; HEADER];
+        if at >= self.end || self.read(at, &mut header)? < 4 {
+            return Ok(None);
+        }
+        Ok((self.parse)(&header))
+    }
+
+    /// Finds the first frame from this place on. Any two bytes may look like
+    /// the start of a frame, so another one must follow it.
+    fn next(&mut self, mut at: u64) -> io::Result<Option<(u64, Frame)>> {
+        while at < self.end {
+            let mut head = [0; 10];
+            let read = self.read(at, &mut head)?;
+            if read == head.len() && head.starts_with(b"ID3") {
+                let size = head[6..].iter().fold(0, |size, &b| size << 7 | u64::from(b & 0x7f));
+                let footer = if head[5] & 0x10 == 0 { 0 } else { 10 };
+                at += 10 + size + footer;
+                continue;
+            }
+            if let Some(frame) = self.frame(at)? {
+                let after = at + frame.length;
+                let followed = match self.frame(after)? {
+                    Some(next) => next.sample_rate == frame.sample_rate,
+                    None => after >= self.end,
+                };
+                if followed {
+                    return Ok(Some((at, frame)));
+                }
+            }
+            at = self.sync(at + 1)?;
+        }
+        Ok(None)
+    }
+
+    /// The next byte that may start a frame.
+    fn sync(&mut self, at: u64) -> io::Result<u64> {
+        self.reader.seek_relative(at as i64 - self.at as i64)?;
+        self.at = at;
+        loop {
+            let buffer = self.reader.fill_buf()?;
+            if buffer.is_empty() {
+                return Ok(self.end);
+            }
+            let found = buffer.iter().position(|&byte| byte == 0xff || byte == b'I');
+            let skipped = found.unwrap_or(buffer.len());
+            self.reader.consume(skipped);
+            self.at += skipped as u64;
+            if found.is_some() {
+                return Ok(self.at);
+            }
+        }
+    }
+
+    /// The number of samples that the first frame announces, if it matches the
+    /// size of the file.
+    fn announced(&mut self, start: u64, first: Frame) -> io::Result<Option<u64>> {
+        let mut bytes = [0; 144];
+        let number = |bytes: &[u8]| bytes.iter().fold(0, |all, &byte| all << 8 | u64::from(byte));
+        self.read(start + first.announce, &mut bytes)?;
+        let (frames, size, extra) = match &bytes[..4] {
+            // Both numbers are there, then a table and what LAME adds: the
+            // samples of silence before and after the sound.
+            b"Xing" | b"Info" if bytes[7] & 0b11 == 0b11 => {
+                let extra = number(&bytes[141..144]);
+                let lame = bytes[7] & 0b1100 == 0b1100 && bytes[120] != 0;
+                let extra = if lame { (extra >> 12) + (extra & 0xfff) } else { 0 };
+                (number(&bytes[8..12]), number(&bytes[12..16]), extra)
+            }
+            _ => {
+                self.read(start + 4 + 32, &mut bytes)?;
+                if !bytes.starts_with(b"VBRI") {
+                    return Ok(None);
+                }
+                (number(&bytes[14..18]), number(&bytes[10..14]), 0)
+            }
+        };
+        let right = frames > 0 && size.abs_diff(self.end - start) <= TOLERANCE;
+        Ok(right.then(|| (frames * first.samples).saturating_sub(extra)))
+    }
+
+    /// Whether all the places looked at have the same bitrate.
+    fn is_constant(&mut self, start: u64, first: Frame) -> io::Result<bool> {
+        for place in 0..PLACES {
+            let mut at = start + (self.end - start) / PLACES * place;
+            for _ in 0..FRAMES {
+                let Some((found, frame)) = self.next(at)? else { break };
+                // The first frame may be there only to announce the length.
+                if frame.bitrate != first.bitrate && found != start {
+                    return Ok(false);
+                }
+                at = found + frame.length;
+            }
+        }
+        Ok(true)
+    }
+
+    fn count(&mut self, start: u64, stop: &Stop) -> Result<u64> {
+        let (mut at, mut samples, mut frames) = (start, 0, 0_u32);
+        loop {
+            let frame = match self.frame(at)? {
+                Some(frame) => frame,
+                None => match self.next(at)? {
+                    Some((found, frame)) => {
+                        at = found;
+                        frame
+                    }
+                    None => return Ok(samples),
+                },
+            };
+            at += frame.length;
+            samples += frame.samples;
+            frames += 1;
+            if frames.is_multiple_of(10_000) {
+                stop.check()?;
+            }
+        }
+    }
+}
+
+fn parse_mp3(header: &[u8; HEADER]) -> Option<Frame> {
+    const V1_L3: [u64; 14] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+    const V1_L2: [u64; 14] = [32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384];
+    const V2: [u64; 14] = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+
+    if header[0] != 0xff || header[1] & 0xe0 != 0xe0 {
+        return None;
+    }
+    let (version, layer) = (header[1] >> 3 & 3, header[1] >> 1 & 3);
+    let (first_version, third_layer) = (version == 3, layer == 1);
+    if version == 1 || !(1..=2).contains(&layer) {
+        return None;
+    }
+    let bitrates = match (first_version, third_layer) {
+        (true, true) => V1_L3,
+        (true, false) => V1_L2,
+        (false, _) => V2,
+    };
+    let bitrate = bitrates.get(usize::from(header[2] >> 4).checked_sub(1)?)? * 1000;
+    let sample_rate = [44_100, 48_000, 32_000].get(usize::from(header[2] >> 2 & 3))?;
+    let sample_rate = match version {
+        3 => *sample_rate,
+        2 => sample_rate / 2,
+        _ => sample_rate / 4,
+    };
+    let samples = if third_layer && !first_version { 576 } else { 1152 };
+    let padding = u64::from(header[2] >> 1 & 1);
+    let mono = header[3] >> 6 == 3;
+    let side = match (first_version, mono) {
+        (true, false) => 32,
+        (false, true) => 9,
+        _ => 17,
+    };
+    Some(Frame {
+        length: samples / 8 * bitrate / sample_rate + padding,
+        samples,
+        sample_rate,
+        channels: if mono { 1 } else { 2 },
+        bitrate,
+        announce: 4 + side,
+    })
+}
+
+fn parse_aac(header: &[u8; HEADER]) -> Option<Frame> {
+    const RATES: [u64; 13] = [
+        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+        8_000, 7_350,
+    ];
+    if header[0] != 0xff || header[1] & 0xf6 != 0xf0 {
+        return None;
+    }
+    let [_, _, b2, b3, b4, b5, b6] = header.map(u64::from);
+    let length = (b3 & 3) << 11 | b4 << 3 | b5 >> 5;
+    let channels = header[2] << 2 & 4 | header[3] >> 6;
+    (length > HEADER as u64).then_some(Frame {
+        length,
+        samples: 1024 * (1 + (b6 & 3)),
+        sample_rate: *RATES.get((b2 >> 2 & 15) as usize)?,
+        channels: if channels == 7 { 8 } else { channels.max(1) },
+        bitrate: 0,
+        announce: 0,
+    })
+}

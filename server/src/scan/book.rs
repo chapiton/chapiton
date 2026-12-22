@@ -1,0 +1,274 @@
+//! Reads the files of one book, and puts together what they say about it.
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
+
+use super::{
+    Problem, Reason,
+    audio::{self, Sound},
+    json::{self, Json},
+    names,
+    walk::{Book, File},
+};
+use crate::{Error, Result, jobs::Stop, metadata::Metadata, text::key};
+
+/// One audio file, as the database keeps it.
+#[derive(Default)]
+pub struct Track {
+    /// Known to the database already.
+    pub id: Option<i64>,
+    pub path: String,
+    pub size: i64,
+    pub modified_at: i64,
+    pub duration_ms: i64,
+    pub codec: String,
+    pub channels: i64,
+    pub sample_rate: i64,
+    pub title: String,
+    /// From the tags of the file.
+    pub disc: Option<u16>,
+    pub track: Option<u16>,
+    /// Inside the file, when it has several.
+    pub chapters: Vec<(i64, String)>,
+}
+
+impl Track {
+    /// The same content, whatever its name.
+    pub fn is(&self, file: &File) -> bool {
+        (self.size, self.modified_at) == (file.size, file.modified_at)
+    }
+}
+
+pub enum Picture {
+    File(PathBuf),
+    Bytes(Vec<u8>),
+}
+
+/// What there is to write about a book.
+pub struct Content {
+    /// In the order of listening.
+    pub tracks: Vec<Track>,
+    /// `None` if no file could be opened this time: what is known stays.
+    pub metadata: Option<Metadata>,
+    pub chapters: Vec<(i64, String)>,
+    pub picture: Option<Picture>,
+    /// Every file was opened: a cover that was not found does not exist.
+    pub complete: bool,
+    /// The system refused to read a file, which may be fine the next time.
+    pub retry: bool,
+    pub problems: Vec<Problem>,
+}
+
+impl Content {
+    pub fn duration_ms(&self) -> i64 {
+        self.tracks.iter().map(|track| track.duration_ms).sum()
+    }
+}
+
+/// `known` are the files of this book that the database knows. They are not
+/// opened again unless their size or their date changed. The first one is,
+/// though, or the first that names an album: the tags that describe the book
+/// are kept nowhere else.
+pub fn read(root: &Path, book: &Book, mut known: Vec<Track>, stop: &Stop) -> Result<Content> {
+    let mut content = Content {
+        tracks: Vec::with_capacity(book.sounds.len()),
+        metadata: None,
+        chapters: Vec::new(),
+        picture: book.picture.as_ref().map(|file| Picture::File(root.join(&file.path))),
+        complete: true,
+        retry: false,
+        problems: Vec::new(),
+    };
+    for file in &book.sounds {
+        let same = take_same(&mut known, file);
+        let named = content.metadata.as_ref().is_some_and(|tags| !tags.title.is_empty());
+        if same.is_some() && named {
+            content.complete = false;
+            content.tracks.extend(same);
+            continue;
+        }
+        match audio::read(&root.join(&file.path), content.picture.is_none(), stop) {
+            Ok(mut sound) => {
+                content.picture = content.picture.or(sound.picture.take().map(Picture::Bytes));
+                let metadata = content.metadata.get_or_insert_default();
+                if metadata.title.is_empty() {
+                    fill(metadata, sound.tags.metadata());
+                }
+                let changed = known.iter().position(|track| track.path == file.path);
+                let id = same.or_else(|| changed.map(|at| known.remove(at))).and_then(|t| t.id);
+                content.tracks.push(track(id, file, sound));
+            }
+            Err(Error::Interrupted) => return Err(Error::Interrupted),
+            Err(error) => {
+                let refused = matches!(error, Error::Io(_));
+                content.retry |= refused;
+                let reason = if refused { Reason::FileUnreadable } else { Reason::FileBroken };
+                content.problems.push(Problem::new(root, &file.path, reason));
+                content.tracks.extend(same);
+            }
+        }
+    }
+    let json = match &book.json {
+        Some(file) => json::read(&root.join(&file.path)).unwrap_or_else(|_| {
+            content.problems.push(Problem::new(root, &file.path, Reason::JsonBroken));
+            Json::default()
+        }),
+        None => Json::default(),
+    };
+    order(&mut content.tracks, &book.sounds);
+    if let Some(tags) = content.metadata.take() {
+        let title =
+            if let [only] = &content.tracks[..] { only.title.clone() } else { String::new() };
+        content.metadata = Some(describe(book, json.metadata, tags, title));
+    }
+    let title = content.metadata.as_ref().map(|metadata| metadata.title.as_str());
+    content.chapters = chapters(&content.tracks, json.chapters, title.unwrap_or_default());
+    Ok(content)
+}
+
+/// Whether every file is a book of its own: all their albums are known, and all
+/// different. It opens files until it knows, `first` ones first.
+pub fn are_separate(
+    root: &Path,
+    files: &[File],
+    first: impl Fn(&File) -> bool,
+    stop: &Stop,
+) -> Result<bool> {
+    let mut albums = HashSet::new();
+    let (first, others): (Vec<_>, Vec<_>) = files.iter().partition(|file| first(file));
+    for file in first.into_iter().chain(others) {
+        let album = match audio::read(&root.join(&file.path), false, stop) {
+            Ok(sound) => key(&names::without_part(&sound.tags.album())),
+            Err(Error::Interrupted) => return Err(Error::Interrupted),
+            Err(_) => continue,
+        };
+        if album.is_empty() || !albums.insert(album) {
+            return Ok(false);
+        }
+    }
+    Ok(albums.len() > 1)
+}
+
+/// The same content, even if it was renamed.
+fn take_same(known: &mut Vec<Track>, file: &File) -> Option<Track> {
+    let at = known.iter().position(|track| track.path == file.path && track.is(file));
+    let at = at.or_else(|| known.iter().position(|track| track.is(file)))?;
+    let track = known.remove(at);
+    Some(Track { path: file.path.clone(), ..track })
+}
+
+fn track(id: Option<i64>, file: &File, sound: Sound) -> Track {
+    Track {
+        id,
+        path: file.path.clone(),
+        size: file.size,
+        modified_at: file.modified_at,
+        duration_ms: sound.duration_ms,
+        codec: sound.codec.to_owned(),
+        channels: sound.channels,
+        sample_rate: sound.sample_rate,
+        title: names::clip(sound.tags.title(), names::MAX_NAME),
+        disc: sound.tags.disc(),
+        track: sound.tags.track(),
+        chapters: sound.chapters,
+    }
+}
+
+/// By disc and by track if the tags give each file its own place. Otherwise the
+/// files stay in the order of their names.
+fn order(tracks: &mut [Track], files: &[File]) {
+    let folders: HashMap<_, _> = files.iter().map(|file| (&file.path, file.disc)).collect();
+    let place = |track: &Track| {
+        let disc = track.disc.or_else(|| folders.get(&track.path).copied().flatten());
+        (disc, track.track)
+    };
+    let places: HashSet<_> = tracks.iter().map(place).collect();
+    let discs = places.iter().filter(|(disc, _)| disc.is_some()).count();
+    let complete = places.iter().all(|(_, track)| track.is_some());
+    let unique = places.len() == tracks.len();
+    if unique && complete && (discs == 0 || discs == places.len()) {
+        tracks.sort_by_key(place);
+    }
+}
+
+/// The best source first: the file beside the book, its tags, then its folders.
+fn describe(book: &Book, mut metadata: Metadata, tags: Metadata, title: String) -> Metadata {
+    fill(&mut metadata, tags);
+    fill(&mut metadata, Metadata { title, ..Metadata::default() });
+    // The only file of the book gives it its name, without ".m4b".
+    let path = match audio::mime(&book.path).and_then(|_| book.path.rsplit_once('.')) {
+        Some((path, _)) if book.sounds.iter().any(|file| file.path == book.path) => path,
+        _ => &book.path,
+    };
+    let (mut named, number) = names::read(path);
+    // "Genre/Author/Title" is not a series named after its author.
+    named.series.retain(|series| !metadata.authors.iter().any(|a| key(a) == key(&series.name)));
+    fill(&mut metadata, named);
+    if let [series] = &mut metadata.series[..]
+        && series.number.is_empty()
+    {
+        series.number = number;
+    }
+    metadata
+}
+
+/// Completes what is not known yet.
+fn fill(metadata: &mut Metadata, other: Metadata) {
+    fn text(field: &mut String, other: String) {
+        if field.is_empty() {
+            *field = other;
+        }
+    }
+    fn list<T>(field: &mut Vec<T>, other: Vec<T>) {
+        if field.is_empty() {
+            *field = other;
+        }
+    }
+    text(&mut metadata.title, other.title);
+    text(&mut metadata.subtitle, other.subtitle);
+    text(&mut metadata.description, other.description);
+    text(&mut metadata.publisher, other.publisher);
+    text(&mut metadata.language, other.language);
+    list(&mut metadata.authors, other.authors);
+    list(&mut metadata.narrators, other.narrators);
+    list(&mut metadata.series, other.series);
+    list(&mut metadata.genres, other.genres);
+    metadata.year = metadata.year.or(other.year);
+    metadata.asin = metadata.asin.take().or(other.asin);
+    metadata.isbn = metadata.isbn.take().or(other.isbn);
+}
+
+/// The chapters of the book. The first one starts with it, none after its end.
+fn chapters(tracks: &[Track], known: Vec<(i64, String)>, book: &str) -> Vec<(i64, String)> {
+    let end: i64 = tracks.iter().map(|track| track.duration_ms).sum();
+    let mut chapters: Vec<_> = known.into_iter().filter(|(start, _)| *start < end).collect();
+    if chapters.is_empty() {
+        // A title that all the files share is the one of the book.
+        let shared = tracks.iter().all(|track| key(&track.title) == key(&tracks[0].title));
+        let mut start = 0;
+        for track in tracks {
+            if track.chapters.is_empty() && tracks.len() > 1 {
+                let real = !shared && key(&track.title) != key(book);
+                chapters.push((start, if real { track.title.clone() } else { String::new() }));
+            }
+            let inside = track.chapters.iter().filter(|(at, _)| *at < track.duration_ms);
+            chapters.extend(inside.map(|(at, title)| (start + at, title.clone())));
+            start += track.duration_ms;
+        }
+    }
+    chapters.sort_by_key(|(start, _)| *start);
+    if let Some(first) = chapters.first_mut() {
+        first.0 = 0;
+    }
+    chapters.dedup_by_key(|(start, _)| *start);
+    for (_, title) in &mut chapters {
+        *title = names::clip(title, names::MAX_NAME);
+        if names::is_only_a_number(title) {
+            // The page counts them in the language of the person.
+            title.clear();
+        }
+    }
+    chapters
+}

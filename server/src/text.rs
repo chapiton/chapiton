@@ -40,6 +40,18 @@ pub fn sort_key(text: &str) -> String {
             break;
         }
     }
+    let mut key = pad(rest);
+    key.truncate(key.trim_end().len());
+    key
+}
+
+/// The order that people expect of file names: 2 before 10, whatever the case.
+pub fn natural(text: &str) -> String {
+    pad(&fold(text))
+}
+
+/// Writes every number with as many digits.
+fn pad(mut rest: &str) -> String {
     let mut key = String::with_capacity(rest.len() + DIGITS);
     while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
         let (before, number) = rest.split_at(start);
@@ -52,7 +64,6 @@ pub fn sort_key(text: &str) -> String {
         rest = after;
     }
     key.push_str(rest);
-    key.truncate(key.trim_end().len());
     key
 }
 
