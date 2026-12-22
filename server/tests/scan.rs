@@ -13,13 +13,13 @@ use std::{
 };
 
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     http::{Method, Request, StatusCode},
 };
 use chapiton::{
     Error, http,
     jobs::{Kind, Stop, Task},
-    scan::{self, audio, run},
+    scan,
 };
 use common::{LISTENER, Server};
 use http_body_util::BodyExt;
@@ -88,6 +88,18 @@ impl Home {
             .await;
         assert_eq!(status, StatusCode::OK);
         outcome
+    }
+
+    /// Sends a picture as the administrator.
+    async fn send_cover(&self, item: i64, picture: impl Into<Bytes>) -> (StatusCode, Value) {
+        let request = Request::put(format!("/api/v1/items/{item}/cover"))
+            .header("host", "127.0.0.1:7733")
+            .header("authorization", format!("Bearer {}", self.server.admin))
+            .body(Body::from(picture.into()));
+        let router = http::router(self.server.app.clone(), Vec::new());
+        let answer = router.oneshot(request.unwrap()).await.unwrap();
+        let (status, body) = (answer.status(), answer.into_body().collect().await.unwrap());
+        (status, serde_json::from_slice(&body.to_bytes()).unwrap_or(Value::Null))
     }
 
     async fn book(&self, id: i64) -> Value {
@@ -775,6 +787,24 @@ async fn a_broken_file_stops_nothing() {
     assert_eq!(home.book(home.id("Le Phare").await).await["files"], 2);
 }
 
+/// macOS refuses such a name.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_name_that_cannot_be_written_is_reported() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let home = Home::new().await;
+    home.add("Le Phare/1.mp3", PLAIN);
+    let folder = home.root.join(OsStr::from_bytes(b"Caf\xe9"));
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("1.mp3"), PLAIN).unwrap();
+    fs::write(home.root.join("Le Phare").join(OsStr::from_bytes(b"\xe9.mp3")), PLAIN).unwrap();
+    let outcome = home.scan().await;
+    assert_eq!(counts(&outcome), [1, 1, 0, 0, 0]);
+    let problems = outcome["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 2);
+    assert!(problems.iter().all(|problem| problem["reason"] == "name_not_utf8"));
+}
+
 #[tokio::test]
 async fn chapters_come_from_the_tags_or_from_the_files() {
     let home = Home::new().await;
@@ -1032,4 +1062,418 @@ async fn a_crafted_file_does_not_take_the_memory() {
     );
     let tag = home.book(home.id("Tag").await).await;
     assert_eq!((&tag["title"], &tag["cover"]), (&json!("Un titre"), &json!(0)));
+}
+
+#[tokio::test]
+async fn a_library_is_made_of_folders() {
+    let home = Home::new().await;
+    let folder = |name: &str| {
+        let folder = home.dir.path().join(name);
+        fs::create_dir_all(&folder).unwrap();
+        folder.to_str().unwrap().to_owned()
+    };
+    let (root, second) = (home.root.to_str().unwrap().to_owned(), folder("second"));
+    let (inside, above) = (folder("books/inside"), folder("."));
+    symlink(&home.root, home.dir.path().join("link")).unwrap();
+    let (link, file) = (folder("link"), format!("{second}/file"));
+    fs::write(&file, "").unwrap();
+
+    let create = async |name: &str, folders: Value| {
+        home.admin(Method::POST, "/libraries", json!({ "name": name, "folders": folders })).await
+    };
+    let (bad, conflict) = (StatusCode::BAD_REQUEST, StatusCode::CONFLICT);
+    let many: Vec<_> = (0..21).map(|number| format!("/{number}")).collect();
+    for (name, folders, expected) in [
+        ("", json!([second]), bad),
+        (&*"a".repeat(101), json!([second]), bad),
+        ("B", json!([]), bad),
+        ("B", json!(many), bad),
+        ("B", json!(["relative"]), bad),
+        ("B", json!([format!("{second}/../second")]), bad),
+        ("B", json!([format!("{second}/absent")]), bad),
+        ("B", json!([file]), bad),
+        ("B", json!([format!("/{}", "a".repeat(5000))]), bad),
+        ("B", json!([format!("{second}\0")]), bad),
+        ("B", json!([root]), conflict),
+        ("B", json!([second, root]), conflict),
+        ("B", json!([inside]), conflict),
+        ("B", json!([above]), conflict),
+        ("B", json!([link]), conflict),
+        ("B", json!([second, second]), conflict),
+    ] {
+        let (status, answer) = create(name, folders.clone()).await;
+        assert_eq!(status, expected, "{name} {folders}: {answer}");
+    }
+
+    let (status, library) = create("  Contes  ", json!([format!("{second}/")])).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = library["id"].as_i64().unwrap();
+    let expected = json!({ "id": id, "name": "Contes", "folders": [second], "scanned_at": null });
+    assert_eq!(library, expected);
+    // Its scan waits already.
+    let jobs = home.rows("select key, run_at <= created_at from job where kind = 'scan'").await;
+    assert!(jobs.contains(&(id.to_string(), 1)), "{jobs:?}");
+
+    let uri = format!("/libraries/{id}");
+    assert_eq!(home.admin(Method::GET, &uri, Value::Null).await, (StatusCode::OK, expected));
+    let change = json!({ "name": "Histoires", "folders": [second, folder("third")] });
+    let (status, changed) = home.admin(Method::PATCH, &uri, change).await;
+    assert_eq!((status, changed["folders"].as_array().unwrap().len()), (StatusCode::OK, 2));
+    // A disk that is away today does not stop a new name.
+    fs::remove_dir(folder("third")).unwrap();
+    let (status, _) = home.admin(Method::PATCH, &uri, changed_name(&changed, "Le soir")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, answer) = home.admin(Method::PATCH, &uri, json!({ "folders": [root] })).await;
+    assert_eq!(status, conflict, "{answer}");
+    for (method, uri) in [
+        (Method::GET, "/libraries/99"),
+        (Method::PATCH, "/libraries/99"),
+        (Method::DELETE, "/libraries/99"),
+        (Method::GET, "/libraries/99/scan"),
+        (Method::POST, "/libraries/99/scan"),
+    ] {
+        let body = if method == Method::PATCH { json!({ "name": "x" }) } else { Value::Null };
+        assert_eq!(home.admin(method, uri, body).await.0, StatusCode::NOT_FOUND, "{uri}");
+    }
+}
+
+fn changed_name(library: &Value, name: &str) -> Value {
+    json!({ "name": name, "folders": library["folders"] })
+}
+
+#[tokio::test]
+async fn two_libraries_never_get_the_same_folder() {
+    let home = Home::new().await;
+    let folder = home.dir.path().join("shared");
+    fs::create_dir(&folder).unwrap();
+    let create = |name: &str| {
+        home.admin(Method::POST, "/libraries", json!({ "name": name, "folders": [folder] }))
+    };
+    let (a, b, c) = tokio::join!(create("a"), create("b"), create("c"));
+    let mut answers = [a.0, b.0, c.0];
+    answers.sort();
+    assert_eq!(answers, [StatusCode::CREATED, StatusCode::CONFLICT, StatusCode::CONFLICT]);
+}
+
+#[tokio::test]
+async fn a_folder_that_leaves_a_library_takes_no_position_away() {
+    let home = Home::new().await;
+    home.add("Le Phare/1.mp3", PLAIN);
+    home.scan().await;
+    let id = home.id("Le Phare").await;
+    home.listen(id, 12).await;
+    let other = home.dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let uri = format!("/libraries/{}", home.library);
+    let set = async |folder: &Path| {
+        let change = json!({ "folders": [folder] });
+        assert_eq!(home.admin(Method::PATCH, &uri, change).await.0, StatusCode::OK);
+    };
+    set(&other).await;
+    assert!(home.book(id).await["missing_at"].is_number());
+    home.scan().await;
+    assert_eq!(home.positions().await.len(), 1);
+    set(&home.root).await;
+    home.scan().await;
+    assert_eq!(home.id("Le Phare").await, id);
+
+    // Removing the library is another thing: somebody has to say it.
+    let removed = home.admin(Method::DELETE, &uri, Value::Null).await;
+    assert_eq!(removed.0, StatusCode::CONFLICT, "{}", removed.1);
+    assert_eq!(home.positions().await.len(), 1);
+    let uri = format!("{uri}?lose_positions=true");
+    assert_eq!(home.admin(Method::DELETE, &uri, Value::Null).await.0, StatusCode::NO_CONTENT);
+    for table in ["item", "library", "library_folder", "file", "progress", "person", "series"] {
+        let sql = format!("select count(*) from {table}");
+        let count = home
+            .server
+            .app
+            .db
+            .read(move |c| Ok(c.query_row(&sql, [], |row| row.get::<_, i64>(0))?));
+        assert_eq!(count.await.unwrap(), 0_i64, "{table}");
+    }
+    // A scan that was already waiting finds nothing to do.
+    job(&home.server, &scan::LIBRARY, home.library, &Stop::default()).await.unwrap();
+    job(&home.server, &scan::BOOK, id, &Stop::default()).await.unwrap();
+    assert_eq!(home.rows("select key, value from setting where key like 'scan.%'").await, []);
+}
+
+#[tokio::test]
+async fn a_library_is_never_in_the_data_folder() {
+    let home = Home::new().await;
+    let data = home.server.dir.path();
+    fs::create_dir_all(data.join("covers")).unwrap();
+    symlink(data, home.dir.path().join("link")).unwrap();
+    for folder in [data.to_owned(), data.join("covers"), home.dir.path().join("link/covers")] {
+        let new = json!({ "name": "Livres", "folders": [folder] });
+        let (status, answer) = home.admin(Method::POST, "/libraries", new).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(answer["error"], "this folder is where the server keeps its data");
+        let uri = format!("/libraries/{}", home.library);
+        let change = home.admin(Method::PATCH, &uri, json!({ "folders": [folder] })).await;
+        assert_eq!(change.0, StatusCode::BAD_REQUEST);
+    }
+}
+
+/// A home whose library holds the data folder of the server.
+async fn above_the_data() -> Home {
+    let mut home = Home::new().await;
+    home.server.app.data_dir = home.root.join("chapiton").into();
+    fs::create_dir_all(home.root.join("chapiton/covers")).unwrap();
+    home
+}
+
+#[tokio::test]
+async fn a_scan_never_enters_the_data_folder() {
+    let home = above_the_data().await;
+    home.add("chapiton/covers/1.mp3", PLAIN);
+    home.add("chapiton/2.mp3", PLAIN);
+    // The same name elsewhere is a book like the others.
+    home.add("Anne Durand/chapiton/1.mp3", PLAIN);
+    symlink("chapiton/covers", home.root.join("lien")).unwrap();
+    let outcome = home.scan().await;
+    assert_eq!((outcome["added"].clone(), problems(&home, &outcome)), (json!(1), vec![]));
+    home.id("Anne Durand/chapiton").await;
+}
+
+#[tokio::test]
+async fn folders_are_shown_one_level_at_a_time() {
+    let home = above_the_data().await;
+    for name in ["10", "9", "Été", ".hidden", "@eaDir"] {
+        fs::create_dir(home.root.join(name)).unwrap();
+    }
+    fs::write(home.root.join("file.mp3"), PLAIN).unwrap();
+    symlink("9", home.root.join("lien")).unwrap();
+    symlink("nowhere", home.root.join("cassé")).unwrap();
+
+    let router = http::router(home.server.app.clone(), Vec::new());
+    let list = async |path: &str| {
+        let request = Request::get(format!("/api/v1/folders?path={path}"))
+            .header("host", "127.0.0.1:7733")
+            .header("authorization", format!("Bearer {}", home.server.admin));
+        let answer = router.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+        let (status, body) = (answer.status(), answer.into_body().collect().await.unwrap());
+        (status, serde_json::from_slice::<Value>(&body.to_bytes()).unwrap())
+    };
+    let root = home.root.to_str().unwrap();
+    // Without the data folder, which is there.
+    let expected = json!({
+        "path": root, "parent": home.root.parent().unwrap(),
+        "folders": ["9", "10", "Été", "lien"], "more": false,
+    });
+    assert_eq!(list(root).await, (StatusCode::OK, expected));
+    for (path, status) in [
+        (format!("{root}/chapiton"), StatusCode::NOT_FOUND),
+        (format!("{root}/chapiton/covers"), StatusCode::NOT_FOUND),
+        (format!("{root}/absent"), StatusCode::NOT_FOUND),
+        (format!("{root}/file.mp3"), StatusCode::NOT_FOUND),
+        (format!("{root}/../books"), StatusCode::BAD_REQUEST),
+        ("books".to_owned(), StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(list(&path).await.0, status, "{path}");
+    }
+    let top = list("").await.1;
+    assert_eq!((&top["path"], &top["parent"]), (&json!("/"), &Value::Null));
+
+    let many = home.root.join("9");
+    (0..505).for_each(|number| fs::create_dir(many.join(number.to_string())).unwrap());
+    let all = list(many.to_str().unwrap()).await.1;
+    let folders = all["folders"].as_array().unwrap();
+    // The first ones, whatever the order of the disk.
+    assert_eq!((folders.len(), &folders[499], &all["more"]), (500, &json!("499"), &json!(true)));
+}
+
+#[tokio::test]
+async fn a_cover_is_shown_and_kept_by_the_browser() {
+    let home = Home::new().await;
+    home.add("Le Phare/1.m4b", M4B);
+    home.add("La Mer/1.mp3", VBR);
+    home.add("La Mer/Folder.JPG", picture(900, 600));
+    home.scan().await;
+    let (phare, mer) = (home.id("Le Phare").await, home.id("La Mer").await);
+    let get = async |uri: String, headers: &[(&str, &str)]| {
+        home.server.send(Method::GET, &format!("/api/v1/items/{uri}"), headers, None).await
+    };
+    let book = home.book(mer).await;
+    let number = book["cover"].as_i64().unwrap();
+    let color = book["color"].as_str().unwrap();
+    assert!(color.starts_with("#c") && color.len() == 7, "{color} is not the red of the picture");
+
+    let whole = get(format!("{mer}/cover?v={number}"), &[]).await;
+    assert_eq!((whole.status, &whole.body[..]), (StatusCode::OK, &picture(900, 600)[..]));
+    let header = |name: &str| whole.headers[name].to_str().unwrap();
+    assert_eq!(header("content-type"), "image/jpeg");
+    assert_eq!(header("cache-control"), "private, max-age=31536000, immutable");
+    assert_eq!(header("x-content-type-options"), "nosniff");
+    // An old number may show another picture tomorrow.
+    let old = get(format!("{mer}/cover?v=1"), &[]).await;
+    assert_eq!(old.headers["cache-control"], "private, no-cache");
+
+    let small = get(format!("{mer}/cover?size=small&v={number}"), &[]).await;
+    let mut decoder = jpeg_decoder::Decoder::new(&small.body[..]);
+    decoder.read_info().unwrap();
+    let size = decoder.info().map(|info| (info.width, info.height));
+    assert_eq!(size, Some((400, 266)));
+    assert!(small.body.len() < whole.body.len());
+    let date = small.headers["last-modified"].to_str().unwrap();
+    let same = get(format!("{mer}/cover?size=small"), &[("if-modified-since", date)]).await;
+    assert_eq!(same.status, StatusCode::NOT_MODIFIED);
+
+    // The one inside the file.
+    assert_eq!(get(format!("{phare}/cover"), &[]).await.status, StatusCode::OK);
+    assert_eq!(get("99/cover".to_owned(), &[]).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(get(format!("{mer}/cover?size=huge"), &[]).await.status, StatusCode::BAD_REQUEST);
+
+    // The picture leaves the folder: the next scan sees it.
+    fs::remove_file(home.root.join("La Mer/Folder.JPG")).unwrap();
+    home.scan().await;
+    assert_eq!(home.book(mer).await["cover"], 0);
+    assert_eq!(get(format!("{mer}/cover"), &[]).await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_person_chooses_a_cover() {
+    let home = Home::new().await;
+    home.add("Le Phare/1.m4b", M4B);
+    home.scan().await;
+    let id = home.id("Le Phare").await;
+    let first = home.book(id).await["cover"].clone();
+
+    let (status, answer) = home.send_cover(id, picture(30, 50)).await;
+    let book = home.book(id).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer, json!({ "cover": book["cover"], "color": book["color"] }));
+    assert_ne!(book["cover"], first);
+    assert_eq!(book["edited"], json!(["cover"]));
+
+    let mut heavy = picture(10, 10);
+    heavy.resize(10 * 1024 * 1024 + 1, 0);
+    let bad = StatusCode::BAD_REQUEST;
+    for picture in [heavy, Vec::new(), b"<svg onload='alert(1)'/>".to_vec()] {
+        assert_eq!(home.send_cover(id, picture).await.0, bad);
+    }
+    assert_eq!(home.send_cover(99, picture(1, 1)).await.0, StatusCode::NOT_FOUND);
+    // One that cannot be decoded is shown as it is.
+    let webp = b"RIFF\x04\0\0\0WEBPVP8 ".to_vec();
+    assert_eq!(home.send_cover(id, webp.clone()).await.0, StatusCode::OK);
+    let uri = format!("/api/v1/items/{id}/cover?size=small");
+    let shown = home.server.send(Method::GET, &uri, &[], None).await;
+    assert_eq!(
+        (shown.headers["content-type"].to_str().unwrap(), &shown.body[..]),
+        ("image/webp", &webp[..])
+    );
+    assert_eq!(home.send_cover(id, picture(30, 50)).await.0, StatusCode::OK);
+    // Nothing is left of those that were refused.
+    let files = fs::read_dir(home.server.dir.path().join("covers")).unwrap();
+    let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+    assert_eq!(names.filter(|name| name.ends_with(".new")).count(), 0);
+
+    // The scan leaves it, until somebody gives it back.
+    home.add("Le Phare/cover.jpg", picture(60, 60));
+    home.scan().await;
+    assert_eq!(home.book(id).await["cover"], book["cover"]);
+    let uri = format!("/items/{id}/cover");
+    assert_eq!(home.admin(Method::DELETE, &uri, Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(home.book(id).await["edited"], json!([]));
+    job(&home.server, &scan::BOOK, id, &Stop::default()).await.unwrap();
+    let last = home.book(id).await["cover"].clone();
+    assert!(last != book["cover"] && last != 0, "{last}");
+}
+
+#[tokio::test]
+async fn a_cover_that_is_lost_is_made_again() {
+    let home = Home::new().await;
+    home.add("Le Phare/1.m4b", M4B);
+    home.add("La Mer/1.mp3", mp3(&[("TIT2", "La Mer")]));
+    home.add("La Mer/cover.jpg", picture(9, 9));
+    home.scan().await;
+    let (phare, mer) = (home.id("Le Phare").await, home.id("La Mer").await);
+    let (book, other) = (home.book(phare).await, home.book(mer).await);
+
+    // A backup came back, and its pictures are not there any more.
+    let number = book["cover"].as_i64().unwrap();
+    let covers = home.server.dir.path().join("covers");
+    fs::remove_file(covers.join(format!("{number:x}"))).unwrap();
+    let uri = format!("/api/v1/items/{phare}/cover");
+    assert_eq!(home.server.get(&uri).await.0, StatusCode::NOT_FOUND);
+    // Only the files of this book are read again.
+    poison_all(&home.root.join("La Mer"));
+    let outcome = home.scan().await;
+    assert_eq!((counts(&outcome), problems(&home, &outcome)), ([2, 0, 1, 0, 0], vec![]));
+    assert_eq!(home.server.get(&uri).await.0, StatusCode::OK);
+    assert_eq!(home.book(phare).await["cover"], book["cover"]);
+    assert_eq!(home.book(mer).await, other);
+}
+
+#[tokio::test]
+async fn the_first_library_is_made_at_the_start() {
+    let server = Server::start().await;
+    let dir = TempDir::new().unwrap();
+    let books = dir.path().join("Mes livres");
+    scan::start(&server.app, Some(books.clone())).await.unwrap();
+    let libraries = async || server.get("/api/v1/libraries").await.1["libraries"].clone();
+    let count = async || {
+        let count = server
+            .app
+            .db
+            .read(|c| Ok(c.query_row("select count(*) from library", [], |r| r.get::<_, i64>(0))?));
+        count.await.unwrap()
+    };
+    assert_eq!(count().await, 0_i64, "its folder does not exist: {}", libraries().await);
+
+    fs::create_dir(&books).unwrap();
+    scan::start(&server.app, Some(books.clone())).await.unwrap();
+    scan::start(&server.app, Some(books.clone())).await.unwrap();
+    scan::start(&server.app, None).await.unwrap();
+    assert_eq!(count().await, 1);
+    let (_, library) = server.call(&server.admin, Method::GET, "/api/v1/libraries/1", None).await;
+    assert_eq!((&library["name"], &library["folders"]), (&json!("Mes livres"), &json!([books])));
+
+    // Each time, one scan waits and no more, whatever happened to the others.
+    let jobs = async || {
+        let read = server.app.db.read(|c| {
+            let sql = "select group_concat(kind || key), min(run_at) from job";
+            Ok(c.query_row(sql, [], |row| {
+                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<i64>>(1)?))
+            })?)
+        });
+        read.await.unwrap()
+    };
+    let first = jobs().await;
+    assert_eq!(first.0.as_deref(), Some("scan1"));
+    scan::schedule(&server.app, scan::EVERY).await.unwrap();
+    assert_eq!(jobs().await, first, "the one that waits is not put off");
+    server.app.db.write(|t| Ok(t.execute("delete from job", [])?)).await.unwrap();
+    scan::schedule(&server.app, scan::EVERY).await.unwrap();
+    let (names, at) = jobs().await;
+    assert_eq!(names.as_deref(), Some("scan1"));
+    let hours = (at.unwrap() - chapiton::app::now_ms()) as f64 / 3_600_000.0;
+    assert!((5.9..=6.0).contains(&hours), "{hours}");
+}
+
+#[tokio::test]
+async fn a_change_in_a_folder_queues_a_scan() {
+    let home = Home::new().await;
+    home.add("Anne Durand/Le Phare/1.mp3", PLAIN);
+    scan::start(&home.server.app, None).await.unwrap();
+    // It learns which folders to watch, and looks again at once if they are new.
+    home.scan().await;
+    assert_eq!(home.next_scan().await, 60);
+    home.scan().await;
+    assert_eq!(home.next_scan().await, 6 * 60 * 60);
+
+    // Neither what is not for people, nor reading, is a change.
+    home.add("Anne Durand/.tmp123", "");
+    fs::read(home.root.join("Anne Durand/Le Phare/1.mp3")).unwrap();
+    // A new book, then a new file in a book.
+    for path in ["Anne Durand/La Mer/1.mp3", "Anne Durand/Le Phare/2.mp3"] {
+        home.add(path, VBR);
+        let end = SystemTime::now() + Duration::from_secs(20);
+        while home.next_scan().await > 60 {
+            assert!(SystemTime::now() < end, "nothing said that {path} came");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        home.scan().await;
+        home.scan().await;
+    }
 }

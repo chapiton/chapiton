@@ -166,3 +166,105 @@ impl Changes {
         });
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::path::Path;
+
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::{
+        jobs::Task,
+        scan::{self, run},
+        settings,
+    };
+
+    /// A system that watches so many folders, and none that is called "gone".
+    struct Small {
+        limit: usize,
+        watched: Arc<Mutex<HashSet<PathBuf>>>,
+    }
+
+    impl Watcher for Small {
+        fn new<F: notify::EventHandler>(_: F, _: Config) -> notify::Result<Self> {
+            unreachable!()
+        }
+
+        fn watch(&mut self, path: &Path, _: RecursiveMode) -> notify::Result<()> {
+            let mut watched = self.watched.lock().unwrap();
+            if path.ends_with("gone") {
+                return Err(notify::Error::path_not_found());
+            }
+            if watched.len() == self.limit && !watched.contains(path) {
+                return Err(notify::Error::new(ErrorKind::MaxFilesWatch));
+            }
+            watched.insert(path.to_owned());
+            Ok(())
+        }
+
+        fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+            let was_there = self.watched.lock().unwrap().remove(path);
+            was_there.then_some(()).ok_or_else(notify::Error::watch_not_found)
+        }
+
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::NullWatcher
+        }
+    }
+
+    fn folders(names: &[&str]) -> HashSet<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn it_follows_the_folders_of_the_last_scan() {
+        let (watch, watched) = (Watch::default(), Arc::<Mutex<HashSet<PathBuf>>>::default());
+        // Before the start there is nothing to follow, and nothing is wrong.
+        assert_eq!(watch.follow(1, folders(&["a"])), Some(false));
+        watch.state().watcher = Some(Box::new(Small { limit: 4, watched: Arc::clone(&watched) }));
+
+        assert_eq!(watch.follow(1, folders(&["a", "gone", "b"])), Some(true));
+        assert_eq!(watch.follow(1, folders(&["a", "gone", "b"])), Some(false));
+        assert_eq!(watch.follow(2, folders(&["c"])), Some(true));
+        assert_eq!(*watched.lock().unwrap(), folders(&["a", "b", "c"]));
+        assert_eq!(watch.follow(1, folders(&["b", "d"])), Some(true));
+        assert_eq!(*watched.lock().unwrap(), folders(&["b", "c", "d"]));
+
+        // The system refuses, then there is room again.
+        assert_eq!(watch.follow(1, folders(&["b", "d", "e", "f"])), None);
+        watch.keep(&[1]);
+        assert_eq!(watch.follow(1, folders(&["b", "d", "e", "f"])), Some(false));
+        assert_eq!(*watched.lock().unwrap(), folders(&["b", "d", "e", "f"]));
+    }
+
+    #[tokio::test]
+    async fn a_system_that_refuses_does_not_stop_the_scan() {
+        let (data, books) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        std::fs::write(books.path().join("notes.txt"), "").unwrap();
+        let app = App::new(Db::open(&data.path().join("test.db")).unwrap().0, data.path());
+        app.watch.state().watcher = Some(Box::new(Small { limit: 0, watched: Arc::default() }));
+        let path = books.path().to_str().unwrap().to_owned();
+        let folder = path.clone();
+        let fill = app.db.write(move |t| {
+            t.execute("insert into library (id, name, created_at) values (1, '', 0)", [])?;
+            let sql = "insert into library_folder (library_id, path) values (1, ?1)";
+            Ok(t.execute(sql, [folder])?)
+        });
+        fill.await.unwrap();
+
+        let task = Task { id: 0, key: "1".into(), payload: Value::Null, stop: Default::default() };
+        (scan::LIBRARY.run)(app.clone(), task).await.unwrap();
+        let read = app.db.read(|c| {
+            let next = "select run_at from job where kind = 'scan' and key = '1'";
+            let outcome: Option<Value> = settings::get(c, &run::setting(1))?;
+            Ok((outcome.unwrap(), c.query_row(next, [], |row| row.get::<_, i64>(0))?))
+        });
+        let (outcome, next) = read.await.unwrap();
+        assert_eq!(outcome["problems"], json!([{ "path": path, "reason": "not_watched" }]));
+        // The regular scan goes on.
+        assert!(next > crate::app::now_ms() + 5 * 60 * 60 * 1000);
+    }
+}
