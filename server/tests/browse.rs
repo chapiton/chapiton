@@ -355,8 +355,11 @@ async fn a_search_forgives_a_mistake() {
     }
     let (_, found) = server.get("/api/v1/search?q=dupomt").await;
     assert_eq!(all(&found["people"], "name"), ["Zoé Dupont", "Jean Dupont"]);
-    let (_, found) = server.get("/api/v1/search?q=introuvable").await;
-    assert_eq!(found["books"], json!([]));
+    // "La Nuit" has one of the words, but that says nothing.
+    for typed in ["introuvable", "introuvable%20la"] {
+        let (_, found) = server.get(&format!("/api/v1/search?q={typed}")).await;
+        assert_eq!(found["books"], json!([]), "{typed}");
+    }
 }
 
 #[tokio::test]

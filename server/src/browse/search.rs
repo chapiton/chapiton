@@ -20,6 +20,9 @@ const MAX_TYPED: usize = 200;
 const MAX_WORDS: usize = 12;
 /// In each group of the answer. Whoever needs more adds a word.
 const MAX_FOUND: u32 = 50;
+/// Letters of a word such as "le" or "de", which is in too many books to tell
+/// anything, and is too close to other words to be corrected.
+const SHORT: usize = 3;
 /// Digits of the number of a volume. Longer ones are something else.
 const MAX_NUMBER: usize = 6;
 
@@ -156,9 +159,9 @@ impl Looked<'_> {
     /// What has every word.
     fn all(&self) -> Result<Found> {
         let mut books = Vec::new();
-        let all = self.expression(None, " AND ");
+        let all = self.expression(|_| true, " AND ");
         if let Some((place, number)) = self.volume() {
-            let others = self.expression(Some(place), " AND ");
+            let others = self.expression(|other| other != place, " AND ");
             self.add(&mut books, BY_VOLUME, &others, Some(number))?;
         }
         self.add(&mut books, BY_TITLE, &format!("{{title}} : ({all})"), &self.start)?;
@@ -179,11 +182,16 @@ impl Looked<'_> {
         Ok(Found { exact: true, books, people, series })
     }
 
-    /// The books that have some of the words, when none has all of them.
+    /// The books that have some of the words, when none has all of them. Short
+    /// words only count when there is nothing else.
     fn closest(&self) -> Result<Vec<Item>> {
         let mut books = Vec::new();
         let volume = self.volume();
-        let words = self.expression(volume.map(|(place, _)| place), " OR ");
+        let is_word = |place: usize| volume.is_none_or(|(number, _)| number != place);
+        let is_long = |place: usize| self.words[place].chars().count() > SHORT;
+        let has_long = (0..self.words.len()).any(|place| is_word(place) && is_long(place));
+        let words =
+            self.expression(|place| is_word(place) && (is_long(place) || !has_long), " OR ");
         self.add(&mut books, BY_RANK, &words, volume.map(|(_, number)| number))?;
         Ok(books)
     }
@@ -229,8 +237,8 @@ impl Looked<'_> {
     }
 
     /// The words in the language of FTS5.
-    fn expression(&self, without: Option<usize>, link: &str) -> String {
-        let places = (0..self.words.len()).filter(|place| Some(*place) != without);
+    fn expression(&self, wanted: impl Fn(usize) -> bool, link: &str) -> String {
+        let places = (0..self.words.len()).filter(|place| wanted(*place));
         places.map(|place| self.quoted(place)).collect::<Vec<_>>().join(link)
     }
 
@@ -285,11 +293,10 @@ impl Looked<'_> {
 /// times longer, and few mistakes are there.
 fn closest_term(connection: &Connection, word: &str) -> Result<Option<String>> {
     let word: Vec<char> = word.chars().collect();
-    let allowed = match word.len() {
-        0..=3 => return Ok(None),
-        4..=7 => 1,
-        _ => 2,
-    };
+    if word.len() <= SHORT {
+        return Ok(None);
+    }
+    let allowed = if word.len() < 8 { 1 } else { 2 };
     let first = word[0].to_string();
     let mut statement = connection
         .prepare_cached("select term, doc from temp.search_term where term >= ?1 order by term")?;
