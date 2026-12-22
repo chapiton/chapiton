@@ -4,7 +4,7 @@
 //! `public_routes`. Those of `admin_routes` also ask for an administrator.
 
 use std::{
-    collections::HashMap,
+    hash::{BuildHasher, RandomState},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -46,8 +46,9 @@ const MAX_BODY: usize = 16 * 1024;
 /// Wrong passwords accepted in a row for one name, then one try per `PAUSE`.
 const TRIES: u32 = 10;
 const PAUSE: Duration = Duration::from_secs(30);
-/// Names remembered at once.
-const NAMES: usize = 1000;
+/// After this long without a try, the count starts again.
+const FORGET: Duration = Duration::from_secs(15 * 60);
+const PLACES: usize = 1024;
 /// People who may wait for their password to be checked at the same time.
 const WAITING: usize = 16;
 
@@ -96,10 +97,56 @@ impl<S: Sync> FromRequestParts<S> for User {
     }
 }
 
+/// Wrong tries, counted by name.
+///
+/// A name falls in one of a fixed number of places, that nobody can predict:
+/// trying many names can neither fill the memory nor make a count forgotten.
+struct Tries {
+    places: Mutex<Vec<(u32, Instant)>>,
+    hasher: RandomState,
+}
+
+impl Default for Tries {
+    fn default() -> Self {
+        let places = Mutex::new(vec![(0, Instant::now()); PLACES]);
+        Self { places, hasher: RandomState::new() }
+    }
+}
+
+impl Tries {
+    /// Counts a try before it is made, so that many at once are all counted.
+    /// `forget` starts again from zero.
+    fn count(&self, name: &str) -> Result<()> {
+        self.at(name, |(count, last)| {
+            if last.elapsed() > FORGET {
+                *count = 0;
+            }
+            if *count >= TRIES && last.elapsed() < PAUSE {
+                return Err(Error::TooManyTries);
+            }
+            (*count, *last) = (count.saturating_add(1), Instant::now());
+            Ok(())
+        })
+    }
+
+    fn forget(&self, name: &str) {
+        self.at(name, |place| place.0 = 0);
+    }
+
+    fn at<T>(&self, name: &str, work: impl FnOnce(&mut (u32, Instant)) -> T) -> T {
+        let place = self.hasher.hash_one(name) as usize % PLACES;
+        work(&mut self.places.lock().unwrap_or_else(PoisonError::into_inner)[place])
+    }
+}
+
 /// Protects the passwords from being guessed, and the memory from being filled
 /// by the attempts.
 pub(crate) struct Gate {
-    failures: Mutex<HashMap<String, (u32, Instant)>>,
+    /// Of anyone, by the name they typed.
+    strangers: Tries,
+    /// Of people who are signed in and change their password. Apart, so that a
+    /// stranger who tries their name does not prevent it.
+    owners: Tries,
     /// Hashing takes 7 MiB on purpose: one at a time.
     hashing: Arc<Semaphore>,
     waiting: Semaphore,
@@ -110,7 +157,8 @@ pub(crate) struct Gate {
 impl Default for Gate {
     fn default() -> Self {
         Self {
-            failures: Mutex::default(),
+            strangers: Tries::default(),
+            owners: Tries::default(),
             hashing: Arc::new(Semaphore::new(1)),
             waiting: Semaphore::new(WAITING),
             setup_code: Mutex::default(),
@@ -119,30 +167,6 @@ impl Default for Gate {
 }
 
 impl Gate {
-    /// Counts a try before it is made, so that many at once are all counted.
-    /// `succeeded` forgets them.
-    fn attempt(&self, name: &str) -> Result<()> {
-        let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
-        if failures.len() >= NAMES && !failures.contains_key(name) {
-            // The one with the fewest tries: a name under attack stays.
-            let least = failures.iter().min_by_key(|(_, tries)| **tries);
-            if let Some(least) = least.map(|(name, _)| name.clone()) {
-                failures.remove(&least);
-            }
-        }
-        let now = Instant::now();
-        let (count, last) = failures.entry(name.to_owned()).or_insert((0, now));
-        if *count >= TRIES && last.elapsed() < PAUSE {
-            return Err(Error::TooManyTries);
-        }
-        (*count, *last) = (count.saturating_add(1), now);
-        Ok(())
-    }
-
-    fn succeeded(&self, name: &str) {
-        self.failures.lock().unwrap_or_else(PoisonError::into_inner).remove(name);
-    }
-
     async fn hash(&self, password: String) -> Result<String> {
         self.blocking(move || hash_password(&password)).await?
     }
@@ -438,7 +462,7 @@ async fn setup(
     const TRY: &str = "\0setup";
     let expected = app.gate.setup_code.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let expected = expected.ok_or(Error::Conflict("this server is already set up"))?;
-    app.gate.attempt(TRY)?;
+    app.gate.strangers.count(TRY)?;
     // Compared by hash, so the time it takes says nothing about the code.
     if hash_token(&text::key(&form.code)) != hash_token(&text::key(&expected)) {
         return Err(Error::BadRequest("wrong code: it is in the log of the server"));
@@ -518,7 +542,7 @@ pub async fn check_credentials(app: &App, name: &str, password: String) -> Resul
         return Err(Error::WrongPassword);
     }
     let key = text::key(name);
-    app.gate.attempt(&key)?;
+    app.gate.strangers.count(&key)?;
     let wanted = key.clone();
     let sql = "select id, password from user where key = ?1 and disabled = 0";
     let found = app
@@ -526,7 +550,7 @@ pub async fn check_credentials(app: &App, name: &str, password: String) -> Resul
         .read(move |c| Ok(c.prepare_cached(sql)?.query_row([wanted], Checked::read).optional()?))
         .await?;
     let checked = verify(app, found, password).await?;
-    app.gate.succeeded(&key);
+    app.gate.strangers.forget(&key);
     Ok(checked)
 }
 
@@ -582,15 +606,13 @@ async fn change_password(
     Json(form): Json<NewPassword>,
 ) -> Result<StatusCode> {
     check_password(&form.new)?;
-    // Counted apart from signing in: a stranger who tries this name cannot
-    // prevent its owner from changing the password.
-    let tries = format!("\0user {}", user.id);
-    app.gate.attempt(&tries)?;
+    let owner = user.id.to_string();
+    app.gate.owners.count(&owner)?;
     let sql = "select id, password from user where id = ?1";
     let found =
         app.db.read(move |c| Ok(c.query_row(sql, [user.id], Checked::read).optional()?)).await?;
     let known = verify(&app, found, form.current).await?;
-    app.gate.succeeded(&tries);
+    app.gate.owners.forget(&owner);
     let hash = app.gate.hash(form.new).await?;
     app.db
         .write(move |t| {

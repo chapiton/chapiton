@@ -140,9 +140,18 @@ async fn guessing_a_password_is_slowed_down() {
     let statuses = futures_util::future::join_all(tries).await;
     let refused = statuses.iter().filter(|status| **status == StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(refused.count(), 2, "{statuses:?}");
-    // Another name still can.
-    let status = anonymous(&server, Method::POST, session, credentials("x", "y")).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Other names still can, except the few that share a place, and trying
+    // them does not free the first one.
+    let mut others = Vec::new();
+    for number in 0..20 {
+        let form = credentials(&format!("name {number}"), "wrong password");
+        others.push(anonymous(&server, Method::POST, session, form).await);
+    }
+    let accepted = others.iter().filter(|status| **status == StatusCode::UNAUTHORIZED);
+    assert!(accepted.count() >= 15, "{others:?}");
+    let form = credentials("admin", "wrong password");
+    let status = anonymous(&server, Method::POST, session, form).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]
