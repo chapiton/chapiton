@@ -67,19 +67,23 @@ fn is_part(name: &str) -> bool {
     })
 }
 
-/// Removes what a stop left half-written, and closes the folder to the others.
-pub fn clean(folder: &Path) -> Result<()> {
-    if !folder.exists() {
-        return Ok(());
+/// Removes what a stop left half-written, and closes the folder of the backups
+/// to the others.
+pub fn clean(data_dir: &Path) -> Result<()> {
+    let backups = super::folder(data_dir);
+    match fs::set_permissions(&backups, Permissions::from_mode(0o700)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            // Some shares do not know permissions.
+            tracing::warn!(%error, "other users of this machine may read the backups");
+        }
+        _ => {}
     }
-    if let Err(error) = fs::set_permissions(folder, Permissions::from_mode(0o700)) {
-        // Some shares do not know permissions.
-        tracing::warn!(%error, "other users of this machine may read the backups");
-    }
-    for entry in fs::read_dir(folder)? {
-        let path = entry?.path();
-        if path.file_name().and_then(|name| name.to_str()).is_some_and(is_part) {
-            fs::remove_file(path)?;
+    for folder in [data_dir, &backups].into_iter().filter(|folder| folder.exists()) {
+        for entry in fs::read_dir(folder)? {
+            let path = entry?.path();
+            if path.file_name().and_then(|name| name.to_str()).is_some_and(is_part) {
+                fs::remove_file(path)?;
+            }
         }
     }
     Ok(())
@@ -269,10 +273,13 @@ pub fn is_broken(error: &Error) -> bool {
     matches!(code, Some(NotADatabase | DatabaseCorrupt | ConstraintViolation | Unknown))
 }
 
-/// A disk that loses its data says so in this way.
-fn is_unreadable(error: &Error) -> bool {
+/// What SQLite says of a disk that loses its data, and of a file whose first
+/// bytes are wrong in such a way that it can still be read. This is only enough
+/// to move a database, never to call it damaged.
+fn is_unusable(error: &Error) -> bool {
     let Error::Database(error) = error else { return false };
-    error.sqlite_error_code() == Some(ErrorCode::SystemIoFailure)
+    let codes = [ffi::SQLITE_READONLY, ffi::SQLITE_IOERR_READ, ffi::SQLITE_IOERR_CORRUPTFS];
+    error.sqlite_extended_error_code().is_some_and(|code| codes.contains(&code))
 }
 
 /// The version of the tables, read at its place in the file: opening each
@@ -314,28 +321,42 @@ pub fn prepare(backup: &Path, folder: &Path) -> Result<Part> {
 
 /// Restores a file while the server is stopped, even if there is no database
 /// any more. Returns where the content from before is, if there was some.
+///
+/// If it fails, nothing has changed.
 pub fn restore_file(database: &Path, file: &Path) -> Result<Option<PathBuf>> {
-    let folder = super::folder(database.parent().unwrap_or(Path::new("")));
-    let ready = prepare(file, &folder)?;
-    let before = if database.exists() {
-        match save(database, &folder, false, &Stop::default()) {
-            Ok(name) => Some(folder.join(name.to_string())),
-            Err(error) if is_broken(&error) || is_unreadable(&error) => Some(set_aside(database)?),
-            Err(error) => return Err(error),
+    let data_dir = database.parent().filter(|path| *path != "").unwrap_or(Path::new("."));
+    let backups = super::folder(data_dir);
+    let ready = prepare(file, &backups)?;
+    if database.exists() {
+        match save_and_replace(database, &backups, ready.path()) {
+            Err(error) if is_broken(&error) || is_unusable(&error) => {}
+            other => return other.map(Some),
         }
-    } else {
-        None
-    };
-    db::protect(database)?;
-    let mut connection = Connection::open(database)?;
-    connection.pragma_update(None, "journal_mode", "wal")?;
-    db::replace_content(&mut connection, ready.path())?;
+    }
+    // Written beside the database, because the backups may be on another disk.
+    let new = Part::new(data_dir)?;
+    fs::copy(ready.path(), new.path())?;
+    let before = set_aside(database)?;
+    new.keep(database)?;
     Ok(before)
 }
 
+fn save_and_replace(database: &Path, backups: &Path, ready: &Path) -> Result<PathBuf> {
+    let saved = save(database, backups, false, &Stop::default())?;
+    let saved = backups.join(saved.to_string());
+    let replaced = db::protect(database)
+        .and_then(|()| Ok(Connection::open(database)?))
+        .and_then(|mut live| db::replace_content(&mut live, ready));
+    if replaced.is_err() {
+        // The database is as it was, and each try would add a copy of it.
+        let _ = fs::remove_file(&saved);
+    }
+    replaced.map(|()| saved)
+}
+
 /// Moves a damaged database, with its logs: they belong together, and would
-/// damage the next one.
-fn set_aside(database: &Path) -> Result<PathBuf> {
+/// damage the next one. There may be only a log.
+fn set_aside(database: &Path) -> Result<Option<PathBuf>> {
     let mut target = OsString::from(database);
     target.push(format!(".damaged-{}", crate::app::now_ms()));
     let target = PathBuf::from(target);
@@ -344,6 +365,9 @@ fn set_aside(database: &Path) -> Result<PathBuf> {
             fs::rename(from, to)?;
         }
     }
+    if !target.exists() {
+        return Ok(None);
+    }
     db::protect(&target)?;
-    Ok(target)
+    Ok(Some(target))
 }

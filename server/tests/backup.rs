@@ -432,14 +432,17 @@ async fn the_copy_of_the_day_is_made_and_the_next_one_planned() {
     // What a crash left behind, and what no server can remove in this way.
     let odd = folder(&server).join("fedcba9876543210.part");
     fs::create_dir_all(odd.join("inside")).unwrap();
-    let left = folder(&server).join("0123456789abcdef.part-journal");
-    fs::write(&left, "x").unwrap();
+    let left = [
+        folder(&server).join("0123456789abcdef.part-journal"),
+        server.dir.path().join("0123456789abcdef.part"),
+    ];
+    left.iter().for_each(|left| fs::write(left, "x").unwrap());
     let of_a_person = folder(&server).join("old server.part1.rar");
     fs::write(&of_a_person, "x").unwrap();
     backup::start(&server.app).await.unwrap();
     fs::remove_dir_all(odd).unwrap();
     backup::start(&server.app).await.unwrap();
-    assert!(!left.exists() && of_a_person.exists());
+    assert!(!left.iter().any(|left| left.exists()) && of_a_person.exists());
     fs::remove_file(of_a_person).unwrap();
 
     change(&server, "update job set run_at = 0").await;
@@ -497,39 +500,59 @@ async fn a_clock_that_was_ahead_does_not_end_the_copies() {
     }
 }
 
+/// They would otherwise be the seven that stay, for years.
+#[tokio::test]
+async fn the_copies_made_while_the_clock_was_ahead_go_first() {
+    let server = library().await;
+    let file = folder(&server).join(back_up(&server).await);
+    let from = |year: i64| {
+        let name = move |day| format!("chapiton-{year}010{day}-000000-daily.db");
+        (1..=6).map(name).collect::<Vec<_>>()
+    };
+    for name in from(2099).iter().chain(&from(2025)[4..]) {
+        fs::copy(&file, folder(&server).join(name)).unwrap();
+    }
+    fs::remove_file(file).unwrap();
+    for (day, (old, ahead)) in [(2, 4), (2, 3), (2, 2), (2, 1), (2, 0), (1, 0)].iter().enumerate() {
+        daily(&server).await.unwrap();
+        let left = files(&server);
+        let count = |year: &str| left.iter().filter(|name| name.contains(year)).count();
+        assert_eq!((count("n-2025"), count("n-2099")), (*old, *ahead), "{day}: {left:?}");
+        assert_eq!(left.len(), 7);
+    }
+}
+
 /// The good copies are the only thing left when the database breaks.
 #[tokio::test]
 async fn a_damaged_database_never_replaces_a_good_copy() {
-    let server = library().await;
-    let name = back_up(&server).await;
-    let good = folder(&server).join("chapiton-20240101-000000-daily.db");
-    fs::rename(folder(&server).join(name), good).unwrap();
-    server
-        .app
-        .db
-        .write(|t| {
-            t.execute("insert into setting values ('backups_kept', '1')", [])?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    damage(&server.dir.path().join("test.db"));
-    let error = daily(&server).await.unwrap_err().to_string();
-    assert!(
-        error.contains("the database is damaged") && error.contains("chapiton restore"),
-        "{error}"
-    );
-    let (status, answer) = admin(&server, Method::POST, "/api/v1/backups").await;
-    assert_eq!((status, answer["error"].as_str()), (StatusCode::CONFLICT, Some(error.as_str())));
-    assert_eq!(files(&server), ["chapiton-20240101-000000-daily.db"]);
+    let good = "chapiton-20240101-000000-daily.db";
+    // The first two are read before the copy starts.
+    for table in ["setting", "user", "bookmark"] {
+        let server = library().await;
+        let name = back_up(&server).await;
+        fs::rename(folder(&server).join(name), folder(&server).join(good)).unwrap();
+        change(&server, "insert into setting values ('backups_kept', '1')").await;
+        damage(&server.dir.path().join("test.db"), table);
+        let error = daily(&server).await.unwrap_err().to_string();
+        assert!(
+            error.contains("the database is damaged") && error.contains("chapiton restore"),
+            "{table}: {error}"
+        );
+        if table != "user" {
+            let (status, answer) = admin(&server, Method::POST, "/api/v1/backups").await;
+            let answer = answer["error"].as_str();
+            assert_eq!((status, answer), (StatusCode::CONFLICT, Some(error.as_str())));
+        }
+        assert_eq!(files(&server), [good]);
+    }
 }
 
-/// Writes nonsense over the bookmarks. The rest can still be read.
-fn damage(path: &Path) {
+/// Writes nonsense over the first page of a table. The rest can still be read.
+fn damage(path: &Path, table: &str) {
     let database = open(path);
     database.query_row("pragma wal_checkpoint(truncate)", [], |_| Ok(())).unwrap();
-    let page = "select rootpage from sqlite_schema where name = 'bookmark'";
-    let page = database.query_row(page, [], |row| row.get::<_, u32>(0)).unwrap() as usize;
+    let page = "select rootpage from sqlite_schema where name = ?1";
+    let page = database.query_row(page, [table], |row| row.get::<_, u32>(0)).unwrap() as usize;
     drop(database);
     let mut bytes = fs::read(path).unwrap();
     bytes[4096 * (page - 1)..4096 * page].fill(0xaa);
@@ -1015,11 +1038,13 @@ async fn the_command_line_restores_a_server_that_lost_its_database() {
     assert_eq!(content(&open(Path::new(&kept))), before);
 
     // With one that is damaged, in a table or in the first bytes. SQLite has a
-    // different error for each.
+    // different error for each, and reads the first one but never writes in it.
     let bad = server.dir.path().join("bad.db");
-    for place in [None, Some(47)] {
+    let copies = || fs::read_dir(data.join("backups")).unwrap().count();
+    let count = copies();
+    for place in [Some(18), Some(47), None] {
         match place {
-            None => damage(&database),
+            None => damage(&database, "bookmark"),
             Some(place) => {
                 let mut bytes = fs::read(&database).unwrap();
                 bytes[place] = 9;
@@ -1033,6 +1058,7 @@ async fn the_command_line_restores_a_server_that_lost_its_database() {
         assert!(kept.contains("chapiton.db.damaged-"), "{kept}");
         assert_eq!(fs::read(&kept).unwrap(), nonsense);
         assert_eq!(mode(Path::new(&kept)), 0o600);
+        assert_eq!(copies(), count, "{place:?}");
     }
 
     // Refused, and nothing moves.
@@ -1049,4 +1075,38 @@ async fn the_command_line_restores_a_server_that_lost_its_database() {
     let lock = fs::File::open(data.join("chapiton.lock")).unwrap();
     lock.lock().unwrap();
     refused(&good, "stop it first");
+}
+
+#[tokio::test]
+async fn a_restore_by_the_command_line_that_fails_leaves_nothing() {
+    let server = library().await;
+    change(&server, "update item_detail set description = hex(randomblob(1000000))").await;
+    let good = folder(&server).join(back_up(&server).await);
+    let data = server.dir.path().join("another place");
+    assert!(command(&data, &good).status.success());
+    let database = data.join("chapiton.db");
+    let live = Db::connect(&database).unwrap();
+    live.execute("delete from bookmark", []).unwrap();
+    let before = content(&live);
+    drop(live);
+
+    // A shell counts in blocks of 512 or of 1024 bytes.
+    let limited = |blocks: u64, command: &str| {
+        let mut shell = Command::new("sh");
+        let script = format!("trap '' XFSZ; ulimit -f {blocks}; {command}");
+        let shell = shell.args(["-c", &script, env!("CARGO_BIN_EXE_chapiton")]).arg(&good);
+        shell.current_dir(server.dir.path()).env("CHAPITON_DATA", &data).output().unwrap()
+    };
+    limited(1, "head -c 4096 /dev/zero > block");
+    let block = fs::metadata(server.dir.path().join("block")).unwrap().len();
+    // No file can be larger than the backup: there is room for the copy of the
+    // database, but not for the log of the change.
+    let blocks = fs::metadata(&good).unwrap().len() / block + 8;
+    for _ in 0..2 {
+        let output = limited(blocks, "exec \"$0\" restore \"$1\"");
+        assert!(!output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        assert_eq!(content(&open(&database)), before);
+        assert_eq!(fs::read_dir(data.join("backups")).unwrap().count(), 0);
+        assert_eq!(fs::metadata(data.join("chapiton.db-wal")).map_or(0, |log| log.len()), 0);
+    }
 }

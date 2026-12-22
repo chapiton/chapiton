@@ -99,8 +99,8 @@ pub fn admin_routes() -> Router<App> {
 
 /// Called when the server starts.
 pub async fn start(app: &App) -> Result<()> {
-    let folder = folder(&app.data_dir);
-    if let Err(error) = blocking(move || copy::clean(&folder)).await {
+    let data_dir = Arc::clone(&app.data_dir);
+    if let Err(error) = blocking(move || copy::clean(&data_dir)).await {
         tracing::warn!(%error, "cannot clean the folder of the backups");
     }
     app.db.write(plan).await?;
@@ -116,7 +116,8 @@ pub fn plan(t: &Transaction) -> Result<()> {
 
 async fn daily(app: App, task: Task) -> Result<()> {
     app.db.write(plan).await?;
-    let (keep, in_use) = app.db.read(|c| Ok((keep(c)?, accounts::has_admin(c)?))).await?;
+    let read = app.db.read(|c| Ok((keep(c)?, accounts::has_admin(c)?)));
+    let (keep, in_use) = read.await.map_err(explain)?;
     // A server that lost its database starts with an empty one. Copies of it
     // could not be restored, and would push the good ones out.
     if in_use {
@@ -134,6 +135,15 @@ fn folder(data_dir: &Path) -> PathBuf {
     data_dir.join("backups")
 }
 
+/// Tells an administrator what to do with a damaged database.
+fn explain(error: Error) -> Error {
+    if !copy::is_broken(&error) {
+        return error;
+    }
+    tracing::error!(%error, "cannot copy the database");
+    DAMAGED
+}
+
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
@@ -148,18 +158,14 @@ async fn save(app: &App, keep: Option<usize>, stop: Stop) -> Result<Backup> {
     blocking(move || {
         // They go with the work, and end when it really ends.
         let (_turn, stop) = (turn, stop);
-        let name = copy::save(app.db.path(), &folder, keep.is_some(), &stop).map_err(|error| {
-            if !copy::is_broken(&error) {
-                return error;
-            }
-            tracing::error!(%error, "cannot copy the database");
-            DAMAGED
-        })?;
+        let name = copy::save(app.db.path(), &folder, keep.is_some(), &stop).map_err(explain)?;
         if let Some(keep) = keep {
-            // The new one stays, even if it is not the last by its date: the clock
-            // may have been ahead when the others were made.
-            let old = names(&folder)?.into_iter().filter(|old| old.daily && *old != name);
-            for old in old.skip(keep - 1) {
+            let mut old = names(&folder)?;
+            old.retain(|old| old.daily && *old != name);
+            // One with a later date was made while the clock was ahead. It is the
+            // first to go, or it would stay for years in the place of a newer one.
+            old.sort_by_key(|old| old.at > name.at);
+            for old in old.iter().skip(keep - 1) {
                 fs::remove_file(folder.join(old.to_string()))?;
             }
         }
