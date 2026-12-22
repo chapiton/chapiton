@@ -146,23 +146,24 @@ fn save_all(
     reports.sort_by_key(|report| report.listened_at);
     let newest = reports.last().map_or(0, |report| report.listened_at);
     let now = now_ms();
-    let correction = correction(now, sent_at, newest);
+    // Nobody listened in the future: without `sent_at`, a clock that is ahead
+    // is still noticed.
+    let clock = sent_at.map_or(newest.max(now), |sent_at| sent_at.clamp(0, MAX_DATE));
     for report in reports {
-        let at = (report.listened_at + correction).max(0);
-        // Its clock was wrong for a while, and was corrected since.
-        let at = if at > now + MINUTE_MS { now } else { at };
-        apply(t, user, &report, at, now)?;
+        let mut at = report.listened_at + correction(now, clock);
+        if at > now + MINUTE_MS {
+            // This clock was wrong for a while, and is right again.
+            at = report.listened_at + correction(now, newest);
+        }
+        apply(t, user, &report, at.max(0), now)?;
     }
     Ok(())
 }
 
-/// What to add to the dates of a device whose clock is wrong. Nobody listened
-/// in the future, so without `sent_at` a clock that is ahead is still noticed.
-///
-/// In whole minutes: the same reports sent again get the same dates, however
-/// long the network takes.
-fn correction(now: i64, sent_at: Option<i64>, newest: i64) -> i64 {
-    let clock = sent_at.map_or(newest.max(now), |sent_at| sent_at.clamp(0, MAX_DATE));
+/// What to add to the dates of a device whose clock says `clock`. In whole
+/// minutes: the same reports sent again get the same dates, however long the
+/// network takes.
+fn correction(now: i64, clock: i64) -> i64 {
     (now - clock + MINUTE_MS / 2).div_euclid(MINUTE_MS) * MINUTE_MS
 }
 

@@ -413,30 +413,40 @@ async fn a_wrong_clock_does_not_lose_the_position() {
     assert_eq!(counted, [10_000; 3], "sent again, and counted once");
 }
 
-/// A clock ahead keeps the order and the length of what was heard offline.
+/// Two hours ahead, and three hours without a network: only the last reports
+/// are in the future, but all of them have a wrong date.
 #[tokio::test]
 async fn a_queue_from_the_future_stays_in_order() {
     let server = start(1).await;
-    let start = now_ms() + DAY;
-    let reports: Vec<_> = (1..=9).map(|n| queued(1, n * 10_000, start + n * 10_000)).collect();
+    let start = now_ms() - HOUR;
+    let reports: Vec<_> =
+        (1..=18).map(|n| queued(1, n * 10_000, start + n * 10 * MINUTE)).collect();
     let body = Some(json!({ "reports": reports }));
     for _ in 0..2 {
         let uri = "/api/v1/me/progress";
         let (_, answer) = server.call(&server.listener, Method::PUT, uri, body.clone()).await;
-        assert_eq!(answer[0]["position_ms"], 90_000);
-        assert_eq!(sittings(&server, 1).await, [(0, 90_000, 90_000)]);
+        assert_eq!(answer[0]["position_ms"], 180_000);
+        assert_eq!(sittings(&server, 1).await, [(0, 180_000, 180_000)]);
     }
 }
 
-/// The clock of the phone was wrong for one report, and is right again.
+/// The clock of the phone was wrong for a while, and is right again.
 #[tokio::test]
-async fn one_wrong_date_does_not_spoil_a_queue() {
+async fn a_few_wrong_dates_do_not_spoil_a_queue() {
     let server = start(2).await;
     let now = now_ms();
-    let wrong = queued(2, HOUR, now + 1000 * DAY);
-    let answer = put_queue(&server, &[queued(1, 2 * HOUR, now - DAY), wrong]).await;
+    let wrong = now + 1000 * DAY;
+    let reports = [
+        queued(1, 2 * HOUR, now - DAY),
+        queued(2, HOUR, wrong),
+        queued(2, HOUR + 10_000, wrong + 10_000),
+    ];
+    let answer = put_queue(&server, &reports).await;
     assert_eq!(answer[0]["listened_at"], now - DAY);
-    assert!(answer[1]["listened_at"].as_i64().unwrap() <= now_ms());
+    assert_eq!(answer[1]["position_ms"], HOUR + 10_000);
+    let history = get(&server, "/me/history?item=2").await;
+    assert_eq!(ids(&history).len(), 1);
+    assert!(history["items"][0]["ended_at"].as_i64().unwrap() <= now_ms() + MINUTE);
 }
 
 /// A small computer without a battery may start in the wrong year.
@@ -469,6 +479,9 @@ async fn a_new_duration_does_not_move_anyone() {
     assert_eq!(answer["finished_at"], Value::Null);
     run(&server, set, params![10 * HOUR]).await;
     assert_eq!(position(&server, 1).await, 5 * HOUR + 20_000);
+
+    add_book(&server, 2, 0).await;
+    assert_eq!(hear(&server, 2, 10_000, now).await["finished_at"], Value::Null);
 }
 
 #[tokio::test]
