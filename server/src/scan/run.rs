@@ -734,8 +734,7 @@ fn read_files(
     found: Found,
     stop: &Stop,
 ) -> Result<(Content, bool, Option<Cover>)> {
-    let again = found.known.as_ref().is_some_and(|known| known.fingerprint.is_none());
-    let has_own_cover = found.known.is_some_and(|known| known.has_own_cover);
+    let again = found.known.is_some_and(|known| known.fingerprint.is_none());
     let duration_ms = found.tracks.iter().map(|track| track.duration_ms).sum();
     let mut content = book::read(root, book, found.tracks, again, stop)?;
     let is_another = match found.replaced {
@@ -747,8 +746,8 @@ fn read_files(
         Some(before) => content.is_another(book, &before, duration_ms),
         None => false,
     };
-    let wants_cover = !content.tracks.is_empty() && (is_another || !has_own_cover);
-    let cover = if wants_cover { store_cover(data_dir, &mut content, root) } else { None };
+    let is_kept = !content.tracks.is_empty();
+    let cover = if is_kept { store_cover(data_dir, &mut content, root) } else { None };
     Ok((content, is_another, cover))
 }
 
@@ -800,5 +799,48 @@ fn store_cover(data_dir: &Path, content: &mut Content, root: &Path) -> Option<Co
             content.problems.push(Problem::new(root, &path.to_string_lossy(), reason));
             None
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::db::Db;
+
+    /// A share that leaves during a scan has no file any more, or no folder.
+    #[tokio::test]
+    async fn a_disk_that_leaves_takes_no_book_away() {
+        let home = tempfile::tempdir().unwrap();
+        let (root, away) = (home.path().join("books"), home.path().join("away"));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("other.mp3"), "?").unwrap();
+        let db = Db::open(&home.path().join("test.db")).unwrap().0;
+        let app = App::new(db, &home.path().join("data"));
+        let books = "insert into library (id, name, created_at) values (1, 'Livres', 1);
+             insert into library_folder (id, library_id, path) values (1, 1, '');
+             insert into item (library_id, folder_id, path, title, sort_title, added_at)
+                 values (1, 1, 'Le Phare', '', '', 1)";
+        app.db.write(|t| Ok(t.execute_batch(books)?)).await.unwrap();
+        let find_missing = async || {
+            let stop = Stop::default();
+            let mut scan = Scan::new(&app, &stop, 1).await.unwrap();
+            scan.enter(1, root.to_str().unwrap());
+            scan.find_missing(&[]).await.unwrap();
+            let sql = "select count(*) from item where missing_at is not null";
+            let missing: i64 =
+                app.db.read(|c| Ok(c.query_row(sql, [], |row| row.get(0))?)).await.unwrap();
+            (missing, scan.outcome.problems.first().map(|problem| problem.reason))
+        };
+
+        fs::rename(&root, &away).unwrap();
+        assert_eq!(find_missing().await, (0, Some(Reason::FolderUnreadable)));
+        fs::create_dir(&root).unwrap();
+        assert_eq!(find_missing().await, (0, Some(Reason::FolderEmpty)));
+        fs::remove_dir(&root).unwrap();
+        fs::rename(&away, &root).unwrap();
+        assert_eq!(find_missing().await, (1, None));
     }
 }

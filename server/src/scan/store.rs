@@ -40,8 +40,6 @@ pub struct Known {
     /// `None` if somebody asked to read all its files again.
     pub fingerprint: Option<Vec<u8>>,
     pub is_missing: bool,
-    /// A person chose its cover.
-    pub has_own_cover: bool,
 }
 
 impl Known {
@@ -50,13 +48,7 @@ impl Known {
     }
 
     fn read(row: &Row) -> rusqlite::Result<Self> {
-        let edited: Option<String> = row.get(3)?;
-        Ok(Self {
-            id: row.get(0)?,
-            fingerprint: row.get(1)?,
-            is_missing: row.get(2)?,
-            has_own_cover: edited.is_some_and(|fields| fields.contains("\"cover\"")),
-        })
+        Ok(Self { id: row.get(0)?, fingerprint: row.get(1)?, is_missing: row.get(2)? })
     }
 }
 
@@ -76,8 +68,8 @@ pub fn page(c: &Connection, folder: i64, after: &str) -> Result<Vec<(i64, String
 
 /// The book that has this path.
 pub fn at(c: &Connection, folder: i64, path: &str) -> Result<Option<Known>> {
-    let sql = "select id, fingerprint, missing_at is not null, edited
-         from item left join item_detail on item_id = id where folder_id = ?1 and path = ?2";
+    let sql = "select id, fingerprint, missing_at is not null
+         from item where folder_id = ?1 and path = ?2";
     Ok(c.prepare_cached(sql)?.query_row(params![folder, path], Known::read).optional()?)
 }
 
@@ -98,10 +90,9 @@ pub fn at_other_name(c: &Connection, folder: i64, book: &Book) -> Result<Option<
 pub type Candidate = (Known, Vec<Track>, Option<String>);
 
 pub fn candidate(c: &Connection, id: i64) -> Result<Option<Candidate>> {
-    let sql = "select item.id, fingerprint, missing_at is not null, edited, library_folder.path
-         from item left join item_detail on item_id = item.id
-         left join library_folder on library_folder.id = folder_id where item.id = ?1";
-    let read = |row: &Row| Ok((Known::read(row)?, row.get(4)?));
+    let sql = "select item.id, fingerprint, missing_at is not null, library_folder.path
+         from item left join library_folder on library_folder.id = folder_id where item.id = ?1";
+    let read = |row: &Row| Ok((Known::read(row)?, row.get(3)?));
     let found = c.prepare_cached(sql)?.query_row([id], read).optional()?;
     let Some((known, folder)) = found else { return Ok(None) };
     let tracks = tracks(c, &known)?;
@@ -325,7 +316,7 @@ pub fn reunite(t: &Transaction, old: i64, new: i64) -> Result<()> {
     // Somebody may have opened it a moment ago. Only this pair is looked at: a
     // whole library may be on a new disk.
     let sql = format!("{TWINS} and old.id = ?1 and new.id = ?2");
-    if !t.prepare_cached(&sql)?.exists([old, new])? || durations(t, old)? != durations(t, new)? {
+    if !t.prepare_cached(&sql)?.exists([old, new])? {
         return Ok(());
     }
     let edited = metadata::edited(t, old)?;

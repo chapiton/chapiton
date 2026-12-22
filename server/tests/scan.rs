@@ -19,7 +19,7 @@ use axum::{
 use chapiton::{
     Error, http,
     jobs::{Kind, Stop, Task},
-    scan,
+    scan::{self, walk::Walk},
 };
 use common::{LISTENER, Server};
 use http_body_util::BodyExt;
@@ -712,6 +712,20 @@ async fn a_copy_that_somebody_listens_to_stays_another_book() {
     assert_eq!(home.positions().await, [("A".to_owned(), 100), ("B".to_owned(), 200)]);
 }
 
+/// As long and as heavy, but cut somewhere else.
+#[tokio::test]
+async fn books_are_only_copies_if_each_file_is_as_long() {
+    let home = Home::new().await;
+    for (name, seconds) in [("A/1", 1000), ("A/2", 2000), ("B/1", 1500), ("B/2", 1500)] {
+        home.add(&format!("{name}.wav"), wav(seconds, &[("TALB", "Le Phare")]));
+    }
+    home.scan().await;
+    let b = home.id("B").await;
+    fs::remove_dir_all(home.root.join("A")).unwrap();
+    assert_eq!(counts(&home.scan().await), [1, 0, 0, 1, 0]);
+    assert_eq!(home.books().await, [("B".to_owned(), b)]);
+}
+
 #[tokio::test]
 async fn a_disk_that_is_not_mounted_changes_nothing() {
     let home = Home::new().await;
@@ -838,6 +852,14 @@ async fn a_scan_that_stops_in_the_middle_loses_nothing() {
     assert!(matches!(stopped, Err(Error::Interrupted)));
     assert_eq!(home.books().await, books);
 
+    // The files of one book may take minutes.
+    let mut walk = Walk::new(&home.root, "Anne Durand/3", home.server.dir.path()).unwrap();
+    let book = walk.next().unwrap();
+    let read = scan::book::read(&home.root, &book, Vec::new(), false, &stop);
+    assert!(matches!(read, Err(Error::Interrupted)));
+    let separate = scan::book::are_separate(&home.root, &book.sounds, |_| true, &stop);
+    assert!(matches!(separate, Err(Error::Interrupted)));
+
     // As when the server stops: the work is dropped wherever it was.
     for millis in 1..=15 {
         let scan = home.server.app.clone();
@@ -928,9 +950,22 @@ async fn discs_and_tracks_are_in_order() {
         let tags = [("TALB", "La Mer"), ("TPOS", disc), ("TRCK", track)];
         home.add(&format!("La Mer/{name}.mp3"), mp3(&tags));
     }
-    // Tags that contradict each other are not followed.
-    for (name, track) in [("1", "3"), ("2", "3"), ("3", "1")] {
-        home.add(&format!("Le Puits/{name}.mp3"), mp3(&[("TALB", "Le Puits"), ("TRCK", track)]));
+    // Tags that contradict each other are not followed, nor those that some
+    // files lack.
+    let track = |number| ("TRCK", number);
+    let disc = |number| ("TPOS", number);
+    for (folder, tags) in [
+        ("Le Puits", [&[track("3")][..], &[track("3")], &[track("1")]]),
+        ("Le Vent", [&[track("2")], &[], &[track("1")]]),
+        ("Le Port", [&[track("1"), disc("2")], &[track("1")], &[track("2")]]),
+    ] {
+        for (name, tags) in ["1", "2", "3"].iter().zip(tags) {
+            home.add(&format!("{folder}/{name}.mp3"), mp3(&[tags, &[("TALB", folder)]].concat()));
+        }
+    }
+    // Each disc has its own first track, and its folder says which disc it is.
+    for (name, number) in [("CD1/a", "2"), ("CD1/b", "1"), ("CD2/a", "2"), ("CD2/b", "1")] {
+        home.add(&format!("Les Dunes/{name}.mp3"), mp3(&[("TALB", "Dunes"), track(number)]));
     }
     home.scan().await;
     let files = home.rows("select path, start_ms from file order by item_id, position").await;
@@ -939,8 +974,10 @@ async fn discs_and_tracks_are_in_order() {
         ["cd1/b", "CD 2/9", "CD 2/10", "CD10/1"].map(|f| format!("Anne Durand/Le Phare/{f}.mp3"));
     let contes = ["Contes", "Contes (3)", "Contes 2"].map(|f| format!("Contes/{f}.mp3"));
     let mer = ["c", "b", "a", "d"].map(|f| format!("La Mer/{f}.mp3"));
-    let puits = ["1", "2", "3"].map(|f| format!("Le Puits/{f}.mp3"));
-    for expected in [&phare[..], &contes, &mer, &puits] {
+    let dunes = ["CD1/b", "CD1/a", "CD2/b", "CD2/a"].map(|f| format!("Les Dunes/{f}.mp3"));
+    let [puits, vent, port] = ["Le Puits", "Le Vent", "Le Port"]
+        .map(|folder| ["1", "2", "3"].map(|f| format!("{folder}/{f}.mp3")));
+    for expected in [&phare[..], &contes, &mer, &dunes, &puits, &vent, &port] {
         assert!(
             order.windows(expected.len()).any(|part| part == expected),
             "{expected:?}\n{order:?}"
@@ -1306,6 +1343,22 @@ async fn a_metadata_json_that_is_refused_takes_nothing_away() {
     home.scan_now().await;
     let book = home.book(id).await;
     assert_eq!((&book["title"], &book["chapters"]), (&before["title"], &before["chapters"]));
+}
+
+#[tokio::test]
+async fn a_metadata_json_may_not_take_the_memory() {
+    let home = Home::new().await;
+    let limit = 4 * 1024 * 1024;
+    for (folder, size) in [("heavy", limit), ("too heavy", limit + 1)] {
+        home.add(&format!("{folder}/1.mp3"), mp3(&[("TALB", "La Mer")]));
+        let json = json!({ "title": "Le Phare" }).to_string();
+        home.add(&format!("{folder}/metadata.json"), json.clone() + &" ".repeat(size - json.len()));
+    }
+    let outcome = home.scan().await;
+    let refused = pairs(&[("too heavy/metadata.json", "json_broken")]);
+    assert_eq!(problems(&home, &outcome), refused);
+    assert_eq!(home.book(home.id("heavy").await).await["title"], "Le Phare");
+    assert_eq!(home.book(home.id("too heavy").await).await["title"], "La Mer");
 }
 
 #[tokio::test]
