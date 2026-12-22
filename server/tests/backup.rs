@@ -20,14 +20,14 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use chapiton::{
-    Error,
+    Error, accounts,
     backup::{self, DAILY},
     db::{self, Db},
     http,
     jobs::{self, Kind, Rules, Stop, Task},
     metadata::{self, Metadata, Volume},
 };
-use common::{Answer, Server};
+use common::{Answer, LISTENER, Server};
 use futures_util::StreamExt;
 use rusqlite::{Connection, types::FromSql, types::Value as Cell};
 use serde_json::{Value, json};
@@ -277,6 +277,47 @@ async fn a_backup_with_a_path_out_of_its_folder_is_refused() {
     let sql = "update file set path = 'a..b/..c/1...mp3' where id = 2";
     let (status, answer) = put(&server, BROUGHT, forged(&server, &name, sql)).await;
     assert_eq!(status, StatusCode::CREATED, "{answer}");
+}
+
+/// A restored database may name the whole disk as a library. Those who listen
+/// still get only sound, and nothing that the server keeps for itself.
+#[tokio::test]
+async fn a_restored_database_does_not_open_the_disk() {
+    let server = library().await;
+    let name = back_up(&server).await;
+    let own = server.dir.path();
+    fs::write(own.join("own.mp3"), "private").unwrap();
+    let elsewhere = tempfile::TempDir::new().unwrap();
+    let elsewhere = elsewhere.path();
+    fs::write(elsewhere.join("notes.txt"), "private").unwrap();
+    std::os::unix::fs::symlink(elsewhere.join("notes.txt"), elsewhere.join("link.mp3")).unwrap();
+    fs::write(elsewhere.join("song.mp3"), "sound").unwrap();
+    let files = [
+        (PathBuf::from("/etc/passwd"), StatusCode::NOT_FOUND),
+        (own.join("test.db"), StatusCode::NOT_FOUND),
+        (own.join("own.mp3"), StatusCode::NOT_FOUND),
+        (elsewhere.join("link.mp3"), StatusCode::NOT_FOUND),
+        (elsewhere.join("song.mp3"), StatusCode::OK),
+    ];
+    let mut sql = "update library_folder set path = '/'; delete from file;".to_owned();
+    for (id, (path, _)) in files.iter().enumerate() {
+        assert!(path.exists(), "{path:?}");
+        let path = path.strip_prefix("/").unwrap().display();
+        sql += &format!(
+            "insert into file (id, item_id, position, path, size, modified_at, start_ms,
+                 duration_ms, mime) values ({id}, 1, {id}, '{path}', 5, 0, 0, 1000, 'audio/mpeg');"
+        );
+    }
+    let (status, answer) = put(&server, BROUGHT, forged(&server, &name, &sql)).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    assert_eq!(restore(&server, BROUGHT).await.0, StatusCode::OK);
+
+    let token = server.app.db.write(|t| accounts::create_session(t, LISTENER, "")).await.unwrap();
+    for (id, (path, status)) in files.iter().enumerate() {
+        let uri = format!("/api/v1/files/{id}");
+        let (found, _) = server.call(&token, Method::GET, &uri, None).await;
+        assert_eq!(found, *status, "{path:?}");
+    }
 }
 
 #[tokio::test]
@@ -670,7 +711,7 @@ async fn a_restore_replaces_everything_and_can_be_undone() {
     assert_eq!(phare, None);
     change(&server, "insert into item_search (item_search) values ('integrity-check')").await;
 
-    let admin = server.app.db.write(|t| chapiton::accounts::create_session(t, 1, ""));
+    let admin = server.app.db.write(|t| accounts::create_session(t, 1, ""));
     let admin = admin.await.unwrap();
     let uri = format!("/api/v1/backups/{saved}/restore");
     let (status, answer) = server.call(&admin, Method::POST, &uri, None).await;
