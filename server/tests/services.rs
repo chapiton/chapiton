@@ -683,6 +683,11 @@ async fn a_slow_indexer_only_loses_its_own_releases() {
     let (_, list) = tested.admin(Method::GET, "/services/prowlarr/indexers", Value::Null).await;
     assert_eq!(list[1], json!({ "id": 2, "name": "Site 2", "private": true, "enabled": true }));
     assert_eq!(list.as_array().unwrap().len(), 5);
+    // The link is stored later on. It must not take the key along.
+    let links: Vec<_> = found.releases.iter().map(|release| json!(release.link)).collect();
+    let expected = json!({ "prowlarr": { "indexer": 1, "link": "hush-a+", "file": "The Salt" } });
+    assert_eq!(links[0], expected);
+    assert!(!json!(links).to_string().contains(KEY));
     tested.note(&found);
     tested.note(&found.releases.iter().map(|release| json!(release)).collect::<Vec<_>>());
     tested.no_secret_came_out();

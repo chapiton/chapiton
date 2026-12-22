@@ -302,3 +302,34 @@ pub(super) fn numbers(version: &str) -> Option<(u32, u32)> {
     let mut parts = version.trim_start_matches('v').split('.');
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_secret_is_not_printed() {
+        let access = Access {
+            password: Secret::new("hush".to_owned()),
+            key: Secret::new("hush".to_owned()),
+            ..Access::default()
+        };
+        let printed = format!("{access:?}");
+        assert!(printed.contains("password: hidden, key: hidden"), "{printed}");
+        assert!(!printed.contains("hush"), "{printed}");
+    }
+
+    #[test]
+    fn an_address_is_written_in_one_way() {
+        for (typed, kept) in [
+            ("nas:9696", "http://nas:9696"),
+            (" HTTPS://Nas.example/prowlarr/?a=b#c ", "https://nas.example/prowlarr"),
+            ("http://[::1]:80/", "http://[::1]"),
+        ] {
+            assert_eq!(check_address(typed).ok().as_deref(), Some(kept));
+        }
+        for bad in ["", " ", "http://", "nas 9696", "mailto:a@b", "ftp://nas", "http://a:b@nas"] {
+            assert!(check_address(bad).is_err(), "{bad}");
+        }
+    }
+}
