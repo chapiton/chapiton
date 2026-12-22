@@ -1301,6 +1301,8 @@ struct Torbox {
     fails: Vec<&'static str>,
     /// It adds a torrent, and its answer does not come.
     loses: bool,
+    /// Its list is some seconds old, and does not have this one yet.
+    late: i64,
     links: usize,
     /// Where the files are.
     site: String,
@@ -1339,6 +1341,7 @@ fn torbox_program(state: &Shared<Torbox>, seen: &Seen) -> Response {
             assert_eq!(seen.query("type"), "torrent");
             let ids = seen.queries("torrent_id");
             let mut items = state.items.clone();
+            items.retain(|item| item["id"] != state.late);
             items.retain(|item| ids.is_empty() || ids.contains(&&*item["id"].to_string()));
             let age = |item: &Value| (item["created_at"].to_string(), item["id"].as_i64());
             items.sort_by_key(|item| std::cmp::Reverse(age(item)));
@@ -1653,6 +1656,12 @@ async fn torbox_says_where_the_downloads_are() {
         "remaining_ms": 30_000, "folder": "" })
     );
     assert_eq!(fake.count("/v1/api/downloads/mylist"), 1, "one call for all of them");
+    // One that was just added is not gone, even if the list does not have it.
+    for (late, expected) in [(1, states[0].clone()), (5, states[4].clone())] {
+        state.lock().unwrap().late = late;
+        assert_eq!(BOX.states(app, &[late.to_string()]).await.unwrap(), [expected]);
+    }
+    state.lock().unwrap().late = 0;
     assert_eq!(BOX.states(app, &[]).await.unwrap(), []);
 
     assert_eq!(BOX.files(app, "5").await.unwrap()[0].path, "Salt/1.mp3");

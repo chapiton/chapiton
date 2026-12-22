@@ -435,13 +435,34 @@ pub(super) async fn states(app: &App, ids: &[String]) -> Result<Vec<Download>> {
     }
     let mut downloads = Vec::new();
     for id in ids {
-        let item = items.iter().find(|item| item.id.is_some() && item.id == number(id));
+        let known = items.iter().find(|item| item.id.is_some() && item.id == number(id));
+        let item = match (known, number(id)) {
+            (None, Some(number)) => look_again(&api, number).await?,
+            (known, _) => known.cloned(),
+        };
         downloads.push(match item {
             None => Download::gone(id),
-            Some(item) => describe(&api, id, item).await?,
+            Some(item) => describe(&api, id, &item).await?,
         });
     }
     Ok(downloads)
+}
+
+/// A torrent that was just added may not be in the list yet: it is not gone.
+async fn look_again(api: &Api, id: i64) -> Result<Option<Item>> {
+    match api.torrent(id, false).await {
+        Ok(found) => Ok(Some(Item {
+            id: found.id,
+            download_state: found.download_state,
+            progress: found.progress,
+            cached: found.cached,
+            size: found.size,
+            eta: found.eta,
+            ..Default::default()
+        })),
+        Err(Error::Outside(_, Problem::Gone)) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 async fn describe(api: &Api, id: &str, item: &Item) -> Result<Download> {
