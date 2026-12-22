@@ -70,12 +70,12 @@ library, and that a small home machine does not notice.
 - `import/` reads a running server, with GET only. There is no API compatible with its apps.
 - Its address and its token are in memory until the import starts (`App::import`), and nowhere else. An import that a
   restart interrupts is failed and must be started again. This is safe: what is already here does not change.
-- An answer can have every file of every book that a person started. It is parsed while it arrives (`source.rs`), and only
-  the fields that are named there stay in memory. A field may be missing or have another type (`loose.rs`).
+- An answer can have every file of every book that a person started. It is parsed while it arrives (`source.rs`), and
+  only the fields that are named there stay in memory. A field may be missing or have another type (`loose.rs`).
 - **A book that may be one of two is no match**, in both directions. ASIN, ISBN, path, then title and author. The
   durations must agree to 1 % or one minute in every case, because a position is a place in a recording.
-- A position goes through `listen::progress::apply` as five seconds heard on a device called "Audiobookshelf", at the date
-  of the other server. So the newest wins, and an older place is still in the history.
+- A position goes through `listen::progress::apply` as five seconds heard on a device called "Audiobookshelf", at the
+  date of the other server. So the newest wins, and an older place is still in the history.
 - The result of the last import is in `setting`, not in the job, which may be deleted.
 
 ## Rules for what comes next

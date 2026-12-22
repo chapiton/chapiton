@@ -54,15 +54,17 @@ pub const KIND: Kind = Kind {
 /// What the import that waits needs to read the other server. It is taken out
 /// when the import starts, and lost when the server stops.
 #[derive(Default)]
-pub(crate) struct Waiting(Mutex<Option<Source>>);
+pub(crate) struct Waiting(Mutex<Option<(i64, Source)>>);
 
 impl Waiting {
-    fn set(&self, source: Source) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(source);
+    fn set(&self, job: i64, source: Source) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((job, source));
     }
 
-    fn take(&self) -> Option<Source> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    /// Only for the job that it was given for: an older one may run again.
+    fn take(&self, job: i64) -> Option<Source> {
+        let mut waiting = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting.take_if(|(owner, _)| *owner == job).map(|(_, source)| source)
     }
 }
 
@@ -273,7 +275,7 @@ async fn start(
             )?;
             settings::set(t, LAST, &Import { job, started_at: now_ms(), ..Import::default() })?;
             // Before the commit: the job may start right after it.
-            waiting.import.set(source);
+            waiting.import.set(job, source);
             Ok(())
         })
         .await?;
@@ -345,10 +347,12 @@ const STOPPED: &str =
     "the import stopped before the end: start it again, nothing will be there twice";
 
 async fn run(app: App, task: Task) -> Result<()> {
-    let source = app.import.take();
+    let source = app.import.take(task.id);
     let stored = app.db.read(|connection| settings::get::<Import>(connection, LAST)).await?;
-    let mut import = stored.unwrap_or_default();
-    import.job = task.id;
+    // Another import took its place since.
+    let Some(mut import) = stored.filter(|import| import.job == task.id) else {
+        return Err(Error::Service(STOPPED.to_owned()));
+    };
     let outcome = match source {
         Some(source) => bring(&app, &task, &source, &mut import).await,
         // The server has started again since.
@@ -365,9 +369,16 @@ async fn run(app: App, task: Task) -> Result<()> {
     outcome
 }
 
+/// Unless a newer import has begun: this one was cancelled, and is ending.
 async fn save(app: &App, import: &Import) -> Result<()> {
+    let started_at = import.started_at;
     let import = serde_json::to_value(import)?;
-    app.db.write(move |t| settings::set(t, LAST, &import)).await
+    app.db
+        .write(move |t| match settings::get::<Import>(t, LAST)? {
+            Some(last) if last.started_at == started_at => settings::set(t, LAST, &import),
+            _ => Ok(()),
+        })
+        .await
 }
 
 async fn bring(app: &App, task: &Task, source: &Source, import: &mut Import) -> Result<()> {

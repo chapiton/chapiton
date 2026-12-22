@@ -1005,6 +1005,29 @@ async fn what_stops_in_the_middle_can_be_done_again() {
     assert_eq!(positions(), 6, "one position and one sitting for each");
 }
 
+/// An administrator can run a failed job again, whatever came after it.
+#[tokio::test]
+async fn an_old_import_does_not_take_the_place_of_a_new_one() {
+    let server = start().await;
+    here(&server, 1, "Le phare", "Le phare").await;
+    let fake = Fake::start(vec![there("a", "Le phare", json!({}))]).await;
+    fake.add_person("zoe", "Zoé", json!([at("a", 60.0, day(1))]), json!([]));
+    fake.trouble("/api/libraries", Trouble::Status(500));
+    assert_eq!(import(&server, &fake).await["state"], "failed");
+    fake.change(|shelf| shelf.troubles.clear());
+
+    let form = fake.form(json!([{ "id": "zoe", "account": LISTENER }]));
+    assert_eq!(start_import(&server, form).await.0, StatusCode::CREATED);
+    let payload = json!([["zoe", ADMIN]]);
+    let old = Task { id: 1, key: String::new(), payload, stop: Stop::default() };
+    assert!((KIND.run)(server.app.clone(), old).await.is_err());
+    assert_eq!(last(&server).await["state"], "queued");
+    run_job(&server, Stop::default()).await.unwrap();
+    let done = last(&server).await;
+    assert_eq!((&done["state"], &done["people"][0]["positions"]), (&json!("done"), &json!(1)));
+    assert_eq!(progress(&server, 1).await["position_ms"], MINUTE);
+}
+
 /// Thousands of books are looked up one after the other.
 #[tokio::test]
 async fn looking_a_book_up_uses_an_index() {
