@@ -133,6 +133,13 @@ async fn guessing_a_password_is_slowed_down() {
     }
     assert!(statuses[..10].iter().all(|status| *status == StatusCode::UNAUTHORIZED));
     assert_eq!(statuses[10], StatusCode::TOO_MANY_REQUESTS);
+    // Many at once are all counted.
+    let tries = (0..12).map(|_| {
+        anonymous(&server, Method::POST, session, credentials("listener", "wrong password"))
+    });
+    let statuses = futures_util::future::join_all(tries).await;
+    let refused = statuses.iter().filter(|status| **status == StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refused.count(), 2, "{statuses:?}");
     // Another name still can.
     let status = anonymous(&server, Method::POST, session, credentials("x", "y")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -176,6 +183,19 @@ async fn the_last_administrator_stays() {
     assert_eq!(call(Method::DELETE, None).await.0, StatusCode::CONFLICT);
     let (_, me) = server.call(&server.admin, Method::GET, "/api/v1/me", None).await;
     assert_eq!(me["role"], "admin");
+}
+
+/// Trying names must not fill the memory.
+#[tokio::test]
+async fn long_names_and_long_requests_are_refused() {
+    let server = Server::start().await;
+    let session = "/api/v1/session";
+    for (length, status) in
+        [(65, StatusCode::UNAUTHORIZED), (20_000, StatusCode::PAYLOAD_TOO_LARGE)]
+    {
+        let form = credentials(&"a".repeat(length), PASSWORD);
+        assert_eq!(anonymous(&server, Method::POST, session, form).await, status, "{length}");
+    }
 }
 
 /// The browser sends the cookie by itself, whoever makes the request.

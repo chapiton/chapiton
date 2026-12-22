@@ -19,6 +19,7 @@ macro_rules! item_columns {
          item.cover, item.color, item.missing_at is not null"
     };
 }
+#[allow(unused_imports)]
 pub(crate) use item_columns;
 
 /// The order of a list. Each one needs its own index.

@@ -12,7 +12,7 @@ use std::{
 use argon2::{Argon2, PasswordHasher, PasswordVerifier, password_hash::phc::PasswordHash};
 use axum::{
     Json, Router,
-    extract::{FromRequestParts, Path, Request, State},
+    extract::{DefaultBodyLimit, FromRequestParts, Path, Request, State},
     http::{HeaderMap, StatusCode, header, request::Parts},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -39,11 +39,14 @@ const TOUCH_MS: i64 = 60 * 60 * 1000;
 const MIN_PASSWORD: usize = 8;
 /// Longer ones would only be a way to keep the server busy.
 const MAX_PASSWORD: usize = 256;
+const MAX_NAME: usize = 64;
+/// Of a request that anyone can send.
+const MAX_BODY: usize = 16 * 1024;
 
 /// Wrong passwords accepted in a row for one name, then one try per `PAUSE`.
 const TRIES: u32 = 10;
 const PAUSE: Duration = Duration::from_secs(30);
-/// Names remembered at once. Beyond that the oldest is forgotten.
+/// Names remembered at once.
 const NAMES: usize = 1000;
 /// People who may wait for their password to be checked at the same time.
 const WAITING: usize = 16;
@@ -116,30 +119,28 @@ impl Default for Gate {
 }
 
 impl Gate {
-    fn check(&self, name: &str) -> Result<()> {
-        let failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
-        match failures.get(name) {
-            Some((count, last)) if *count >= TRIES && last.elapsed() < PAUSE => {
-                Err(Error::TooManyTries)
+    /// Counts a try before it is made, so that many at once are all counted.
+    /// `succeeded` forgets them.
+    fn attempt(&self, name: &str) -> Result<()> {
+        let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
+        if failures.len() >= NAMES && !failures.contains_key(name) {
+            // The one with the fewest tries: a name under attack stays.
+            let least = failures.iter().min_by_key(|(_, tries)| **tries);
+            if let Some(least) = least.map(|(name, _)| name.clone()) {
+                failures.remove(&least);
             }
-            _ => Ok(()),
         }
+        let now = Instant::now();
+        let (count, last) = failures.entry(name.to_owned()).or_insert((0, now));
+        if *count >= TRIES && last.elapsed() < PAUSE {
+            return Err(Error::TooManyTries);
+        }
+        (*count, *last) = (count.saturating_add(1), now);
+        Ok(())
     }
 
-    fn record(&self, name: &str, success: bool) {
-        let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
-        if success {
-            failures.remove(name);
-            return;
-        }
-        if failures.len() >= NAMES && !failures.contains_key(name) {
-            let oldest = failures.iter().min_by_key(|(_, (_, last))| *last);
-            if let Some(oldest) = oldest.map(|(name, _)| name.clone()) {
-                failures.remove(&oldest);
-            }
-        }
-        let entry = failures.entry(name.to_owned()).or_insert((0, Instant::now()));
-        *entry = (entry.0.saturating_add(1), Instant::now());
+    fn succeeded(&self, name: &str) {
+        self.failures.lock().unwrap_or_else(PoisonError::into_inner).remove(name);
     }
 
     async fn hash(&self, password: String) -> Result<String> {
@@ -211,7 +212,7 @@ fn hash_token(token: &str) -> Vec<u8> {
 fn check_name(name: &str) -> Result<(String, String)> {
     let name = name.trim();
     let key = text::key(name);
-    if key.is_empty() || name.chars().count() > 64 {
+    if key.is_empty() || name.chars().count() > MAX_NAME {
         return Err(Error::BadRequest("a name has 1 to 64 characters"));
     }
     Ok((name.to_owned(), key))
@@ -391,7 +392,10 @@ fn same_site(headers: &HeaderMap) -> bool {
 
 /// Addresses that work without an account.
 pub fn public_routes() -> Router<App> {
-    Router::new().route("/setup", get(setup_state).post(setup)).route("/session", post(sign_in))
+    Router::new()
+        .route("/setup", get(setup_state).post(setup))
+        .route("/session", post(sign_in))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
 }
 
 pub fn routes() -> Router<App> {
@@ -432,12 +436,11 @@ async fn setup(
 ) -> Result<Response> {
     // Not a name that an account can have.
     const TRY: &str = "\0setup";
-    app.gate.check(TRY)?;
     let expected = app.gate.setup_code.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let expected = expected.ok_or(Error::Conflict("this server is already set up"))?;
+    app.gate.attempt(TRY)?;
     // Compared by hash, so the time it takes says nothing about the code.
     if hash_token(&text::key(&form.code)) != hash_token(&text::key(&expected)) {
-        app.gate.record(TRY, false);
         return Err(Error::BadRequest("wrong code: it is in the log of the server"));
     }
     check_name(&form.name)?;
@@ -475,30 +478,62 @@ async fn sign_in(
     headers: HeaderMap,
     Json(form): Json<SignIn>,
 ) -> Result<Response> {
-    let user = check_credentials(&app, &form.name, form.password).await?;
-    let token = app.db.write(move |t| create_session(t, user, &form.device)).await?;
+    let known = check_credentials(&app, &form.name, form.password).await?;
+    let token = app
+        .db
+        .write(move |t| {
+            known.still_right(t)?;
+            create_session(t, known.user, &form.device)
+        })
+        .await?;
     signed_in(&app, &headers, token, form.app).await
 }
 
-/// Returns the account that has this name and this password.
-pub async fn check_credentials(app: &App, name: &str, password: String) -> Result<i64> {
+/// A password that was right a moment ago.
+pub struct Checked {
+    pub user: i64,
+    hash: String,
+}
+
+impl Checked {
+    fn read(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self { user: row.get(0)?, hash: row.get(1)? })
+    }
+
+    /// Checking takes a while. Call this in the transaction that relies on it:
+    /// the password or the account may have changed since.
+    pub fn still_right(&self, t: &Transaction) -> Result<()> {
+        let right = t.query_row(
+            "select exists (select 1 from user where id = ?1 and password = ?2 and disabled = 0)",
+            params![self.user, self.hash],
+            |row| row.get(0),
+        )?;
+        if right { Ok(()) } else { Err(Error::WrongPassword) }
+    }
+}
+
+/// Finds the account that has this name and this password.
+pub async fn check_credentials(app: &App, name: &str, password: String) -> Result<Checked> {
+    if name.chars().count() > MAX_NAME {
+        return Err(Error::WrongPassword);
+    }
     let key = text::key(name);
-    app.gate.check(&key)?;
+    app.gate.attempt(&key)?;
     let wanted = key.clone();
+    let sql = "select id, password from user where key = ?1 and disabled = 0";
     let found = app
         .db
-        .read(move |connection| {
-            let mut statement = connection
-                .prepare_cached("select id, password from user where key = ?1 and disabled = 0")?;
-            let row = |row: &rusqlite::Row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?));
-            Ok(statement.query_row([wanted], row).optional()?)
-        })
+        .read(move |c| Ok(c.prepare_cached(sql)?.query_row([wanted], Checked::read).optional()?))
         .await?;
-    let (user, hash) = found.map_or((None, no_one()), |(id, hash)| (Some(id), hash));
+    let checked = verify(app, found, password).await?;
+    app.gate.succeeded(&key);
+    Ok(checked)
+}
+
+async fn verify(app: &App, found: Option<Checked>, password: String) -> Result<Checked> {
+    let hash = found.as_ref().map_or_else(no_one, |found| found.hash.clone());
     let right = password.len() <= MAX_PASSWORD && app.gate.verify(password, hash).await?;
-    let user = user.filter(|_| right);
-    app.gate.record(&key, user.is_some());
-    user.ok_or(Error::WrongPassword)
+    found.filter(|_| right).ok_or(Error::WrongPassword)
 }
 
 async fn signed_in(
@@ -547,10 +582,19 @@ async fn change_password(
     Json(form): Json<NewPassword>,
 ) -> Result<StatusCode> {
     check_password(&form.new)?;
-    check_credentials(&app, &user.name, form.current).await?;
+    // Counted apart from signing in: a stranger who tries this name cannot
+    // prevent its owner from changing the password.
+    let tries = format!("\0user {}", user.id);
+    app.gate.attempt(&tries)?;
+    let sql = "select id, password from user where id = ?1";
+    let found =
+        app.db.read(move |c| Ok(c.query_row(sql, [user.id], Checked::read).optional()?)).await?;
+    let known = verify(&app, found, form.current).await?;
+    app.gate.succeeded(&tries);
     let hash = app.gate.hash(form.new).await?;
     app.db
         .write(move |t| {
+            known.still_right(t)?;
             t.execute("update user set password = ?2 where id = ?1", (user.id, hash))?;
             // Whoever knew the old password is out, except this device.
             t.execute(
