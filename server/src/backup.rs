@@ -97,25 +97,20 @@ pub fn admin_routes() -> Router<App> {
         .route("/backups/{name}/restore", post(restore))
 }
 
-/// Called when the server starts.
-pub async fn start(app: &App) -> Result<()> {
+/// Called when the server starts, before its first job.
+pub async fn clean(app: &App) {
     let data_dir = Arc::clone(&app.data_dir);
     if let Err(error) = blocking(move || copy::clean(&data_dir)).await {
         tracing::warn!(%error, "cannot clean the folder of the backups");
     }
-    app.db.write(plan).await?;
-    app.jobs.wake();
-    Ok(())
 }
 
-/// Makes sure that the next daily backup waits in the queue.
 pub fn plan(t: &Transaction) -> Result<()> {
     jobs::enqueue(t, &DAILY, "", &Value::Null, DAY)?;
     Ok(())
 }
 
 async fn daily(app: App, task: Task) -> Result<()> {
-    app.db.write(plan).await?;
     let read = app.db.read(|c| Ok((keep(c)?, accounts::has_admin(c)?)));
     let (keep, in_use) = read.await.map_err(explain)?;
     // A server that lost its database starts with an empty one. Copies of it

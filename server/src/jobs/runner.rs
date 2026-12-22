@@ -16,7 +16,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use super::{KINDS, Kind, Stop, Task};
+use super::{KINDS, Kind, Stop, Task, plan};
 use crate::{
     Result,
     app::{App, now_ms},
@@ -35,6 +35,8 @@ const KEEP_FAILED_MS: i64 = 30 * DAY_MS;
 /// The tests change them, because they cannot wait.
 pub struct Rules {
     pub kinds: &'static [&'static Kind],
+    /// Adds the next run of what happens again and again.
+    pub plan: fn(&Transaction) -> Result<()>,
     /// Before the second attempt. It is four times longer before each next one.
     pub pause: Duration,
     /// What a job has to end by itself, once it was told to stop.
@@ -43,7 +45,7 @@ pub struct Rules {
 
 impl Default for Rules {
     fn default() -> Self {
-        Self { kinds: KINDS, pause: Duration::from_secs(60), grace: Duration::from_secs(3) }
+        Self { kinds: KINDS, plan, pause: Duration::from_secs(60), grace: Duration::from_secs(3) }
     }
 }
 
@@ -242,9 +244,10 @@ enum Next {
 async fn claim(app: &App) -> Result<Next> {
     // Only this task adds to them: what changes meanwhile makes more room, and
     // wakes the runner up.
-    let (free, busy) = (app.jobs.free(), app.jobs.busy());
+    let (free, busy, plan) = (app.jobs.free(), app.jobs.busy(), app.jobs.rules().plan);
     app.db
         .write(move |t| {
+            plan(t)?;
             let now = now_ms();
             if let Some((id, kind)) = oldest(t, now, free, &busy)? {
                 let (key, payload) = t

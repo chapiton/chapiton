@@ -99,7 +99,7 @@ async fn run(config: Config) -> Outcome {
     if let Some(code) = accounts::prepare_setup(&app).await? {
         tracing::info!("no account yet: open the page and enter this code: {code}");
     }
-    backup::start(&app).await?;
+    backup::clean(&app).await;
     jobs::start(&app);
 
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

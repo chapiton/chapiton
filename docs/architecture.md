@@ -85,7 +85,9 @@ library, and that a small home machine does not notice.
   not, so that a job that crashes it is given up in the end. A job may run twice: it must accept what it left behind.
 - Give a clone of `Stop` to every thread that a job starts. A thread cannot be killed: a heavy one that never ends keeps
   the only heavy place, the log says so, and the light jobs go on.
-- Work that comes back adds its next run when it starts, and its module makes sure at the start that one waits.
+- **Work that comes back has its line in `jobs::plan`**, and nothing else to do. The runner calls it each time that it
+  looks at the queue, so the next run is there after a start, a restore or a cancel, and as soon as one starts. It looks
+  every six hours at least, which also corrects a date written while the clock was ahead.
 - Everything that the server waits for when it stops ends in less than 10 seconds, after which Docker kills it.
 
 ## Backups

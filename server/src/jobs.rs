@@ -1,8 +1,8 @@
 //! Work that goes on without a client. The queue is in the database.
 //!
 //! A module declares a `Kind` and adds it to `KINDS`. It never starts a thread
-//! or a loop of its own. Work that must happen again and again adds its next
-//! job, with a delay, when it starts.
+//! or a loop of its own. Work that must happen again and again also has its line
+//! in `plan`.
 //!
 //! The same job may run twice, for example if the power went off just before its
 //! end was written: it must be able to start again on what it left behind.
@@ -41,6 +41,16 @@ pub use runner::{Jobs, Rules, start, start_with};
 
 /// Every kind of work that the server knows.
 pub const KINDS: &[&Kind] = &[&backup::DAILY, &import::KIND];
+
+/// Makes sure that the next run of all that happens again and again waits in the
+/// queue. Each line is one `enqueue`, with the time between two runs.
+///
+/// The runner calls it each time that it looks at the queue: after a start, a
+/// restore, a cancel, when such a job starts, and at least every few hours. So a
+/// date that was written while the clock was ahead is corrected too.
+pub fn plan(t: &Transaction) -> Result<()> {
+    backup::plan(t)
+}
 
 pub type Running = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 
@@ -102,7 +112,8 @@ pub fn enqueue(
     t.prepare_cached(
         "insert into job (kind, key, payload, run_at, created_at) values (?1, ?2, ?3, ?4, ?5)
          on conflict (kind, key) where state = 'queued'
-         do update set run_at = min(run_at, excluded.run_at), payload = excluded.payload",
+         do update set run_at = min(run_at, excluded.run_at), payload = excluded.payload
+             where excluded.run_at < run_at or excluded.payload <> payload",
     )?
     .execute(params![
         kind.name,
@@ -293,17 +304,8 @@ async fn remove(State(app): State<App>, Path(id): Path<i64>) -> Result<StatusCod
     let running = app
         .db
         .write(move |t| {
-            let (kind, state): (String, String) = t
-                .query_row("delete from job where id = ?1 returning kind, state", [id], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
-                .optional()?
-                .ok_or(Error::NotFound)?;
-            if kind == backup::DAILY.name {
-                // This one is skipped, but the server is never left without the next.
-                backup::plan(t)?;
-            }
-            Ok(state == "running")
+            let sql = "delete from job where id = ?1 returning state = 'running'";
+            t.query_row(sql, [id], |row| row.get(0)).optional()?.ok_or(Error::NotFound)
         })
         .await?;
     app.jobs.wake();

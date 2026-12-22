@@ -80,6 +80,15 @@ async fn one<T: FromSql + Send + 'static>(server: &Server, sql: &'static str) ->
     server.app.db.read(move |c| Ok(c.query_row(sql, [], |row| row.get(0))?)).await.unwrap()
 }
 
+async fn until(server: &Server, sql: &'static str) {
+    let wait = async {
+        while !one::<bool>(server, sql).await {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), wait).await.expect(sql);
+}
+
 async fn admin(server: &Server, method: Method, uri: &str) -> (StatusCode, Value) {
     server.call(&server.admin, method, uri, None).await
 }
@@ -427,7 +436,7 @@ async fn only_the_last_daily_copies_stay() {
 }
 
 #[tokio::test]
-async fn the_copy_of_the_day_is_made_and_the_next_one_planned() {
+async fn the_copy_of_the_day_is_made_once_the_folder_is_clean() {
     let server = library().await;
     // What a crash left behind, and what no server can remove in this way.
     let odd = folder(&server).join("fedcba9876543210.part");
@@ -439,22 +448,17 @@ async fn the_copy_of_the_day_is_made_and_the_next_one_planned() {
     left.iter().for_each(|left| fs::write(left, "x").unwrap());
     let of_a_person = folder(&server).join("old server.part1.rar");
     fs::write(&of_a_person, "x").unwrap();
-    backup::start(&server.app).await.unwrap();
+    backup::clean(&server.app).await;
     fs::remove_dir_all(odd).unwrap();
-    backup::start(&server.app).await.unwrap();
+    backup::clean(&server.app).await;
     assert!(!left.iter().any(|left| left.exists()) && of_a_person.exists());
     fs::remove_file(of_a_person).unwrap();
 
-    change(&server, "update job set run_at = 0").await;
+    let task = "insert into job (kind, run_at, created_at) values ('backup', 0, 0)";
+    change(&server, task).await;
     jobs::start(&server.app);
-    let done = "select count(*) = 1 from job where state = 'done'";
-    while !one::<bool>(&server, done).await {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    until(&server, "select count(*) = 1 from job where state = 'done'").await;
     assert!(matches!(files(&server).as_slice(), [name] if name.ends_with("-daily.db")));
-    let next = "select count(*) = 1 and min(run_at) > max(created_at) + 86000000 from job
-                where state = 'queued'";
-    assert!(one::<bool>(&server, next).await);
 }
 
 /// A server that lost its database starts with an empty one.
@@ -692,7 +696,6 @@ async fn a_file_that_is_not_a_backup_changes_nothing() {
 #[tokio::test]
 async fn a_restore_replaces_everything_and_can_be_undone() {
     let server = library().await;
-    backup::start(&server.app).await.unwrap();
     jobs::start(&server.app);
     let old = content_of(&server).await;
     let name = back_up(&server).await;
@@ -717,8 +720,9 @@ async fn a_restore_replaces_everything_and_can_be_undone() {
     assert_eq!(server.get("/api/v1/me").await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(restore(&server, saved).await.0, StatusCode::UNAUTHORIZED);
     // The next daily backup still comes, and only once.
-    let planned = "select count(*) || kind || state || (run_at > created_at) from job";
-    assert_eq!(one::<String>(&server, planned).await, "1backupqueued1");
+    let planned = "select count(*) = 1 and min(state = 'queued' and run_at > created_at) from job
+                   where kind = 'backup'";
+    until(&server, planned).await;
 
     // The search, which keeps things in memory, reads and writes the new content.
     let found = "select group_concat(rowid) from item_search where item_search match ?1";
@@ -854,7 +858,7 @@ async fn nothing_crosses_a_restore() {
         task.await.unwrap();
     }
     assert_eq!(content_of(&server).await, old);
-    assert_eq!(one::<String>(&server, "select group_concat(kind) from job").await, "backup");
+    assert_eq!(one::<i64>(&server, "select count(*) from job where kind = 'count'").await, 0);
     // All that was answered as done is in the backup that the first of them made.
     let saved = [first.1, second.1].into_iter().filter_map(|answer| {
         let copy = open(&folder(&server).join(answer["saved_as"].as_str()?));
@@ -881,21 +885,14 @@ async fn a_job_that_ran_during_the_backup_starts_again_after_the_restore() {
         },
     };
     let server = library().await;
-    let rules =
-        Rules { kinds: vec![&KIND].leak(), pause: Duration::ZERO, grace: Duration::from_secs(1) };
+    let rules = Rules { kinds: vec![&KIND].leak(), pause: Duration::ZERO, ..Rules::default() };
     jobs::start_with(&server.app, rules);
     let name = back_up(&server).await;
     let running = "insert into job (kind, state, attempts, run_at, created_at)
                        values ('scan', 'running', 1, 0, 0)";
     fs::write(folder(&server).join(BROUGHT), forged(&server, &name, running)).unwrap();
     assert_eq!(restore(&server, BROUGHT).await.0, StatusCode::OK);
-    let done = "select count(*) = 1 from job where kind = 'scan' and state = 'done'";
-    let wait = async {
-        while !one::<bool>(&server, done).await {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), wait).await.expect("it never runs again");
+    until(&server, "select count(*) = 1 from job where kind = 'scan' and state = 'done'").await;
     assert_eq!(RUNS.load(SeqCst), 1);
 }
 
@@ -924,11 +921,8 @@ async fn a_job_that_does_not_stop_prevents_a_restore() {
     let name = back_up(&server).await;
     change(&server, "delete from item where id = 1").await;
     let before = content_of(&server).await;
-    let rules = Rules {
-        kinds: vec![&KIND].leak(),
-        pause: Duration::ZERO,
-        grace: Duration::from_millis(10),
-    };
+    let rules =
+        Rules { kinds: vec![&KIND].leak(), grace: Duration::from_millis(10), ..Rules::default() };
     jobs::start_with(&server.app, rules);
     jobs::add(&server.app, &KIND, String::new(), Value::Null).await.unwrap();
     while THREADS.lock().unwrap().is_empty() {

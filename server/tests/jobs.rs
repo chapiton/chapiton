@@ -18,7 +18,6 @@ use axum::http::{Method, StatusCode};
 use chapiton::{
     Error,
     app::{App, now_ms},
-    backup,
     db::Db,
     jobs::{self, Filter, Kind, Rules, Running, Task},
 };
@@ -40,8 +39,8 @@ fn start(server: &Server, kinds: &[&'static Kind]) {
 }
 
 fn start_with_pause(server: &Server, kinds: &[&'static Kind], pause: Duration) {
-    let kinds = kinds.to_vec().leak();
-    jobs::start_with(&server.app, Rules { kinds, pause, grace: Duration::from_millis(30) });
+    let (kinds, grace) = (kinds.to_vec().leak(), Duration::from_millis(30));
+    jobs::start_with(&server.app, Rules { kinds, plan: |_| Ok(()), pause, grace });
 }
 
 async fn add(server: &Server, kind: &'static Kind, key: &str) -> bool {
@@ -488,17 +487,28 @@ async fn an_administrator_sees_retries_and_cancels_jobs() {
 }
 
 #[tokio::test]
-async fn cancelling_the_backup_of_today_keeps_the_one_of_tomorrow() {
+async fn the_next_backup_is_always_planned() {
     let server = Server::start().await;
-    backup::start(&server.app).await.unwrap();
-    change(&server, "update job set run_at = 5").await;
+    jobs::start(&server.app);
+    let planned = "select count(*) = 1 and min(run_at) between unixepoch() * 1000 + 86000000
+                       and unixepoch() * 1000 + 86401000
+                   from job where kind = 'backup' and state = 'queued'";
+    until(&server, planned).await;
+    // The clock was ahead when it was written.
+    change(&server, "update job set run_at = 4e12").await;
+    until(&server, planned).await;
+    // Cancelling the one of today keeps the one of tomorrow.
+    let set = |t: &rusqlite::Transaction| Ok(t.execute("update job set run_at = 5e12", [])?);
+    server.app.db.write(set).await.unwrap();
     let id: i64 = one(&server, "select id from job").await;
     let uri = format!("/api/v1/jobs/{id}");
     let status = server.call(&server.admin, Method::DELETE, &uri, None).await.0;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let delay =
-        one::<i64>(&server, "select run_at from job where kind = 'backup'").await - now_ms();
-    assert!((23 * HOUR_MS..=24 * HOUR_MS).contains(&delay), "{delay}");
+    until(&server, planned).await;
+    // One that runs plans the next.
+    change(&server, "update job set run_at = 0").await;
+    until(&server, "select count(*) = 1 from job where state = 'done'").await;
+    until(&server, planned).await;
 }
 
 #[tokio::test]
@@ -629,6 +639,15 @@ fn the_real_server_stops_at_once_and_cleanly() {
     let mut client = TcpStream::connect(address).unwrap();
     client.write_all(b"GET /healthcheck HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
     assert_ne!(client.read(&mut [0; 1024]).unwrap(), 0);
+    let path = dir.path().join("chapiton.db");
+    let planned = "select count(*) from job where kind = 'backup' and state = 'queued'";
+    let database = Connection::open(&path).unwrap();
+    let start = Instant::now();
+    while database.query_row(planned, [], |row| row.get::<_, i64>(0)).unwrap() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(5), "no backup is planned");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(database);
 
     let start = Instant::now();
     let pid = server.id().to_string();
@@ -637,10 +656,8 @@ fn the_real_server_stops_at_once_and_cleanly() {
     assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
     output.read_to_string(&mut text).unwrap();
     assert!(!text.contains("WARN") && !text.contains("ERROR"), "{text}");
-    let path = dir.path().join("chapiton.db");
     let log = std::fs::metadata(dir.path().join("chapiton.db-wal"));
     assert_eq!(log.map_or(0, |log| log.len()), 0);
     let database = Db::connect(&path).unwrap();
-    let planned = "select count(*) from job where kind = 'backup' and state = 'queued'";
     assert_eq!(database.query_row(planned, [], |row| row.get::<_, i64>(0)).unwrap(), 1);
 }

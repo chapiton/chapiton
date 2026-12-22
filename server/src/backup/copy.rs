@@ -11,7 +11,7 @@ use std::{
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, config::DbConfig, ffi};
 
-use super::{DAILY, Name, plan};
+use super::{DAILY, Name};
 use crate::{Error, Result, accounts, db, jobs::Stop};
 
 const BROKEN: Error = Error::BadRequest("this file is not a whole backup of Chapiton");
@@ -308,14 +308,11 @@ pub fn prepare(backup: &Path, folder: &Path) -> Result<Part> {
     }
     let part = rebuild(source.path(), folder)?;
     drop(source);
-    let mut copy = open(part.path())?;
-    let t = copy.transaction()?;
-    if !accounts::has_admin(&t)? {
+    let copy = open(part.path())?;
+    if !accounts::has_admin(&copy)? {
         return Err(Error::BadRequest("this backup has no administrator: nobody could sign in"));
     }
-    forget_backups(&t)?;
-    plan(&t)?;
-    t.commit()?;
+    forget_backups(&copy)?;
     Ok(part)
 }
 
