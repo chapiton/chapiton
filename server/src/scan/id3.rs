@@ -413,6 +413,12 @@ mod tests {
         assert_eq!(open(&cut).tags.album(), "Vent");
         let huge = [&title[..], &frame("APIC", [0x7f; 4], 0, b"\0a\0\x03\0")].concat();
         assert!(open(&tag(3, 0, &huge)).picture.is_none());
+        let picture = [&b"\0a\0\x03\0"[..], &vec![1; MAX_FRAME as usize]].concat();
+        let large = [plain("APIC", &picture), title.clone()].concat();
+        let found = open(&tag(3, 0, &large));
+        assert_eq!((found.picture, &*found.tags.album()), (None, "Vent"));
+        let chapter = plain("CHAP", &[&b"a\0"[..], &[0; 16]].concat());
+        assert_eq!(open(&tag(3, 0, &chapter.repeat(10_001))).chapters.len(), 10_000);
         for tag in [&b""[..], b"ID3", b"ID3\x09\0\0\0\0\0\x09", &tag(3, 0, &[]), &[0; 64]] {
             assert!(open(tag).tags.is_empty());
         }

@@ -507,6 +507,9 @@ async fn a_copy_that_somebody_listens_to_stays_another_book() {
     fs::remove_dir_all(home.root.join("A")).unwrap();
     assert_eq!(counts(&home.scan().await), [1, 0, 0, 1, 0]);
     assert_eq!(home.positions().await, [("A".to_owned(), 100), ("B".to_owned(), 200)]);
+    // Also if they opened it after the scan looked.
+    home.server.app.db.write(move |t| scan::store::reunite(t, a, b)).await.unwrap();
+    assert_eq!(home.positions().await, [("A".to_owned(), 100), ("B".to_owned(), 200)]);
 }
 
 #[tokio::test]
@@ -835,6 +838,11 @@ async fn a_broken_file_stops_nothing() {
         endless[duration..duration + 8].copy_from_slice(&[0, 0, 0, 1, 0xff, 0xff, 0xff, 0xff]);
     }
     home.add("Sans fin/a.m4b", endless);
+    // One second has no parts: a reader divides by zero.
+    let mut zero = M4B.to_vec();
+    let scale = zero.windows(4).position(|bytes| bytes == b"mvhd").unwrap() + 16;
+    zero[scale..scale + 4].fill(0);
+    home.add("Zéro/a.m4b", zero);
     home.add("Vide/a.mp3", "");
     home.add("Vide/a.flac", "fLaC");
     home.add("Autre/a.wma", "a sound that no page plays");
@@ -854,6 +862,7 @@ async fn a_broken_file_stops_nothing() {
         ("Le Phare/2.mp3", "file_broken"),
         ("Sans fin/a.m4b", "file_broken"),
         ("Vide/a.flac", "file_broken"),
+        ("Zéro/a.m4b", "file_broken"),
     ];
     assert_eq!(problems(&home, &outcome), pairs(&expected));
     assert_eq!(home.book(home.id("Le Phare").await).await["files"], 1);
@@ -862,7 +871,7 @@ async fn a_broken_file_stops_nothing() {
     home.add("Coupé/a.m4b", M4B);
     home.add("Le Phare/2.mp3", mp3(&[("TALB", "Le Phare"), ("TIT2", "2")]));
     let outcome = home.scan().await;
-    assert_eq!((outcome["added"].clone(), problems(&home, &outcome).len()), (json!(1), 3));
+    assert_eq!((outcome["added"].clone(), problems(&home, &outcome).len()), (json!(1), 4));
     assert_eq!(home.book(home.id("Le Phare").await).await["files"], 2);
 }
 
@@ -935,6 +944,8 @@ async fn chapters_come_from_the_tags_or_from_the_files() {
     for (name, title) in [("1", "Début"), ("2", "Track 02"), ("3", "Fin")] {
         home.add(&format!("Deux/{name}.mp3"), mp3(&[("TIT2", title)]));
     }
+    home.add("Trois/a.mp3", with_tag(&tag));
+    home.add("Trois/b.mp3", with_tag(&tag));
     home.scan().await;
     let chapters = |book: &Value| -> Vec<(i64, String)> {
         let chapters = book["chapters"].as_array().unwrap().iter();
@@ -948,6 +959,15 @@ async fn chapters_come_from_the_tags_or_from_the_files() {
     let expected =
         [(0, "Début"), (SECOND, ""), (2 * SECOND, "Fin")].map(|(at, t)| (at, t.to_owned()));
     assert_eq!(chapters(&two), expected);
+    // Those of the second file start where it does, also when only the first
+    // one is read again.
+    let starts = [0, 600, SECOND, SECOND + 600];
+    for _ in 0..2 {
+        let three = chapters(&home.book(home.id("Trois").await).await);
+        assert_eq!(three.iter().map(|chapter| chapter.0).collect::<Vec<_>>(), starts);
+        home.add("Trois/a.mp3", with_tag(&tag));
+        home.scan().await;
+    }
 }
 
 #[tokio::test]
@@ -1054,6 +1074,8 @@ async fn a_link_never_leaves_the_library() {
     home.add(".store/abc/1.mp3", mp3(&[("TALB", "Le Puits")]));
     symlink(".store/abc", home.root.join("Le Puits")).unwrap();
 
+    job(&home.server, &scan::BOOK, moved, &Stop::default()).await.unwrap();
+    assert_ne!(home.book(moved).await["missing_at"], Value::Null);
     let outcome = home.scan().await;
     let books = home.books().await;
     assert_eq!(books.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["La Mer", "Le Puits"]);
@@ -1381,7 +1403,7 @@ async fn above_the_data() -> Home {
 
 #[tokio::test]
 async fn a_scan_never_enters_the_data_folder() {
-    let home = above_the_data().await;
+    let mut home = above_the_data().await;
     home.add("chapiton/covers/1.mp3", PLAIN);
     home.add("chapiton/2.mp3", PLAIN);
     // The same name elsewhere is a book like the others.
@@ -1392,6 +1414,11 @@ async fn a_scan_never_enters_the_data_folder() {
     let outcome = home.scan().await;
     assert_eq!((outcome["added"].clone(), problems(&home, &outcome)), (json!(1), vec![]));
     assert_eq!(home.book(home.id("Anne Durand/chapiton").await).await["files"], 1);
+    // A link leads into other hidden folders, but not into this one.
+    home.rename("chapiton", ".chapiton");
+    home.server.app.data_dir = home.root.join(".chapiton").into();
+    symlink(".chapiton/covers", home.root.join("caché")).unwrap();
+    assert_eq!(counts(&home.scan().await)[..2], [1, 0]);
 }
 
 #[tokio::test]

@@ -384,3 +384,41 @@ fn vivid(r: f32, g: f32, b: f32) -> String {
     };
     format!("#{:02x}{:02x}{:02x}", value(r), value(g), value(b))
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// A grey picture. Eight points by eight take a few bits, all of them zero.
+    fn jpeg(progressive: bool, width: usize, height: usize, scans: usize) -> Option<Pixels> {
+        let part = |name: u8, content: &[u8]| {
+            let size = (content.len() as u16 + 2).to_be_bytes();
+            [&[0xff, name][..], &size, content].concat()
+        };
+        let table = |kind| part(0xc4, &[&[kind, 1][..], &[0; 16]].concat());
+        let [a, b] = (height as u16).to_be_bytes();
+        let [c, d] = (width as u16).to_be_bytes();
+        let frame = part(if progressive { 0xc2 } else { 0xc0 }, &[8, a, b, c, d, 1, 1, 0x11, 0]);
+        let last = if progressive { 0 } else { 63 };
+        let bits = vec![0; width.div_ceil(8) * height.div_ceil(8) / 4 + 1];
+        let scan = [part(0xda, &[1, 1, 0, 0, last, 0]), bits].concat();
+        let quality = part(0xdb, &[&[0][..], &[1; 64]].concat());
+        let start = [&[0xff, 0xd8][..], &quality, &table(0), &table(0x10), &frame].concat();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[start, scan.repeat(scans), vec![0xff, 0xd9]].concat()).unwrap();
+        file.rewind().unwrap();
+        read_jpeg(file)
+    }
+
+    #[test]
+    fn a_small_file_cannot_ask_for_much_work() {
+        assert!(jpeg(false, 8000, 5000, 1).is_some());
+        assert!(jpeg(false, 8000, 5008, 1).is_none());
+        assert!(jpeg(false, 80, 80, 100).is_some());
+        assert!(jpeg(false, 80, 80, 101).is_none());
+        // Kept whole while it is decoded.
+        assert!(jpeg(true, 2600, 2600, 1).is_some());
+        assert!(jpeg(true, 2800, 2800, 1).is_none());
+    }
+}
