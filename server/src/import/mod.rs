@@ -398,17 +398,21 @@ async fn bring(app: &App, task: &Task, source: &Source, import: &mut Import) -> 
             left_out: people::LeftOut::default(),
             error: String::new(),
         };
-        // Whatever happens to one person, the others move in.
-        match source.person(&imported.id).await {
+        let outcome = match source.person(&imported.id).await {
             Ok(person) => {
                 imported.name.clone_from(&person.name);
                 let mut found = Found::new(person, &books);
                 imported.left_out = std::mem::take(&mut found.left_out);
-                people::write(app, task, account, found, &mut imported.written).await?;
+                people::write(app, task, account, found, &mut imported.written).await
             }
-            Err(Error::Service(why)) => {
-                imported.error.clone_from(&why);
-                first_error.get_or_insert(why);
+            Err(error) => Err(error),
+        };
+        // Whatever happens to one person, the others move in.
+        match outcome {
+            Ok(()) => {}
+            Err(error @ (Error::Service(_) | Error::Conflict(_))) => {
+                imported.error = error.to_string();
+                first_error.get_or_insert(error);
             }
             Err(error) => return Err(error),
         }
@@ -416,5 +420,5 @@ async fn bring(app: &App, task: &Task, source: &Source, import: &mut Import) -> 
         save(app, import).await?;
         jobs::report(app, task, (500 + 500 * (done + 1) / all) as u16).await?;
     }
-    first_error.map_or(Ok(()), |why| Err(Error::Service(why)))
+    first_error.map_or(Ok(()), Err)
 }

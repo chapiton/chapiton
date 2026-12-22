@@ -70,9 +70,17 @@ impl Source {
             #[serde(default, rename = "serverVersion", deserialize_with = "text")]
             version: String,
         }
-        let response = self.client.get(self.url(&["status"])?).send().await?;
+        let asked = self.url(&["status"])?;
+        let origin = asked.origin();
+        let response = self.client.get(asked).send().await?;
         let found = response.status().is_success();
+        // The client does not take the token along to another host, nor from
+        // http to https: every answer would be that the token is refused.
+        let moved = response.url().origin() != origin;
         match read::<Status>(response).await {
+            Ok(Status { is_init: true, .. }) if found && moved => Err(refused(
+                "this address leads to another one: write the one that a browser shows in the end",
+            )),
             Ok(Status { is_init: true, version }) if found => Ok(version),
             _ => Err(refused("there is no Audiobookshelf at this address")),
         }

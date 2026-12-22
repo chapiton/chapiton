@@ -199,6 +199,11 @@ struct Stored {
 /// Returns whether the person is now somewhere else, or has finished the book.
 fn write_position(t: &Transaction, user: &User, new: &Position) -> Result<bool> {
     let before = stored(t, user.id, new.item)?;
+    // An earlier import brought it. The person may have said since, without
+    // listening, that the book is not finished.
+    if before.as_ref().is_some_and(|(before, _)| before.listened_at == new.at) {
+        return Ok(false);
+    }
     // An older place does not move the person, but it goes to the history.
     let report = Report {
         item_id: new.item,
@@ -212,14 +217,12 @@ fn write_position(t: &Transaction, user: &User, new: &Position) -> Result<bool> 
         // The book was removed in the meantime.
         return Ok(false);
     };
-    let (is_new, was_hidden) = match before {
-        Some((before, was_hidden)) => (before != after, was_hidden),
-        None => (true, false),
-    };
     // Whoever hid the book here since the last import, or listened to it,
     // knows better than the other server.
-    let is_theirs = is_new || after.listened_at == new.at;
-    let hidden = (!is_new && was_hidden) || (is_theirs && new.hidden);
+    let (is_new, hidden) = match before {
+        Some((before, was_hidden)) if before == after => (false, was_hidden),
+        _ => (true, new.hidden),
+    };
     t.prepare_cached(
         "update progress set hidden = ?3, started_at = min(started_at, coalesce(?4, started_at))
          where user_id = ?1 and item_id = ?2",

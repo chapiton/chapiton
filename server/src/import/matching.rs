@@ -24,6 +24,8 @@ use crate::{
 const TOLERANCE_MS: i64 = 60 * 1000;
 /// Of a long book, as a part of its duration.
 const TOLERANCE_PART: i64 = 100;
+/// Between two copies of one recording, in one file or in many.
+const COPY_MS: i64 = 10 * 1000;
 const MAX_BOOKS: usize = 100_000;
 /// Of the books that are not here, those that are named.
 const MAX_LEFT_OUT: usize = 200;
@@ -87,6 +89,8 @@ type Outcome = std::result::Result<Match, Reason>;
 struct Place {
     library: usize,
     found: Match,
+    /// There.
+    duration_ms: i64,
 }
 
 /// What became of every book of the other server.
@@ -153,7 +157,7 @@ impl Books {
         let place = match outcome {
             Ok(found) => {
                 self.libraries[library].found += 1;
-                Some(Place { library, found })
+                Some(Place { library, found, duration_ms: book.duration_ms })
             }
             Err(reason) => {
                 self.leave_out(book.title, book.author, reason);
@@ -170,18 +174,29 @@ impl Books {
     }
 
     /// Several books there may look like one book here: two volumes that have
-    /// the same title, when only one of them is here. Their title proves
-    /// nothing then.
+    /// the same title or the same ISBN, when only one of them is here. Their
+    /// title proves nothing then. A better proof does, but only for copies of
+    /// one recording.
     async fn leave_shared(&mut self, app: &App) -> Result<()> {
-        let mut claims: HashMap<i64, usize> = HashMap::new();
+        // How many, and the shortest and the longest that have a better proof.
+        let mut claims: HashMap<i64, (usize, i64, i64)> = HashMap::new();
         for place in self.places.values().flatten() {
-            *claims.entry(place.found.item).or_default() += 1;
+            let (count, shortest, longest) =
+                claims.entry(place.found.item).or_insert((0, i64::MAX, 0));
+            *count += 1;
+            if place.found.proof != Proof::Title {
+                *shortest = place.duration_ms.min(*shortest);
+                *longest = place.duration_ms.max(*longest);
+            }
         }
+        let is_shared = |place: &Place| {
+            let (count, shortest, longest) = claims[&place.found.item];
+            count > 1 && (place.found.proof == Proof::Title || longest - shortest > COPY_MS)
+        };
         let mut shared = Vec::new();
         for entry in self.places.values_mut() {
             if let Some(place) = entry
-                && place.found.proof == Proof::Title
-                && claims[&place.found.item] > 1
+                && is_shared(place)
             {
                 self.libraries[place.library].found -= 1;
                 shared.push(place.found.item);
@@ -190,7 +205,7 @@ impl Books {
         }
         shared.sort_unstable();
         shared.truncate(MAX_LEFT_OUT);
-        // The title is the same on both sides, and only this one is known now.
+        // The title is mostly the same on both sides, and only this one is known now.
         let names = app
             .db
             .read(move |connection| {

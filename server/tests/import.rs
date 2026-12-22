@@ -12,7 +12,7 @@ use axum::{
     body::{Body, Bytes},
     extract::{Request, State},
     http::{Method, StatusCode},
-    response::{Html, IntoResponse, Response},
+    response::{Html, IntoResponse, Redirect, Response},
 };
 use chapiton::{
     Result,
@@ -48,6 +48,8 @@ enum Trouble {
     Answer(Value),
     /// The connection ends in the middle.
     Cut,
+    /// The same path on another server.
+    Elsewhere(String),
 }
 
 #[derive(Default)]
@@ -129,6 +131,9 @@ async fn answer(State(shelf): State<Arc<Mutex<Shelf>>>, request: Request) -> Res
                 piece
             });
             return Body::from_stream(pieces).into_response();
+        }
+        Some(Trouble::Elsewhere(address)) => {
+            return Redirect::temporary(&format!("{address}{path}")).into_response();
         }
         None => {}
     }
@@ -500,7 +505,8 @@ async fn an_import_made_twice_changes_nothing() {
 #[tokio::test]
 async fn an_import_never_moves_back_who_listens_here() {
     let server = start().await;
-    for (id, title) in [(1, "Le phare"), (2, "La digue"), (3, "La dune"), (4, "Le cap")] {
+    let books = [(1, "Le phare"), (2, "La digue"), (3, "La dune"), (4, "Le cap"), (5, "Le quai")];
+    for (id, title) in books {
         here(&server, id, title, title).await;
     }
     let fake = Fake::start(vec![
@@ -508,6 +514,7 @@ async fn an_import_never_moves_back_who_listens_here() {
         there("b", "La digue", json!({})),
         there("c", "La dune", json!({})),
         there("d", "Le cap", json!({})),
+        there("e", "Le quai", json!({})),
     ])
     .await;
     let now = now_ms();
@@ -521,6 +528,8 @@ async fn an_import_never_moves_back_who_listens_here() {
             with(at("b", 36_000.0, now - DAY), finished),
             at("c", 7200.0, now - DAY),
             at("d", 7200.0, now - DAY),
+            // A clock that is far ahead proves nothing.
+            with(at("e", 7200.0, now + 400 * DAY), json!({ "startedAt": now - 9 * DAY })),
         ]),
         json!([]),
     );
@@ -536,15 +545,16 @@ async fn an_import_never_moves_back_who_listens_here() {
     hear(3, 9 * HOUR, now - MINUTE, Some(true)).await;
     // This one is older than what happened there.
     hear(4, HOUR, now - 2 * DAY, None).await;
+    hear(5, HOUR, now - DAY, None).await;
     let mut before = Vec::new();
-    for item in 1..=3 {
-        before.push(progress(&server, item).await);
+    for item in [1, 2, 3, 5] {
+        before.push((item, progress(&server, item).await));
     }
 
     let done = import(&server, &fake).await;
     assert_eq!(done["people"][0]["positions"], 1, "{done}");
-    assert_eq!(done["people"][0]["positions_unchanged"], 3);
-    for (item, before) in (1..).zip(before) {
+    assert_eq!(done["people"][0]["positions_unchanged"], 4);
+    for (item, before) in before {
         let after = progress(&server, item).await;
         for field in ["position_ms", "listened_at", "finished_at"] {
             assert_eq!(after[field], before[field], "{item} {field}");
@@ -556,6 +566,26 @@ async fn an_import_never_moves_back_who_listens_here() {
     // The place on the other server can still be found.
     let history = server.get("/api/v1/me/history?item=1").await.1;
     assert_eq!(history["items"][1]["to_ms"], 2 * HOUR);
+}
+
+/// Whoever wants to hear a finished book again says so before listening to it.
+#[tokio::test]
+async fn a_book_that_is_no_longer_finished_stays_so() {
+    let server = start().await;
+    here(&server, 1, "Le phare", "Le phare").await;
+    let fake = Fake::start(vec![there("a", "Le phare", json!({}))]).await;
+    let finished = json!({ "isFinished": true, "finishedAt": day(80) });
+    fake.add_person("zoe", "Zoé", json!([with(at("a", 36_000.4, day(90)), finished)]), json!([]));
+    import(&server, &fake).await;
+    assert_eq!(progress(&server, 1).await["finished_at"], day(80));
+
+    let report = json!({ "listened_at": now_ms(), "finished": false });
+    let uri = "/api/v1/me/progress/1";
+    let (_, before) = server.call(&server.listener, Method::PUT, uri, Some(report)).await;
+    assert_eq!(before["finished_at"], Value::Null, "{before}");
+    let done = import(&server, &fake).await;
+    assert_eq!(done["people"][0]["positions_unchanged"], 1, "{done}");
+    assert_eq!(progress(&server, 1).await, before);
 }
 
 /// A date that is missing or absurd never wins over what was heard here.
@@ -737,6 +767,15 @@ async fn a_doubt_is_not_a_match() {
         (9, "x/9", 0, by("Sans durée", "Ada Morel")),
         (10, "x/10", hours, Metadata { isbn: Some("0000000000".to_owned()), ..by("Zéro", "X") }),
         (11, "x/11", hours, by("Sans auteur", "")),
+        (12, "x/12", hours, asin("B0CCCCCCCC")),
+        (13, "x/13", hours, asin("B0CCCCCCCC")),
+        (14, "x/14", hours, by("Troisième", "Ada Morel")),
+        (
+            15,
+            "Cycle 1",
+            hours,
+            Metadata { isbn: Some("9782070360024".to_owned()), ..by("Cycle 1", "X") },
+        ),
     ] {
         here_with(&server, id, path, duration, new).await;
     }
@@ -765,6 +804,11 @@ async fn a_doubt_is_not_a_match() {
             elsewhere("zeros", "Rien", json!({ "isbn": "0000000000" })),
             elsewhere("nobody", "Sans auteur", json!({ "authorName": null })),
             elsewhere("empty", "", json!({ "path": "", "relPath": "" })),
+            // Its title does not choose a third book after two better ones.
+            elsewhere("third", "Troisième", json!({ "asin": "B0CCCCCCCC" })),
+            // Two volumes there with one number. Only one of them is here.
+            elsewhere("cycle1", "Cycle 1", json!({ "isbn": "2070360024" })),
+            elsewhere("cycle2", "Cycle 2", json!({ "isbn": "2070360024", "duration": 36_200 })),
         ],
     )
     .await;
@@ -782,8 +826,11 @@ async fn a_doubt_is_not_a_match() {
         ("Rien", "not_found"),
         ("Sans auteur", "not_found"),
         ("", "not_found"),
+        ("Troisième", "several"),
         ("Partagé", "several"),
         ("Partagé", "several"),
+        ("Cycle 1", "several"),
+        ("Cycle 1", "several"),
     ];
     assert_eq!(reasons, expected.map(|(title, reason)| (Some(title), Some(reason))));
 
@@ -859,7 +906,7 @@ async fn what_is_wrong_is_said_in_plain_words() {
     is_said(LOOK, &nobody, 502, "no connection").await;
     is_said(LOOK, &with(form.clone(), json!({ "token": "wrong" })), 502, "refuses").await;
 
-    use Trouble::{Answer, Cut, Page, Status};
+    use Trouble::{Answer, Cut, Elsewhere, Page, Status};
     for (path, trouble, words) in [
         ("/status", Status(404), "no Audiobookshelf"),
         ("/status", Page, "no Audiobookshelf"),
@@ -878,6 +925,17 @@ async fn what_is_wrong_is_said_in_plain_words() {
         is_said(IMPORT, &form, 502, words).await;
         fake.change(|shelf| shelf.troubles.clear());
     }
+    // As from http to https: the token stays here, and would be missing there.
+    let front = Fake::start(Vec::new()).await;
+    front.trouble("/status", Elsewhere(fake.address.clone()));
+    front.trouble("/api/users", Elsewhere(fake.address.clone()));
+    let moved = with(form.clone(), json!({ "address": front.address }));
+    is_said(LOOK, &moved, 502, "leads to another one").await;
+    is_said(IMPORT, &moved, 502, "leads to another one").await;
+    // Something else that says yes to everything.
+    fake.trouble("/status", Answer(json!({ "isInit": false })));
+    is_said(LOOK, &form, 502, "no Audiobookshelf").await;
+    fake.change(|shelf| shelf.troubles.clear());
     for (path, trouble, words) in [
         ("/api/libraries", Answer(json!({})), "version"),
         ("/api/libraries/main/items", Answer(json!({ "items": [] })), "version"),
@@ -1003,6 +1061,44 @@ async fn what_stops_in_the_middle_can_be_done_again() {
     let brought: Vec<_> = (0..3).map(|n| done["people"][n]["positions"].clone()).collect();
     assert_eq!(brought, [0, 1, 0], "{done}");
     assert_eq!(positions(), 6, "one position and one sitting for each");
+}
+
+#[tokio::test]
+async fn an_account_removed_meanwhile_does_not_stop_the_others() {
+    let server = start().await;
+    here(&server, 1, "Le phare", "Le phare").await;
+    let fake = Fake::start(vec![there("a", "Le phare", json!({}))]).await;
+    for id in ["max", "zoe"] {
+        fake.add_person(id, id, json!([at("a", 60.0, day(1))]), json!([]));
+    }
+    run(&server, "insert into user values (3, 'max', 'max', '', 'listener', 0, 0)").await;
+    let people = json!([{ "id": "max", "account": 3 }, { "id": "zoe", "account": LISTENER }]);
+    assert_eq!(start_import(&server, fake.form(people)).await.0, StatusCode::CREATED);
+    run(&server, "delete from user where id = 3").await;
+    assert!(run_job(&server, Stop::default()).await.is_err());
+    let done = last(&server).await;
+    assert_eq!(done["state"], "failed");
+    assert!(done["people"][0]["error"].as_str().unwrap().contains("was removed"), "{done}");
+    assert_eq!(
+        (&done["people"][1]["positions"], &done["people"][1]["error"]),
+        (&json!(1), &json!(""))
+    );
+    assert_eq!(progress(&server, 1).await["position_ms"], MINUTE);
+}
+
+#[tokio::test]
+async fn an_audiobookshelf_may_be_below_a_path() {
+    let server = start().await;
+    let fake = Fake::start(Vec::new()).await;
+    let answer = json!({ "isInit": true, "users": [], "libraries": [] });
+    for path in ["/books/status", "/books/api/users", "/books/api/libraries"] {
+        fake.trouble(path, Trouble::Answer(answer.clone()));
+    }
+    for address in ["/books", "/books/", "/books/?x=1#y"] {
+        let form = json!({ "address": format!("{}{address}", fake.address), "token": TOKEN });
+        let (status, found) = server.call(&server.admin, Method::POST, LOOK, Some(form)).await;
+        assert_eq!(status, StatusCode::OK, "{address} {found}");
+    }
 }
 
 /// An administrator can run a failed job again, whatever came after it.
