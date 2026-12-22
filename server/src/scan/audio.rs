@@ -46,6 +46,9 @@ const MAX_CHAPTERS: usize = 10_000;
 const MAX_READ: usize = cover::MAX_SIZE as usize / 3 * 4 + 4 * 1024 * 1024;
 /// Three for a chapter of an MP4 file, which is the most demanding.
 const MAX_READS: usize = 100_000;
+/// Ten thousand hours. A damaged header may say millions of years, and adding
+/// two of them is an error.
+const MAX_DURATION: i64 = 10_000 * 60 * 60 * 1000;
 
 #[derive(Default)]
 pub struct Sound {
@@ -80,7 +83,7 @@ pub fn read(path: &Path, picture: bool, stop: &Stop) -> Result<Sound> {
     // panic: that file is broken, and the others are read.
     let sound = catch_unwind(AssertUnwindSafe(|| open(path, picture, stop)));
     let mut sound = sound.unwrap_or(Err(BROKEN))?;
-    if sound.duration_ms <= 0 {
+    if !(1..=MAX_DURATION).contains(&sound.duration_ms) {
         return Err(BROKEN);
     }
     if sound.chapters.len() < 2 {
@@ -218,8 +221,14 @@ fn open_mp4(file: &File, picture: bool) -> Result<Sound> {
         };
         Some((mp4ameta::Tag::read_with(&mut Limited::new(file).ok()?, &options).ok()?, image))
     };
-    let less = [(true, true, picture), (false, true, picture), (false, false, picture)];
-    let tag = less.into_iter().chain([(false, false, false)]).find_map(read);
+    let less = [
+        (true, true, picture),
+        (true, true, false),
+        (false, true, picture),
+        (false, false, picture),
+        (false, false, false),
+    ];
+    let tag = less.into_iter().find_map(read);
     let Some((mut tag, picture)) = tag else { return Ok(sound) };
     // Without the silence that some encoders put before the sound.
     let real = tag.duration().as_millis() as i64;

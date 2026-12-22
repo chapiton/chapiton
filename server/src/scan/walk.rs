@@ -149,7 +149,9 @@ impl Iterator for Walk {
             book.changed_at = 0;
         }
         self.pending[first..].sort_unstable_by(|a, b| b.cmp(a));
-        book.sounds.sort_by_cached_key(|file| (file.disc, text::natural(&file.path)));
+        // "Le Phare.mp3" comes before "Le Phare 2.mp3".
+        let name = |path: &str| text::natural(path.rsplit_once('.').map_or(path, |(name, _)| name));
+        book.sounds.sort_by_cached_key(|file| (file.disc, name(&file.path)));
         Some(book)
     }
 }
@@ -285,14 +287,14 @@ impl Walk {
             }
             return None;
         };
+        let is_ours = target.starts_with(&self.data_dir);
         if !is_folder {
-            return Some(false);
+            return (!is_ours).then_some(false);
         }
         // What is in the library is found without the link, unless it is in a
         // folder that nobody looks into. Once: links may go round in circles.
         let is_hidden = inside.iter().any(|name| is_ignored(&name.to_string_lossy()));
         let is_known = self.followed.iter().any(|known| target.starts_with(known));
-        let is_ours = target.starts_with(&self.data_dir);
         (is_hidden && !is_known && !is_ours && self.followed.insert(target)).then_some(true)
     }
 
@@ -317,9 +319,15 @@ pub fn has_files(folder: &Path) -> io::Result<bool> {
 }
 
 /// `None` if there is no such file.
-pub fn size_and_date(file: &Path) -> Option<(i64, i64)> {
-    let metadata = fs::metadata(file).ok()?;
-    Some((metadata.len() as i64, modified_at(&metadata)))
+pub fn size_and_date(file: &Path) -> io::Result<Option<(i64, i64)>> {
+    match fs::metadata(file) {
+        Ok(metadata) => Ok(Some((metadata.len() as i64, modified_at(&metadata)))),
+        // The second one is a file that took the place of a folder.
+        Err(error) => match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Ok(None),
+            _ => Err(error),
+        },
+    }
 }
 
 /// Not `true` for a folder whose name only starts the same.

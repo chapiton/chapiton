@@ -136,6 +136,8 @@ pub async fn one_book(app: &App, task: &Task, item: i64) -> Result<bool> {
     // Its folder left the library: there is nothing to read.
     let Some((library, folder, root, path)) = place else { return Ok(false) };
     let mut scan = Scan::new(app, &task.stop, library).await?;
+    // Somebody repaired its files, or wants to know.
+    scan.before.broken.clear();
     scan.enter(folder, &root);
     if let Some(mut walk) = scan.open(&path).await? {
         let (back, found) = on_a_thread(&task.stop, move || {
@@ -163,6 +165,7 @@ pub async fn one_book(app: &App, task: &Task, item: i64) -> Result<bool> {
             for problem in scan.outcome.problems {
                 memory.outcome.add_problem(problem);
             }
+            memory.broken.retain(|place, _| !walk::is_inside(place, &whole));
             memory.broken.extend(scan.broken);
             settings::set(t, &setting(library), &memory)
         })
@@ -205,7 +208,10 @@ async fn forget_lost_covers(app: &App, stop: &Stop, library: i64) -> Result<()> 
         })
         .await?;
     let data_dir = app.data_dir.clone();
-    let is_lost = move |(_, cover): &(i64, i64)| !cover::original(&data_dir, *cover).exists();
+    // An error does not say that it left.
+    let is_lost = move |(_, cover): &(i64, i64)| {
+        matches!(cover::original(&data_dir, *cover).try_exists(), Ok(false))
+    };
     let find = move || Ok(covers.into_iter().filter(is_lost).collect::<Vec<_>>());
     let lost = on_a_thread(stop, find).await?;
     for (item, cover) in lost {
@@ -683,11 +689,13 @@ fn is_gone(root: Option<&str>, tracks: &[Track], new: &Path) -> bool {
     let (Some(root), Some(first)) = (root, tracks.first()) else { return true };
     let old = Path::new(root).join(&first.path);
     match walk::size_and_date(&old) {
-        Some(now) if now == (first.size, first.modified_at) => is_only_retyped(&old, new),
+        Ok(Some(now)) if now == (first.size, first.modified_at) => is_only_retyped(&old, new),
         // Another book took its place.
-        Some(_) => true,
+        Ok(Some(_)) => true,
         // A disk that is not mounted does not say that a book left.
-        None => walk::has_files(Path::new(root)).unwrap_or_default(),
+        Ok(None) => walk::has_files(Path::new(root)).unwrap_or_default(),
+        // Nobody knows now.
+        Err(_) => false,
     }
 }
 
@@ -709,7 +717,8 @@ fn store_cover(data_dir: &Path, content: &mut Content, root: &Path) -> Option<Co
         Ok(cover) => Some(cover),
         Err(error) => {
             tracing::debug!(path = %path.display(), %error, "this cover cannot be read");
-            content.problems.push(Problem::new(root, &path.to_string_lossy(), Reason::CoverBroken));
+            let reason = content.refused(&error, Reason::CoverBroken);
+            content.problems.push(Problem::new(root, &path.to_string_lossy(), reason));
             None
         }
     }

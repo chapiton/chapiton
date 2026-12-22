@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -67,6 +68,15 @@ impl Content {
     pub fn duration_ms(&self) -> i64 {
         self.tracks.iter().map(|track| track.duration_ms).sum()
     }
+
+    /// Why a file was not read. What the system refused is read again by the
+    /// next scan, what is `broken` is not.
+    pub fn refused(&mut self, error: &Error, broken: Reason) -> Reason {
+        let is_refused = matches!(error, Error::Io(error)
+            if !matches!(error.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof));
+        self.retry |= is_refused;
+        if is_refused { Reason::FileUnreadable } else { broken }
+    }
 }
 
 /// `known` are the files of this book that the database knows. They are not
@@ -89,14 +99,25 @@ pub fn read(
         retry: false,
         problems: Vec::new(),
     };
+    let is_there =
+        |track: &Track| book.sounds.iter().any(|file| track.path == file.path && track.is(file));
+    let kept: HashSet<_> = known.iter().filter(|t| is_there(t)).map(|t| t.path.clone()).collect();
+    // The file that said what the book is may be gone: another one says it.
+    let is_described = known.iter().any(|t| t.describes && book.sounds.iter().any(|f| t.is(f)));
     for file in &book.sounds {
-        let same = take_same(&mut known, file);
+        let same = take_same(&mut known, &kept, file);
         let is_named = content.metadata.as_ref().is_some_and(|tags| !tags.title.is_empty());
-        if !again && same.as_ref().is_some_and(|track| is_named || !track.describes) {
+        let is_silent = |track: &Track| is_named || is_described && !track.describes;
+        if !again && same.as_ref().is_some_and(is_silent) {
             content.complete = false;
             content.tracks.extend(same);
             continue;
         }
+        // Changed, it is still the same file of the book.
+        let same = same.or_else(|| {
+            let at = known.iter().position(|track| track.path == file.path)?;
+            Some(known.remove(at))
+        });
         match audio::read(&root.join(&file.path), content.picture.is_none(), stop) {
             Ok(mut sound) => {
                 content.picture = content.picture.or(sound.picture.take().map(Picture::Bytes));
@@ -105,23 +126,21 @@ pub fn read(
                 if describes {
                     fill(content.metadata.get_or_insert_default(), sound.tags.metadata());
                 }
-                let changed = known.iter().position(|track| track.path == file.path);
-                let id = same.or_else(|| changed.map(|at| known.remove(at))).and_then(|t| t.id);
+                let id = same.and_then(|track| track.id);
                 content.tracks.push(Track { id, describes, ..track(file, sound) });
             }
             Err(Error::Interrupted) => return Err(Error::Interrupted),
             Err(error) => {
-                let refused = matches!(error, Error::Io(_));
-                content.retry |= refused;
-                let reason = if refused { Reason::FileUnreadable } else { Reason::FileBroken };
+                let reason = content.refused(&error, Reason::FileBroken);
                 content.problems.push(Problem::new(root, &file.path, reason));
-                content.tracks.extend(same.filter(|_| refused));
+                content.tracks.extend(same.filter(|_| reason == Reason::FileUnreadable));
             }
         }
     }
     let json = match &book.json {
-        Some(file) => json::read(&root.join(&file.path)).unwrap_or_else(|_| {
-            content.problems.push(Problem::new(root, &file.path, Reason::JsonBroken));
+        Some(file) => json::read(&root.join(&file.path)).unwrap_or_else(|error| {
+            let reason = content.refused(&error, Reason::JsonBroken);
+            content.problems.push(Problem::new(root, &file.path, reason));
             Json::default()
         }),
         None => Json::default(),
@@ -160,10 +179,12 @@ pub fn are_separate(
     Ok(albums.len() > 1)
 }
 
-/// The same content, even if it was renamed.
-fn take_same(known: &mut Vec<Track>, file: &File) -> Option<Track> {
+/// The same content, even if it was renamed. Files of one size and one date are
+/// not always the same: those that are `kept` in their place are not renamed.
+fn take_same(known: &mut Vec<Track>, kept: &HashSet<String>, file: &File) -> Option<Track> {
     let at = known.iter().position(|track| track.path == file.path && track.is(file));
-    let at = at.or_else(|| known.iter().position(|track| track.is(file)))?;
+    let renamed = |track: &Track| track.is(file) && !kept.contains(&track.path);
+    let at = at.or_else(|| known.iter().position(renamed))?;
     let track = known.remove(at);
     Some(Track { path: file.path.clone(), ..track })
 }

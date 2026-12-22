@@ -6,7 +6,7 @@ mod common;
 
 use std::{
     fs::{self, File},
-    os::unix::fs::symlink,
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
@@ -206,6 +206,17 @@ fn poison(path: &Path) {
     set_date(path, before);
 }
 
+/// The system does not let it be read any more, as a share that answers half of
+/// the time. `false` for the root user, whom nothing stops.
+fn refuse(path: &Path) -> bool {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    File::open(path).is_err()
+}
+
+fn allow(path: &Path) {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 fn poison_all(folder: &Path) {
     for entry in fs::read_dir(folder).unwrap() {
         let path = entry.unwrap().path();
@@ -342,6 +353,43 @@ async fn only_the_file_that_changed_is_opened() {
     assert_eq!(after[3].0, "Le Phare/0.mp3");
 }
 
+/// Programs that cut a book in equal parts give one date to all of them.
+#[tokio::test]
+async fn equal_files_are_not_taken_for_each_other() {
+    let home = Home::new().await;
+    let day = SystemTime::now() - Duration::from_secs(500_000);
+    let add = |name: &str| {
+        home.add(&format!("x/{name}.mp3"), mp3(&[("TALB", "Le Phare"), ("TIT2", name)]));
+        set_date(&home.root.join(format!("x/{name}.mp3")), day);
+    };
+    for name in ["B", "C", "D"] {
+        add(name);
+    }
+    home.scan().await;
+    let titles = "select path || title, id from file order by position";
+    let before = home.rows(titles).await;
+    add("A");
+    home.scan().await;
+    let after = home.rows(titles).await;
+    assert_eq!((after[0].0.as_str(), &after[1..]), ("x/A.mp3A", &before[..]));
+}
+
+#[tokio::test]
+async fn another_file_says_what_the_book_is() {
+    let home = Home::new().await;
+    for name in ["1", "2", "3"] {
+        home.add(&format!("x/{name}.mp3"), mp3(&[("TALB", "Le Phare"), ("TIT2", name)]));
+    }
+    home.scan().await;
+    fs::remove_file(home.root.join("x/1.mp3")).unwrap();
+    poison(&home.root.join("x/3.mp3"));
+    // Only one more file is opened.
+    assert_eq!(problems(&home, &home.scan().await), vec![]);
+    home.add("x/metadata.json", json!({ "title": "Le Grand Phare" }).to_string());
+    assert_eq!(problems(&home, &home.scan().await), vec![]);
+    assert_eq!(home.book(home.id("x").await).await["title"], "Le Grand Phare");
+}
+
 #[tokio::test]
 async fn a_book_that_moves_keeps_its_positions() {
     let home = Home::new().await;
@@ -427,6 +475,24 @@ async fn a_copy_never_takes_the_place_of_the_book() {
     assert_eq!(home.books().await, [("Anne Durand/Le Phare".to_owned(), id)]);
     assert_eq!(home.book(id).await["authors"][0]["name"], "Anne Durand");
     assert_eq!(home.positions().await.len(), 1);
+}
+
+/// Nobody knows if a book left while its folder cannot be read.
+#[tokio::test]
+async fn a_copy_of_what_cannot_be_read_now_is_another_book() {
+    let home = Home::new().await;
+    home.add("A/Le Phare/1.mp3", PLAIN);
+    home.scan().await;
+    let before = home.books().await;
+    home.add("B/Le Phare/1.mp3", PLAIN);
+    let copied = date(&home.root.join("A/Le Phare/1.mp3"));
+    set_date(&home.root.join("B/Le Phare/1.mp3"), copied);
+    settle(&home.root);
+    refuse(&home.root.join("A/Le Phare"));
+    home.scan_now().await;
+    allow(&home.root.join("A/Le Phare"));
+    home.scan_now().await;
+    assert_eq!(home.id("A/Le Phare").await, before[0].1);
 }
 
 #[tokio::test]
@@ -644,6 +710,10 @@ async fn discs_and_tracks_are_in_order() {
     for (disc, file) in [("CD10", "1"), ("CD 2", "10"), ("CD 2", "9"), ("cd1", "b")] {
         home.add(&format!("Anne Durand/Le Phare/{disc}/{file}.mp3"), mp3(&[("TIT2", file)]));
     }
+    // A name comes before those that only add something to it.
+    for name in ["Contes 2", "Contes (3)", "Contes"] {
+        home.add(&format!("Contes/{name}.mp3"), mp3(&[("TIT2", name)]));
+    }
     // The tags of a flat folder, whose names are in another order.
     for (name, disc, track) in
         [("a", "2/2", "1"), ("b", "1/2", "2"), ("c", "1/2", "1/9"), ("d", "2/2", "2")]
@@ -660,9 +730,10 @@ async fn discs_and_tracks_are_in_order() {
     let order: Vec<_> = files.iter().map(|(path, _)| path.as_str()).collect();
     let phare =
         ["cd1/b", "CD 2/9", "CD 2/10", "CD10/1"].map(|f| format!("Anne Durand/Le Phare/{f}.mp3"));
+    let contes = ["Contes", "Contes (3)", "Contes 2"].map(|f| format!("Contes/{f}.mp3"));
     let mer = ["c", "b", "a", "d"].map(|f| format!("La Mer/{f}.mp3"));
     let puits = ["1", "2", "3"].map(|f| format!("Le Puits/{f}.mp3"));
-    for expected in [&phare[..], &mer, &puits] {
+    for expected in [&phare[..], &contes, &mer, &puits] {
         assert!(
             order.windows(expected.len()).any(|part| part == expected),
             "{expected:?}\n{order:?}"
@@ -757,6 +828,13 @@ async fn a_broken_file_stops_nothing() {
     home.add("Le Phare/1.mp3", mp3(&[("TALB", "Le Phare")]));
     home.add("Le Phare/2.mp3", [0; 3000]);
     home.add("Coupé/a.m4b", &M4B[..M4B.len() / 2]);
+    // It says that it lasts a hundred years.
+    let mut endless = M4B.to_vec();
+    for name in [b"mvhd", b"mdhd"] {
+        let duration = endless.windows(4).position(|bytes| bytes == name).unwrap() + 16;
+        endless[duration..duration + 8].copy_from_slice(&[0, 0, 0, 1, 0xff, 0xff, 0xff, 0xff]);
+    }
+    home.add("Sans fin/a.m4b", endless);
     home.add("Vide/a.mp3", "");
     home.add("Vide/a.flac", "fLaC");
     home.add("Autre/a.wma", "a sound that no page plays");
@@ -774,6 +852,7 @@ async fn a_broken_file_stops_nothing() {
         ("Autre/a.wma", "format_not_supported"),
         ("Coupé/a.m4b", "file_broken"),
         ("Le Phare/2.mp3", "file_broken"),
+        ("Sans fin/a.m4b", "file_broken"),
         ("Vide/a.flac", "file_broken"),
     ];
     assert_eq!(problems(&home, &outcome), pairs(&expected));
@@ -783,8 +862,46 @@ async fn a_broken_file_stops_nothing() {
     home.add("Coupé/a.m4b", M4B);
     home.add("Le Phare/2.mp3", mp3(&[("TALB", "Le Phare"), ("TIT2", "2")]));
     let outcome = home.scan().await;
-    assert_eq!((outcome["added"].clone(), problems(&home, &outcome).len()), (json!(1), 2));
+    assert_eq!((outcome["added"].clone(), problems(&home, &outcome).len()), (json!(1), 3));
     assert_eq!(home.book(home.id("Le Phare").await).await["files"], 2);
+}
+
+#[tokio::test]
+async fn what_the_system_refuses_is_read_the_next_time() {
+    let home = Home::new().await;
+    let file = |name: &str| home.root.join("x").join(name);
+    let part = |title| mp3(&[("TALB", "Faux titre"), ("TIT2", title)]);
+    home.add("x/1.mp3", part("Un"));
+    home.add("x/2.mp3", part("Deux"));
+    home.add("x/3.mp3", part("Trois"));
+    home.add("x/metadata.json", json!({ "title": "Le Phare" }).to_string());
+    home.add("x/cover.jpg", picture(9, 9));
+    settle(&home.root);
+    if !refuse(&file("metadata.json")) || !refuse(&file("cover.jpg")) {
+        return;
+    }
+    let outcome = home.scan_now().await;
+    let refused = [("x/cover.jpg", "file_unreadable"), ("x/metadata.json", "file_unreadable")];
+    assert_eq!(problems(&home, &outcome), pairs(&refused));
+    allow(&file("metadata.json"));
+    allow(&file("cover.jpg"));
+    assert_eq!(problems(&home, &home.scan_now().await), vec![]);
+    let id = home.id("x").await;
+    let book = home.book(id).await;
+    assert_eq!((&book["title"], book["cover"] == json!(0)), (&json!("Le Phare"), false));
+
+    // A file that changed keeps its place and its number until it is read.
+    let files = "select path || start_ms, id from file order by position";
+    let before = home.rows(files).await;
+    home.add("x/2.mp3", part("Encore"));
+    settle(&home.root);
+    refuse(&file("2.mp3"));
+    home.scan_now().await;
+    assert_eq!(home.rows(files).await, before);
+    allow(&file("2.mp3"));
+    home.scan_now().await;
+    assert_eq!(home.rows(files).await, before);
+    assert_eq!(home.book(id).await["chapters"][1]["title"], "Encore");
 }
 
 /// macOS refuses such a name.
@@ -864,6 +981,8 @@ async fn one_book_is_read_again_when_somebody_asks() {
     home.add("La Mer/1.mp3", PLAIN);
     home.scan().await;
     let (phare, mer) = (home.id("Le Phare").await, home.id("La Mer").await);
+    let file = home.root.join("Le Phare/1.mp3");
+    let before = date(&file);
     poison_all(&home.root);
 
     let uri = format!("/items/{phare}/scan");
@@ -882,6 +1001,13 @@ async fn one_book_is_read_again_when_somebody_asks() {
     let uri = format!("/libraries/{}/scan", home.library);
     let outcome = home.admin(Method::GET, &uri, Value::Null).await.1;
     assert_eq!(problems(&home, &outcome), pairs(&[("Le Phare/1.mp3", "file_broken")]));
+
+    // The disk gives the right bytes again. Nothing tells it from outside.
+    fs::write(&file, PLAIN).unwrap();
+    set_date(&file, before);
+    job(&home.server, &scan::BOOK, phare, &Stop::default()).await.unwrap();
+    assert_eq!(home.id("Le Phare").await, phare);
+    assert_eq!(problems(&home, &home.scan_now().await), vec![]);
 
     home.add("Le Phare/1.mp3", VBR);
     settle(&home.root);
@@ -1030,6 +1156,26 @@ async fn a_crafted_file_does_not_take_the_memory() {
     encoder.set_depth(png::BitDepth::One);
     encoder.write_header().unwrap().write_image_data(&vec![0; 1000 * 5001]).unwrap();
     home.add("Trop/cover.png", &png);
+    // Each of its rows takes a megabyte.
+    let mut wide = Vec::new();
+    let mut encoder = png::Encoder::new(&mut wide, 120_000, 2);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Sixteen);
+    encoder.write_header().unwrap().write_image_data(&vec![0; 120_000 * 8 * 2]).unwrap();
+    home.add("Large/a.mp3", VBR);
+    home.add("Large/cover.png", &wide);
+    // A picture so large that it is not read hides nothing else.
+    let mut poster = M4B.to_vec();
+    let cover = atom(b"covr", &[&atom(b"data", &[&numbers(&[13, 0]), &vec![0xff; 20 << 20]])]);
+    let find = |name: &[u8], file: &[u8]| file.windows(4).position(|b| b == name).unwrap();
+    for name in [b"moov", b"udta", b"meta", b"ilst"] {
+        let at = find(name, &poster) - 4;
+        let size = u32::from_be_bytes(poster[at..at + 4].try_into().unwrap()) + cover.len() as u32;
+        poster[at..at + 4].copy_from_slice(&size.to_be_bytes());
+    }
+    let at = find(b"ilst", &poster) + 4;
+    poster.splice(at..at, cover);
+    home.add("Affiche/a.m4b", poster);
     // A picture of more than 10 MiB, in a file and in a tag.
     home.add("Lourd/a.mp3", PLAIN);
     let mut heavy = picture(10, 10);
@@ -1048,6 +1194,8 @@ async fn a_crafted_file_does_not_take_the_memory() {
     );
     let chapters = |book: Value| book["chapters"].as_array().unwrap().len();
     assert_eq!(chapters(home.book(home.id("Juste").await).await), 300);
+    assert_eq!(chapters(home.book(home.id("Affiche").await).await), 2);
+    assert_eq!(home.book(home.id("Large").await).await["color"], "");
     let book = home.book(home.id("Trop").await).await;
     assert_eq!(
         (&book["duration_ms"], &book["color"], chapters(book.clone())),
@@ -1239,9 +1387,11 @@ async fn a_scan_never_enters_the_data_folder() {
     // The same name elsewhere is a book like the others.
     home.add("Anne Durand/chapiton/1.mp3", PLAIN);
     symlink("chapiton/covers", home.root.join("lien")).unwrap();
+    symlink("chapiton/2.mp3", home.root.join("lien.mp3")).unwrap();
+    symlink("../../chapiton/2.mp3", home.root.join("Anne Durand/chapiton/2.mp3")).unwrap();
     let outcome = home.scan().await;
     assert_eq!((outcome["added"].clone(), problems(&home, &outcome)), (json!(1), vec![]));
-    home.id("Anne Durand/chapiton").await;
+    assert_eq!(home.book(home.id("Anne Durand/chapiton").await).await["files"], 1);
 }
 
 #[tokio::test]
@@ -1411,6 +1561,28 @@ async fn a_cover_that_is_lost_is_made_again() {
     assert_eq!(home.server.get(&uri).await.0, StatusCode::OK);
     assert_eq!(home.book(phare).await["cover"], book["cover"]);
     assert_eq!(home.book(mer).await, other);
+}
+
+#[tokio::test]
+async fn covers_that_cannot_be_looked_at_are_not_lost() {
+    let home = Home::new().await;
+    home.add("Le Phare/1.m4b", M4B);
+    home.scan().await;
+    let id = home.id("Le Phare").await;
+    assert_eq!(home.send_cover(id, picture(30, 50)).await.0, StatusCode::OK);
+    let before = home.book(id).await;
+    let covers = home.server.dir.path().join("covers");
+    // Some file servers put a folder of their own in each folder.
+    fs::create_dir(covers.join("@eaDir")).unwrap();
+    make_older(&covers.join("@eaDir"), 90_000);
+    home.scan().await;
+    if refuse(&covers) {
+        let done = job(&home.server, &scan::LIBRARY, home.library, &Stop::default()).await;
+        assert!(matches!(done, Err(Error::Io(_))));
+    }
+    allow(&covers);
+    home.scan_now().await;
+    assert_eq!(home.book(id).await, before);
 }
 
 #[tokio::test]

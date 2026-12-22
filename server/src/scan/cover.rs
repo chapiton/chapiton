@@ -169,8 +169,10 @@ pub fn sweep(data_dir: &Path, used: &HashSet<i64>) -> Result<()> {
         if number.is_ok_and(|number| used.contains(&number)) {
             continue;
         }
-        let age = entry.metadata()?.modified()?.elapsed().unwrap_or_default();
-        if age > UNUSED {
+        let metadata = entry.metadata()?;
+        let age = metadata.modified()?.elapsed().unwrap_or_default();
+        // Some file servers put folders of their own everywhere.
+        if metadata.is_file() && age > UNUSED {
             fs::remove_file(entry.path())?;
         }
     }
@@ -299,8 +301,9 @@ fn read_png(file: File) -> Option<Pixels> {
     let mut reader = decoder.read_info().ok()?;
     let info = reader.info();
     let (width, height) = (info.width as usize, info.height as usize);
-    // Interlaced ones do not come row after row.
-    let is_large = width.checked_mul(height)? > MAX_PIXELS || width > MAX_MEMORY / 16;
+    // Interlaced ones do not come row after row. The decoder keeps several rows,
+    // of up to eight bytes for each point, and does not count them.
+    let is_large = width.checked_mul(height)? > MAX_PIXELS || width > MAX_MEMORY / 128;
     if info.interlaced || is_large {
         return None;
     }
