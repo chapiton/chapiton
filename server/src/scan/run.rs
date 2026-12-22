@@ -90,7 +90,7 @@ pub async fn library(app: &App, task: &Task, library: i64) -> Result<bool> {
         let progress = |part: f64| ((index as f64 + part) / count as f64 * 1000.0) as u16;
         scan.folder(task, progress).await?;
     }
-    for (old, new) in app.db.read(|c| store::twins(c)).await? {
+    for (old, new) in app.db.read(store::twins).await? {
         task.stop.check()?;
         app.db.write(move |t| store::reunite(t, old, new)).await?;
     }
