@@ -6,9 +6,9 @@ when a test would fail if the problem came back.
 
 | Reported | Rule here | State |
 |---|---|---|
-| Out of memory when adding one episode to a playlist ([ABS #5129](https://github.com/advplyr/audiobookshelf/issues/5129)) | Never load a whole object | budget in place, playlists to do |
+| Out of memory when adding one episode to a playlist ([ABS #5129](https://github.com/advplyr/audiobookshelf/issues/5129)) | Never load a whole object. Adding a book writes 3 rows | **done** |
 | Library and covers slow to load ([ABS #2073](https://github.com/advplyr/audiobookshelf/issues/2073)) | Lists use an index and leave heavy columns out | **done** for lists, covers to do |
-| Collections take minutes to load ([ABS #3569](https://github.com/advplyr/audiobookshelf/issues/3569)) | Every list has pages | **done** for books |
+| Collections take minutes to load ([ABS #3569](https://github.com/advplyr/audiobookshelf/issues/3569)) | Every list has pages and walks its index | **done** |
 | Server stopped by one failed operation ([ABS #3194](https://github.com/advplyr/audiobookshelf/issues/3194)) | A panic fails one request only | **done** for the database |
 | Scan of several hours on a network share ([ABS #2509](https://github.com/advplyr/audiobookshelf/issues/2509)) | Path, size and date before opening a file | to do |
 | Crash when the system has no file watcher left ([ABS #3258](https://github.com/advplyr/audiobookshelf/issues/3258)) | Fall back to a regular scan and say so | to do |
