@@ -1213,6 +1213,14 @@ async fn a_library_is_never_in_the_data_folder() {
         let change = home.admin(Method::PATCH, &uri, json!({ "folders": [folder] })).await;
         assert_eq!(change.0, StatusCode::BAD_REQUEST);
     }
+    // One that leads there later is not read.
+    fs::write(data.join("covers/1.mp3"), PLAIN).unwrap();
+    settle(&data.join("covers"));
+    fs::remove_dir(&home.root).unwrap();
+    symlink(data.join("covers"), &home.root).unwrap();
+    let outcome = home.scan_now().await;
+    assert_eq!(counts(&outcome), [0; 5]);
+    assert_eq!(problems(&home, &outcome), pairs(&[("", "folder_unreadable")]));
 }
 
 /// A home whose library holds the data folder of the server.

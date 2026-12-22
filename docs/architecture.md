@@ -65,10 +65,27 @@ library, and that a small home machine does not notice.
 - The positions of the books have room between them. Adding or moving a book writes one of them. The whole list is
   numbered again only after about twenty moves to the same place.
 
+## Scan
+
+- **Paths, sizes and dates first.** They make the fingerprint of a book, and a file is only opened if it changed. The
+  one file whose tags describe the book is read again when anything in the book changes.
+- **A book is its files, not its folder.** The same sizes and dates somewhere else are the same book, if they left the
+  first place. A copy whose original left later, with the same durations, takes its place unless somebody opened it.
+  Inodes are not stable on network shares: nothing uses them.
+- **A scan never deletes a book.** Without its files it is missing, and it waits for them.
+- **A folder is left alone while it changes.** Dates of less than a minute, of its files or of the folder itself, put it
+  off to the next scan. Many programs give a copy the dates of the first file, but not the folder.
+- A link is followed only if it leads to the same library folder. `GET /files/{id}` has the same rule.
+- The scan never enters the data folder of the server, and a library cannot be in it.
+- **A tag may say anything.** What one file may take has a limit before it is read: bytes, number of chapters, points of
+  a picture. A few hundred kB can ask for gigabytes.
+- The watcher only makes the page right sooner. Network shares say nothing, so every library is scanned every six hours.
+  It adds jobs and writes nothing else.
+- A cover is named after its content. Its address never shows another picture, and a browser asks for it once. One that
+  is lost, because an old backup came back, is made again by the next scan.
+
 ## Rules for what comes next
 
-- **Scan.** Compare path, size and date first. Open a file only if one of them changed. Inodes may help to recognise a
-  renamed file, but they are not stable on network shares and never decide alone.
 - **Background jobs.** The queue is in the database and survives a restart. Every job has a time limit and a number of
   tries. One limit for the whole server covers the heavy ones (ffmpeg, hashing, copies).
 - **Audio files.** Write a new file next to the old one, check it (duration, chapters), then replace the old one by a

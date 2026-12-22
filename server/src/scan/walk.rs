@@ -158,11 +158,16 @@ impl Walk {
     /// `start` is the path of one book, empty for all of them.
     pub fn new(root: &Path, start: &str, data_dir: &Path) -> io::Result<Self> {
         let real = fs::canonicalize(root)?;
+        let data_dir = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_owned());
+        // It was elsewhere when it was added to the library.
+        if real.starts_with(&data_dir) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let is_empty = !has_files(&real)?;
         let mut walk = Self {
             root: root.to_owned(),
             real,
-            data_dir: fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_owned()),
+            data_dir,
             pending: Vec::new(),
             followed: HashSet::new(),
             problems: Vec::new(),
