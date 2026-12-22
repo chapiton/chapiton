@@ -21,6 +21,15 @@ pub enum Program {
     Torbox,
 }
 
+/// Whether a private torrent may go to TorBox. Its servers would use the account
+/// of the person on the tracker, which may close it for that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivateToTorbox {
+    Refused,
+    /// An administrator said so, for the tracker of this very torrent.
+    AllowedByAdministrator,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
@@ -85,10 +94,17 @@ impl Program {
 
     /// Starts a download, and gives the id by which to ask for it. The same
     /// torrent gives the same id again, and is downloaded once.
-    pub async fn add(self, app: &App, torrent: &Torrent) -> Result<String> {
+    ///
+    /// `private` only matters to TorBox: qBittorrent is a program of the person.
+    pub async fn add(
+        self,
+        app: &App,
+        torrent: &Torrent,
+        private: PrivateToTorbox,
+    ) -> Result<String> {
         match self {
             Self::Qbittorrent => qbittorrent::add(app, torrent).await,
-            Self::Torbox => torbox::add(app, torrent).await,
+            Self::Torbox => torbox::add(app, torrent, private).await,
         }
     }
 
@@ -103,12 +119,16 @@ impl Program {
         }
     }
 
-    /// The files of a download. TorBox knows them once it is done.
+    /// The files of a download. While nobody knows them, `Problem::Busy`: TorBox
+    /// gives them once it is done.
     pub async fn files(self, app: &App, id: &str) -> Result<Vec<File>> {
         let files = match self {
             Self::Qbittorrent => qbittorrent::files(app, id).await?,
             Self::Torbox => torbox::files(app, id).await?,
         };
+        if files.is_empty() {
+            return Err(Error::Outside(self.service(), Problem::Busy));
+        }
         if files.len() > MAX_FILES || !all_apart(&files) {
             tracing::warn!(service = %self.service(), "a release has files that cannot be used");
             return Err(Error::Outside(self.service(), Problem::BadRelease));
@@ -116,9 +136,12 @@ impl Program {
         Ok(files)
     }
 
-    /// Forgets a download. TorBox always removes the files too: they are on its
-    /// side. What is gone already, or was never added by Chapiton, is left alone.
-    pub async fn remove(self, app: &App, id: &str, with_files: bool) -> Result<()> {
+    /// Forgets a download. What was never added by Chapiton is left alone. Gives
+    /// `false` for it, as for what is gone already.
+    ///
+    /// qBittorrent keeps the files, even `with_files`, if they are not in a
+    /// folder of their own. TorBox always removes them: they are on its side.
+    pub async fn remove(self, app: &App, id: &str, with_files: bool) -> Result<bool> {
         match self {
             Self::Qbittorrent => qbittorrent::remove(app, id, with_files).await,
             Self::Torbox => torbox::remove(app, id).await,

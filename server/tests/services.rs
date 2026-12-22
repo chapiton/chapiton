@@ -24,8 +24,8 @@ use chapiton::{
     Error,
     jobs::{Stop, Task},
     services::{
-        File, Fixed, Link, Problem, Program, Service, State, Torrent, audible, is_set, prowlarr,
-        torbox,
+        File, Fixed, Link, Place, PrivateToTorbox, Problem, Program, Service, State, Torrent,
+        audible, is_set, prowlarr, torbox,
     },
 };
 use common::Server;
@@ -686,8 +686,10 @@ async fn a_slow_indexer_only_loses_its_own_releases() {
     assert_eq!(list.as_array().unwrap().len(), 5);
     // The link is stored later on. It must not take the key along.
     let links: Vec<_> = found.releases.iter().map(|release| json!(release.link)).collect();
-    let expected = json!({ "prowlarr": { "indexer": 1, "link": "hush-a+", "file": "The Salt" } });
-    assert_eq!(links[0], expected);
+    let place = json!({ "prowlarr": { "indexer": 1, "link": "hush-a+", "file": "The Salt" } });
+    assert_eq!(links[0], json!({ "private": false, "place": place }));
+    let private: Vec<_> = links.iter().map(|link| &link["private"]).collect();
+    assert_eq!(private, [false, false, true], "what the release says goes along");
     assert!(!json!(links).to_string().contains(KEY));
     tested.note(&found);
     tested.note(&found.releases.iter().map(|release| json!(release)).collect::<Vec<_>>());
@@ -700,11 +702,14 @@ fn torrent_file(info: &str) -> Vec<u8> {
 }
 
 const INFO: &str = "6:lengthi5e4:name4:book12:piece lengthi16384e6:pieces0:7:privatei1e";
-/// Of the file above, computed by another program.
+const PUBLIC_INFO: &str = "6:lengthi5e4:name4:book12:piece lengthi16384e6:pieces0:";
+/// Of the first file above, computed by another program.
 const INFO_HASH: &str = "35ca431aedadb2e0e53adaa1e8f25824e089f62c";
 
+/// Of a public release.
 fn link(indexer: i64) -> Link {
-    Link::Prowlarr { indexer, link: "hush+a/=&".to_owned(), file: "The Salt Road".to_owned() }
+    let (link, file) = ("hush+a/=&".to_owned(), "The Salt Road".to_owned());
+    Link { private: false, place: Place::Prowlarr { indexer, link, file } }
 }
 
 #[tokio::test]
@@ -736,7 +741,8 @@ async fn the_key_of_prowlarr_stays_with_prowlarr() {
     let app = &tested.server.app;
     for (indexer, hash) in [(1, INFO_HASH), (2, HASH), (3, INFO_HASH)] {
         let torrent = prowlarr::torrent(app, &link(indexer)).await.unwrap();
-        assert_eq!((torrent.hash(), torrent.private), (hash, indexer != 2));
+        // The files say that they are private.
+        assert_eq!((torrent.hash(), torrent.is_private()), (hash, indexer != 2));
         tested.note(&torrent);
     }
     assert_eq!(fake.seen()[0].query("link"), "hush+a/=&");
@@ -755,9 +761,35 @@ async fn the_key_of_prowlarr_stays_with_prowlarr() {
         assert_eq!(problem(result), expected, "{indexer}");
     }
     assert!(site.count("/again") <= 5, "it does not turn forever");
-    let magnet = Link::Magnet("magnet:?hush".to_owned());
+    let magnet = Link { private: false, place: Place::Magnet("magnet:?hush".to_owned()) };
     assert_eq!(problem(prowlarr::torrent(app, &magnet).await), Problem::BadRelease);
     tested.no_secret_came_out();
+}
+
+/// A magnet never says it: what the indexer said is all there is.
+#[tokio::test]
+async fn a_private_release_gives_a_private_torrent() {
+    let to_magnet = || (StatusCode::FOUND, [("location", format!("magnet:?xt=urn:btih:{HASH}"))]);
+    let fake = Fake::start(move |seen| match seen.path.as_str() {
+        "/1/download" => to_magnet().into_response(),
+        "/2/download" => torrent_file(PUBLIC_INFO).into_response(),
+        _ => torrent_file(INFO).into_response(),
+    })
+    .await;
+    let tested = with_prowlarr(&fake, None).await;
+    let magnet = Place::Magnet(format!("magnet:?xt=urn:btih:{HASH}"));
+    let places = [magnet, link(1).place, link(2).place, link(3).place];
+    for (at, place) in places.into_iter().enumerate() {
+        for private in [false, true] {
+            // As it comes back from the database.
+            let stored = json!(Link { private, place: place.clone() });
+            let link = serde_json::from_value(stored).unwrap();
+            let torrent = prowlarr::torrent(&tested.server.app, &link).await.unwrap();
+            assert_eq!(torrent.is_private(), private || at == 3, "{at}");
+        }
+    }
+    let nobody_knows = json!({ "place": { "magnet": "magnet:?" } });
+    assert!(serde_json::from_value::<Link>(nobody_knows).is_err(), "it is never forgotten");
 }
 
 /// Something of the user that answers to anybody of its network, and the many
@@ -861,13 +893,28 @@ struct Qbittorrent {
     /// It does not understand the filters, and gives everything.
     simple: bool,
     files: Value,
+    /// Its usual folder, that everybody shares.
+    folder: String,
 }
 
 type Shared<T> = Arc<Mutex<T>>;
 
+/// One of ours is in a folder of its own.
 fn row(hash: &str, category: &str) -> Value {
+    let own = if category == "chapiton" { format!("/chapiton/{hash}") } else { String::new() };
     json!({ "hash": hash, "category": category, "state": "downloading", "progress": 0.25,
-        "size": 4000, "eta": 90, "save_path": "/downloads/books" })
+        "size": 4000, "eta": 90, "save_path": format!("/downloads/books{own}") })
+}
+
+/// A field of a form that has files.
+fn part<'a>(body: &'a str, name: &str) -> &'a str {
+    let after = body.split(&format!("name=\"{name}\"\r\n\r\n")).nth(1);
+    after.map_or("", |after| after.split("\r\n").next().unwrap())
+}
+
+/// The torrent that a program receives.
+fn hash_in(body: &str) -> &str {
+    body.split("urn:btih:").nth(1).map_or(INFO_HASH, |magnet| &magnet[..40])
 }
 
 fn hash(letter: char) -> String {
@@ -892,12 +939,15 @@ fn qbittorrent(state: &Shared<Qbittorrent>, seen: &Seen) -> Response {
     match path {
         "app/webapiVersion" => "2.11.2".into_response(),
         "app/version" => "v5.0.1".into_response(),
+        "app/defaultSavePath" => state.folder.clone().into_response(),
         "torrents/info" => {
-            let (hashes, all) = (seen.query("hashes"), state.simple);
+            let (category, all) = (seen.query("category"), state.simple);
             let rows = state.rows.iter();
-            let rows = rows.filter(|row| all || hashes.contains(row["hash"].as_str().unwrap()));
+            let rows = rows.filter(|row| all || category.is_empty() || row["category"] == category);
+            let number = |name| seen.query(name).parse::<usize>().unwrap();
+            let rows = rows.skip(number("offset")).take(number("limit"));
             let mut rows: Vec<_> = rows.cloned().collect();
-            if state.late > 0 && rows.pop().is_some() {
+            if state.late > 0 && !category.is_empty() && rows.pop().is_some() {
                 state.late -= 1;
             }
             answer(json!(rows))
@@ -905,20 +955,17 @@ fn qbittorrent(state: &Shared<Qbittorrent>, seen: &Seen) -> Response {
         "torrents/files" => answer(state.files.clone()),
         "torrents/add" => {
             let body = seen.text();
-            let hash = match body.split("urn:btih:").nth(1) {
-                Some(magnet) => &magnet[..40],
-                None => INFO_HASH,
-            };
+            let hash = hash_in(&body);
             if let Some(row) = state.rows.iter_mut().find(|row| row["hash"] == hash) {
                 row["touched"] = json!(true);
                 return "Fails.".into_response();
             }
-            let category = if body.contains("name=\"category\"\r\n\r\nchapiton\r\n") {
-                "chapiton"
-            } else {
-                ""
-            };
-            state.rows.push(row(hash, category));
+            let mut row = row(hash, part(&body, "category"));
+            // Its own settings choose the folder, unless all of this is said.
+            let is_told =
+                ["autoTMM", "useDownloadPath"].iter().all(|it| part(&body, it) == "false");
+            row["save_path"] = json!(if is_told { part(&body, "savepath") } else { &state.folder });
+            state.rows.push(row);
             "Ok.".into_response()
         }
         "torrents/delete" => {
@@ -933,7 +980,8 @@ fn qbittorrent(state: &Shared<Qbittorrent>, seen: &Seen) -> Response {
 }
 
 async fn with_qbittorrent(rows: Vec<Value>) -> (Tested, Fake, Shared<Qbittorrent>) {
-    let state = Arc::new(Mutex::new(Qbittorrent { rows, ..Default::default() }));
+    let folder = "/downloads/books".to_owned();
+    let state = Arc::new(Mutex::new(Qbittorrent { rows, folder, ..Default::default() }));
     let shared = Arc::clone(&state);
     let fake = Fake::start(move |seen| qbittorrent(&shared, seen)).await;
     let tested = Tested::start(None, None).await;
@@ -943,8 +991,12 @@ async fn with_qbittorrent(rows: Vec<Value>) -> (Tested, Fake, Shared<Qbittorrent
 }
 
 fn magnet(hash: &str) -> Torrent {
-    Torrent::from_magnet(&format!("magnet:?xt=urn:btih:{hash}&tr=https://t.example/hush")).unwrap()
+    let magnet = format!("magnet:?xt=urn:btih:{hash}&tr=https://t.example/hush");
+    Torrent::from_magnet(&magnet, false).unwrap()
 }
+
+/// As nearly every call says it.
+const NO: PrivateToTorbox = PrivateToTorbox::Refused;
 
 #[tokio::test]
 async fn nothing_outside_the_category_is_touched() {
@@ -970,19 +1022,22 @@ async fn nothing_outside_the_category_is_touched() {
         }
         for id in ids.iter().filter(|id| **id != hash('d')) {
             assert_eq!(problem(DOWNLOAD.files(app, id).await), Problem::Gone, "{id}");
-            DOWNLOAD.remove(app, id, true).await.unwrap();
+            assert!(!DOWNLOAD.remove(app, id, true).await.unwrap(), "{id}");
         }
         // Adding it again would give our trackers to the torrent of somebody.
         for letter in ['a', 'b', 'c'] {
-            assert_eq!(problem(DOWNLOAD.add(app, &magnet(&hash(letter))).await), Problem::Taken);
+            assert_eq!(
+                problem(DOWNLOAD.add(app, &magnet(&hash(letter)), NO).await),
+                Problem::Taken
+            );
         }
         assert_eq!(
             (fake.count("/api/v2/torrents/delete"), fake.count("/api/v2/torrents/add")),
             (0, 0)
         );
 
-        DOWNLOAD.remove(app, &hash('d'), true).await.unwrap();
-        DOWNLOAD.remove(app, &hash('d'), true).await.unwrap();
+        assert!(DOWNLOAD.remove(app, &hash('d'), true).await.unwrap());
+        assert!(!DOWNLOAD.remove(app, &hash('d'), true).await.unwrap(), "it is gone");
         let seen = fake.seen();
         let removals: Vec<_> = seen.iter().filter(|seen| seen.path.ends_with("/delete")).collect();
         assert_eq!(removals.len(), 1);
@@ -995,10 +1050,6 @@ async fn nothing_outside_the_category_is_touched() {
             ])
         );
         assert_eq!(state.lock().unwrap().rows, theirs, "as they were");
-        assert!(
-            seen.iter()
-                .all(|seen| !seen.path.ends_with("/info") || !seen.query("hashes").is_empty())
-        );
         tested.no_secret_came_out();
     }
 }
@@ -1008,13 +1059,13 @@ async fn the_same_torrent_is_downloaded_once() {
     let (tested, fake, state) = with_qbittorrent(vec![row(&hash('a'), "")]).await;
     let app = &tested.server.app;
     state.lock().unwrap().late = 3;
-    let id = DOWNLOAD.add(app, &magnet(HASH)).await.unwrap();
+    let id = DOWNLOAD.add(app, &magnet(HASH), NO).await.unwrap();
     assert_eq!(id, HASH);
-    assert_eq!(DOWNLOAD.add(app, &magnet(HASH)).await.unwrap(), id);
+    assert_eq!(DOWNLOAD.add(app, &magnet(HASH), NO).await.unwrap(), id);
     assert_eq!(fake.count("/api/v2/torrents/add"), 1);
 
-    let file = Torrent::from_file(torrent_file(INFO)).unwrap();
-    let (first, second) = tokio::join!(DOWNLOAD.add(app, &file), DOWNLOAD.add(app, &file));
+    let file = Torrent::from_file(torrent_file(INFO), false).unwrap();
+    let (first, second) = tokio::join!(DOWNLOAD.add(app, &file, NO), DOWNLOAD.add(app, &file, NO));
     assert_eq!((first.unwrap(), second.unwrap()), (INFO_HASH.to_owned(), INFO_HASH.to_owned()));
     let seen = fake.seen();
     let sent = seen.iter().filter(|seen| seen.path.ends_with("/add")).nth(1).unwrap().text();
@@ -1027,16 +1078,126 @@ async fn the_same_torrent_is_downloaded_once() {
     assert_eq!(
         json!(states[0]),
         json!({ "id": INFO_HASH, "state": "running", "progress": 250,
-        "size": 4000, "remaining_ms": 90_000, "folder": "/downloads/books" })
+        "size": 4000, "remaining_ms": 90_000,
+        "folder": format!("/downloads/books/chapiton/{INFO_HASH}") })
     );
 
     // A torrent with two numbers is known by either.
     let second = "b".repeat(64);
     let both = format!("magnet:?xt=urn:btih:{}&xt=urn:btmh:1220{second}", hash('e'));
     state.lock().unwrap().rows.push(row(&hash('b'), "chapiton"));
-    let id = DOWNLOAD.add(app, &Torrent::from_magnet(&both).unwrap()).await.unwrap();
+    let id = DOWNLOAD.add(app, &Torrent::from_magnet(&both, false).unwrap(), NO).await.unwrap();
     assert_eq!(DOWNLOAD.states(app, &[id]).await.unwrap()[0].state, State::Running);
     tested.no_secret_came_out();
+}
+
+/// The usual folder holds what other torrents still give.
+#[tokio::test]
+async fn every_download_has_a_folder_of_its_own() {
+    let (tested, fake, state) = with_qbittorrent(vec![]).await;
+    let app = &tested.server.app;
+    for (letter, usual, expected) in [
+        ('a', "/downloads/books", "/downloads/books"),
+        ('b', "/downloads/books/", "/downloads/books"),
+        ('c', "C:\\Users\\reader\\Downloads\\", "C:\\Users\\reader\\Downloads"),
+        ('d', "/", ""),
+    ] {
+        state.lock().unwrap().folder = usual.to_owned();
+        let id = DOWNLOAD.add(app, &magnet(&hash(letter)), NO).await.unwrap();
+        let download = DOWNLOAD.states(app, &[id]).await.unwrap().remove(0);
+        assert_eq!(download.folder, format!("{expected}/chapiton/{}", hash(letter)));
+    }
+    let rows = state.lock().unwrap().rows.clone();
+    let folders: std::collections::HashSet<_> = rows.iter().map(|row| &row["save_path"]).collect();
+    assert_eq!(folders.len(), 4);
+    // Without a folder of its own it is not added at all.
+    let long = "a".repeat(1001);
+    for usual in ["", "\n", "/a\nb", &long] {
+        state.lock().unwrap().folder = usual.to_owned();
+        let result = DOWNLOAD.add(app, &magnet(HASH), NO).await;
+        assert_eq!(problem(result), Problem::OtherProgram, "{usual:?}");
+    }
+    assert_eq!(fake.count("/api/v2/torrents/add"), 4);
+    tested.no_secret_came_out();
+}
+
+#[tokio::test]
+async fn files_that_serve_somebody_else_stay() {
+    let own = |letter| format!("/downloads/books/chapiton/{}", hash(letter));
+    // What is ours, where it is, and where a torrent of somebody else is.
+    let cases = [
+        ('a', own('a'), "/downloads/books".to_owned(), true),
+        ('a', own('a') + "/", own('b'), true),
+        // It was added before, or somebody moved it.
+        ('a', "/downloads/books".to_owned(), "/films".to_owned(), false),
+        ('a', "/downloads/books/chapiton".to_owned(), "/films".to_owned(), false),
+        ('a', own('b'), "/films".to_owned(), false),
+        ('a', own('a') + "/Salt", "/films".to_owned(), false),
+        // Somebody gives the same files to another site.
+        ('a', own('a'), own('a'), false),
+        ('a', own('a'), own('a').to_uppercase().replace('/', "\\") + "\\Salt", false),
+    ];
+    let (tested, fake, state) = with_qbittorrent(vec![]).await;
+    let app = &tested.server.app;
+    for (letter, place, other, expected) in cases {
+        for with_files in [true, false] {
+            let (mut ours, mut theirs) = (row(&hash(letter), "chapiton"), row(&hash('f'), "films"));
+            (ours["save_path"], theirs["save_path"]) = (json!(place), json!(other));
+            state.lock().unwrap().rows = vec![ours, theirs.clone()];
+            assert!(DOWNLOAD.remove(app, &hash(letter), with_files).await.unwrap());
+            assert_eq!(state.lock().unwrap().rows, [theirs]);
+            let sent = fake.seen().pop().unwrap().form();
+            let deleted = (with_files && expected).to_string();
+            assert_eq!(sent["deleteFiles"], deleted, "{place} {other} {with_files}");
+        }
+    }
+}
+
+/// qBittorrent learns the second number of a torrent with its metadata, and
+/// names it by this one from then on.
+#[tokio::test]
+async fn a_torrent_that_changes_its_number_is_not_lost() {
+    let (tested, fake, state) = with_qbittorrent(vec![]).await;
+    let app = &tested.server.app;
+    let id = [DOWNLOAD.add(app, &magnet(HASH), NO).await.unwrap()];
+    let change = |changes: Value| {
+        let mut state = state.lock().unwrap();
+        state.rows[0].as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
+    };
+    change(json!({ "hash": hash('9'), "infohash_v1": HASH, "infohash_v2": "9".repeat(64) }));
+    state.lock().unwrap().files = json!([{ "name": "Salt.mp3", "size": 1 }]);
+    assert_eq!(DOWNLOAD.states(app, &id).await.unwrap()[0].state, State::Running);
+    assert_eq!(DOWNLOAD.files(app, &id[0]).await.unwrap()[0].path, "Salt.mp3");
+    assert_eq!(fake.seen().pop().unwrap().query("hash"), hash('9'));
+    assert_eq!(DOWNLOAD.add(app, &magnet(HASH), NO).await.unwrap(), HASH);
+    assert_eq!(fake.count("/api/v2/torrents/add"), 1);
+    // Known by the start of the second number only.
+    change(json!({ "hash": hash('8'), "infohash_v1": "" }));
+    assert_eq!(DOWNLOAD.states(app, &[hash('9')]).await.unwrap()[0].state, State::Running);
+    change(json!({ "hash": hash('9'), "infohash_v1": HASH, "category": "films" }));
+    assert_eq!(problem(DOWNLOAD.add(app, &magnet(HASH), NO).await), Problem::Taken);
+    assert!(!DOWNLOAD.remove(app, &id[0], true).await.unwrap());
+
+    // Whatever it says, it never receives a number that means every torrent.
+    change(json!({ "hash": "all", "category": "chapiton" }));
+    assert!(!DOWNLOAD.remove(app, &id[0], true).await.unwrap());
+    change(json!({ "hash": hash('9') }));
+    assert!(DOWNLOAD.remove(app, &id[0], true).await.unwrap());
+    let sent = fake.seen().pop().unwrap().form();
+    assert_eq!((&sent["hashes"], sent["deleteFiles"].as_str()), (&hash('9'), "true"));
+    assert_eq!(fake.count("/api/v2/torrents/delete"), 1);
+}
+
+#[tokio::test]
+async fn a_long_list_is_read_to_its_end() {
+    let rows = (0..1000).map(|at| row(&format!("{at:040x}"), "chapiton")).collect();
+    let (tested, fake, _) = with_qbittorrent(rows).await;
+    let ids = [0, 499, 500, 999, 1000].map(|at| format!("{at:040x}"));
+    let states = DOWNLOAD.states(&tested.server.app, &ids).await.unwrap();
+    let states: Vec<_> = states.iter().map(|download| download.state).collect();
+    let (here, gone) = (State::Running, State::Gone);
+    assert_eq!(states, [here, here, here, here, gone]);
+    assert_eq!(fake.count("/api/v2/torrents/info"), 3);
 }
 
 #[tokio::test]
@@ -1062,7 +1223,7 @@ async fn a_wrong_password_is_tried_once() {
     tested.set("qbittorrent", wrong.clone()).await;
     for _ in 0..10 {
         assert_eq!(problem(state_of().await), Problem::Refused);
-        assert_eq!(problem(DOWNLOAD.add(app, &magnet(HASH)).await), Problem::Refused);
+        assert_eq!(problem(DOWNLOAD.add(app, &magnet(HASH), NO).await), Problem::Refused);
     }
     assert_eq!(state.lock().unwrap().logins, 4);
     assert_eq!(tested.test("qbittorrent", json!({})).await["problem"], "refused");
@@ -1123,6 +1284,7 @@ async fn a_name_that_leaves_the_folder_is_refused() {
     assert_eq!(problem(files(twice).await), Problem::BadRelease);
     let many: Vec<_> = (0..5001).map(|at| json!({ "name": at.to_string(), "size": 1 })).collect();
     assert_eq!(problem(files(json!(many)).await), Problem::BadRelease);
+    assert_eq!(problem(files(json!([])).await), Problem::Busy, "it does not know them yet");
 }
 
 // --------------------------------------------------------------- TorBox
@@ -1135,6 +1297,10 @@ struct Torbox {
     items: Vec<Value>,
     /// The only answer of a creation, if there is one.
     creation: Option<(u16, Value)>,
+    /// What it does not do, once each time that it is written here.
+    fails: Vec<&'static str>,
+    /// It adds a torrent, and its answer does not come.
+    loses: bool,
     links: usize,
     /// Where the files are.
     site: String,
@@ -1163,6 +1329,10 @@ fn torbox_program(state: &Shared<Torbox>, seen: &Seen) -> Response {
     if key.trim_start_matches("Bearer ") != TORBOX_KEY {
         return refused(401, "BAD_TOKEN");
     }
+    if let Some(at) = state.fails.iter().position(|fails| *fails == path) {
+        state.fails.remove(at);
+        return refused(500, "DATABASE_ERROR");
+    }
     let find = |state: &Torbox, id: i64| state.items.iter().position(|item| item["id"] == id);
     match path {
         "downloads/mylist" => {
@@ -1185,7 +1355,12 @@ fn torbox_program(state: &Shared<Torbox>, seen: &Seen) -> Response {
             }
             // The same torrent gives the same item.
             if state.items.iter().all(|item| item["id"] != 50) {
-                state.items.push(item(50, 20, json!(null)));
+                let mut item = item(50, 20, json!(null));
+                item["hash"] = json!(hash_in(&seen.text()));
+                state.items.push(item);
+            }
+            if std::mem::take(&mut state.loses) {
+                return refused(500, "UNKNOWN_ERROR");
             }
             said(json!({ "torrent_id": 50, "hash": hash('a') }))
         }
@@ -1242,13 +1417,18 @@ async fn what_a_person_added_to_torbox_stays_theirs() {
     let app = &tested.server.app;
     // The torrent is one that the account has: it is used and never changed.
     state.lock().unwrap().items.push(item(50, 20, json!(["mine"])));
-    assert_eq!(BOX.add(app, &magnet(HASH)).await.unwrap(), "50");
+    assert_eq!(BOX.add(app, &magnet(HASH), NO).await.unwrap(), "50");
     assert_eq!(BOX.states(app, &["50".to_owned()]).await.unwrap()[0].state, State::Running);
     // Even if nothing was added since.
     state.lock().unwrap().items.retain(|item| item["id"] != 8);
-    assert_eq!(BOX.add(app, &magnet(HASH)).await.unwrap(), "50");
+    assert_eq!(BOX.add(app, &magnet(HASH), NO).await.unwrap(), "50");
+    // Even if TorBox does not answer in the middle of it.
+    for call in ["torrents/myitem", "torrents/createtorrent"] {
+        state.lock().unwrap().fails = vec![call];
+        assert_eq!(problem(BOX.add(app, &magnet(HASH), NO).await), Problem::Failed);
+    }
     for id in ["50", "7", "8", "9", "0", "-1", "all", ""] {
-        BOX.remove(app, id, true).await.unwrap();
+        assert!(!BOX.remove(app, id, true).await.unwrap(), "{id}");
     }
     assert_eq!(fake.count("/v1/api/torrents/edittorrent"), 0);
     assert_eq!(fake.count("/v1/api/torrents/controltorrent"), 0);
@@ -1256,20 +1436,148 @@ async fn what_a_person_added_to_torbox_stays_theirs() {
     // A new one is ours.
     state.lock().unwrap().items = theirs.clone();
     state.lock().unwrap().items.pop();
-    let file = Torrent::from_file(torrent_file(INFO)).unwrap();
-    assert_eq!(BOX.add(app, &file).await.unwrap(), "50");
-    assert_eq!(BOX.add(app, &file).await.unwrap(), "50");
+    let file = Torrent::from_file(torrent_file(PUBLIC_INFO), false).unwrap();
+    assert_eq!(BOX.add(app, &file, NO).await.unwrap(), "50");
+    assert_eq!(BOX.add(app, &file, NO).await.unwrap(), "50");
     assert_eq!(state.lock().unwrap().items[1]["tags"], json!(["chapiton"]));
     assert_eq!(fake.count("/v1/api/torrents/edittorrent"), 1);
     let seen = fake.seen();
     let sent = seen.iter().rfind(|seen| seen.path.ends_with("/createtorrent")).unwrap().text();
-    assert!(sent.contains(&String::from_utf8(torrent_file(INFO)).unwrap()), "{sent}");
-    let left = fs::read_dir(tested.server.dir.path()).unwrap();
-    let left = left.filter(|file| file.as_ref().unwrap().path().extension().unwrap() == "torrent");
-    assert_eq!(left.count(), 0, "the torrent file does not stay on the disk");
+    assert!(sent.contains(&String::from_utf8(torrent_file(PUBLIC_INFO)).unwrap()), "{sent}");
 
-    BOX.remove(app, "50", false).await.unwrap();
+    assert!(BOX.remove(app, "50", false).await.unwrap());
     assert_eq!(state.lock().unwrap().items, theirs[..1]);
+    tested.no_secret_came_out();
+}
+
+/// Without its tag nobody would remove it, and it would take a place for ever.
+#[tokio::test]
+async fn a_torrent_that_could_not_get_its_tag_does_not_stay() {
+    let (tested, fake, state) = with_torbox(vec![item(7, 10, json!(null))]).await;
+    let app = &tested.server.app;
+    let set = |fails: &[&'static str]| state.lock().unwrap().fails = fails.to_vec();
+    let ids = || -> Vec<_> {
+        state.lock().unwrap().items.iter().map(|item| item["id"].as_i64().unwrap()).collect()
+    };
+    let add = async || BOX.add(app, &magnet(HASH), NO).await;
+    let (look, tag, delete) =
+        ("torrents/myitem", "torrents/edittorrent", "torrents/controltorrent");
+
+    set(&[tag]);
+    assert_eq!(problem(add().await), Problem::Failed);
+    assert_eq!(ids(), [7]);
+    // It cannot be removed at once either. The next call does it, whatever it adds.
+    for fails in [&[tag, delete][..], &[look, look]] {
+        set(fails);
+        assert_eq!(problem(add().await), Problem::Failed);
+        assert_eq!(ids(), [7, 50]);
+        set(&["torrents/createtorrent"]);
+        assert_eq!(problem(BOX.add(app, &magnet(&hash('b')), NO).await), Problem::Failed);
+        assert_eq!(ids(), [7]);
+    }
+    // Nobody receives the number of a torrent that is about to be removed.
+    set(&[tag, delete, delete]);
+    assert_eq!(problem(add().await), Problem::Failed);
+    assert_eq!(problem(add().await), Problem::Failed);
+    assert_eq!((add().await.unwrap(), ids()), ("50".to_owned(), vec![7, 50]));
+    assert_eq!(state.lock().unwrap().items[1]["tags"], json!(["chapiton"]));
+    assert!(BOX.remove(app, "50", true).await.unwrap());
+
+    // The answer is lost, and the torrent is there.
+    state.lock().unwrap().loses = true;
+    assert_eq!(add().await.unwrap(), "50");
+    assert!(BOX.remove(app, "50", true).await.unwrap());
+    assert_eq!(ids(), [7]);
+
+    // One that waits for a place would start later, under another number.
+    let queued = json!({ "success": true, "detail": "", "data": { "queued_id": 5 } });
+    state.lock().unwrap().creation = Some((200, queued));
+    set(&["queued/controlqueued"]);
+    let removals = || fake.count("/v1/api/queued/controlqueued");
+    assert_eq!((problem(add().await), removals()), (Problem::Busy, 1));
+    assert_eq!((problem(add().await), removals()), (Problem::Busy, 3));
+    tested.no_secret_came_out();
+}
+
+/// Whoever asked may leave: the page is closed, or the job took too long.
+#[tokio::test]
+async fn a_torrent_gets_its_tag_even_if_nobody_waits() {
+    let (tested, fake, state) = with_torbox(vec![]).await;
+    let (app, torrent) = (&tested.server.app, magnet(HASH));
+    let is_sent = async {
+        while fake.count("/v1/api/torrents/createtorrent") == 0 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = is_sent => {}
+        result = BOX.add(app, &torrent, NO) => panic!("too soon: {result:?}"),
+    }
+    let tag = async {
+        while state.lock().unwrap().items[0]["tags"] != json!(["chapiton"]) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), tag).await.unwrap();
+}
+
+/// It may hold what opens the account of a person on a tracker.
+#[tokio::test]
+async fn a_torrent_file_does_not_stay_on_the_disk() {
+    use std::os::unix::fs::PermissionsExt;
+    let (state, path) = (Shared::<Torbox>::default(), Shared::<std::path::PathBuf>::default());
+    let modes = Shared::<Vec<u32>>::default();
+    let (program, place, during) = (Arc::clone(&state), Arc::clone(&path), Arc::clone(&modes));
+    let fake = Fake::start(move |seen| {
+        if seen.path.ends_with("/createtorrent") {
+            let file = fs::metadata(&*place.lock().unwrap()).unwrap();
+            during.lock().unwrap().push(file.permissions().mode() & 0o777);
+        }
+        torbox_program(&program, seen)
+    })
+    .await;
+    let tested = Tested::with(Fixed { torbox: fake.address.clone(), ..nobody() }).await;
+    tested.set("torbox", json!({ "key": TORBOX_KEY })).await;
+    let file_path = tested.server.dir.path().join("torbox.torrent");
+    *path.lock().unwrap() = file_path.clone();
+    // The server was killed the last time, and anybody can read what it left.
+    fs::write(&file_path, "old").unwrap();
+    fs::set_permissions(&file_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let file = Torrent::from_file(torrent_file(PUBLIC_INFO), false).unwrap();
+    for fails in [vec!["torrents/createtorrent"], vec!["torrents/edittorrent"], vec![]] {
+        let works = fails.is_empty();
+        state.lock().unwrap().fails = fails;
+        let result = BOX.add(&tested.server.app, &file, NO).await;
+        assert_eq!(result.is_ok(), works, "{result:?}");
+        assert!(!file_path.exists());
+    }
+    assert_eq!(*modes.lock().unwrap(), [0o600; 3]);
+    tested.no_secret_came_out();
+}
+
+/// The servers of TorBox would use the account of the person on the tracker.
+#[tokio::test]
+async fn a_private_torrent_only_goes_to_torbox_if_somebody_allowed_it() {
+    let (tested, fake, _) = with_torbox(vec![]).await;
+    let app = &tested.server.app;
+    let address = format!("magnet:?xt=urn:btih:{HASH}&tr=https://t.example/hush");
+    let torrents = [
+        Torrent::from_file(torrent_file(INFO), false),
+        Torrent::from_file(torrent_file(PUBLIC_INFO), true),
+        Torrent::from_magnet(&address, true),
+    ];
+    for torrent in torrents.map(Option::unwrap) {
+        let result = BOX.add(app, &torrent, PrivateToTorbox::Refused).await;
+        tested.note(&result);
+        assert_eq!(problem(result), Problem::PrivateTorrent);
+        assert!(fake.seen().is_empty(), "not even its number");
+        let allowed = PrivateToTorbox::AllowedByAdministrator;
+        assert_eq!(BOX.add(app, &torrent, allowed).await.unwrap(), "50");
+        assert!(BOX.remove(app, "50", true).await.unwrap());
+        fake.seen.lock().unwrap().clear();
+    }
+    assert!(Problem::PrivateTorrent.is_of_the_release(), "a public one may do");
     tested.no_secret_came_out();
 }
 
@@ -1291,7 +1599,7 @@ async fn torbox_may_have_no_place_left() {
         (200, refusal("AUTH_ERROR"), Problem::Refused),
     ] {
         state.lock().unwrap().creation = Some((status, body));
-        let result = BOX.add(app, &magnet(HASH)).await;
+        let result = BOX.add(app, &magnet(HASH), NO).await;
         tested.note(&result);
         assert_eq!(problem(result), expected);
         assert_eq!(expected.is_of_the_release(), expected == Problem::BadRelease);
@@ -1348,7 +1656,8 @@ async fn torbox_says_where_the_downloads_are() {
     assert_eq!(BOX.states(app, &[]).await.unwrap(), []);
 
     assert_eq!(BOX.files(app, "5").await.unwrap()[0].path, "Salt/1.mp3");
-    assert_eq!(BOX.files(app, "4").await.unwrap(), [], "not there yet");
+    assert_eq!(problem(BOX.files(app, "4").await), Problem::Busy, "not there yet");
+    assert!(!Problem::Busy.is_of_the_release());
     assert_eq!(problem(BOX.files(app, "7").await), Problem::Gone);
     for (name, infected) in [("../1.mp3", false), ("/1.mp3", false), ("Salt/1.mp3", true)] {
         state.lock().unwrap().items[4]["files"][0] =
@@ -1419,6 +1728,18 @@ fn broken(content: &[u8], announced: Option<usize>, hangs: bool) -> Response {
 
 fn without_length(content: Vec<u8>) -> Response {
     Body::from_stream(futures_util::stream::iter([Ok::<_, io::Error>(content)])).into_response()
+}
+
+/// The rest of the book, or some of it, from a server that does not tell how
+/// much will come.
+fn some(seen: &Seen, count: usize) -> Response {
+    let start = start(seen);
+    let end = (start + count).min(700_000);
+    let mut response = without_length(book()[start..end].to_vec());
+    let range = format!("bytes {start}-699999/700000");
+    response.headers_mut().insert("content-range", range.parse().unwrap());
+    *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+    response
 }
 
 type Site = fn(usize, &Seen) -> Response;
@@ -1508,6 +1829,19 @@ async fn a_cut_file_goes_on_where_it_stopped() {
     let (result, seen, links) = fetching.fetch(folder.path(), |_, _| failure(500, json!({}))).await;
     result.unwrap();
     assert_eq!((seen.len(), links), (0, 0));
+    // Many cuts are no reason to stop, as long as something comes in between.
+    let folder = self::folder();
+    fs::write(folder.path().join(".chapiton-3"), &book()[..100_000]).unwrap();
+    let (result, seen, _) = fetching
+        .fetch(folder.path(), |asked, seen| match asked {
+            3 | 4 => failure(500, json!({})),
+            _ => some(seen, 270_000),
+        })
+        .await;
+    result.unwrap();
+    let starts: Vec<_> = seen.iter().map(start).collect();
+    assert_eq!(starts, [100_000, 370_000, 640_000, 640_000, 640_000]);
+    check_book(folder.path());
     // What is longer than the file is not the start of it.
     let folder = self::folder();
     fs::write(folder.path().join(".chapiton-3"), vec![1; 700_001]).unwrap();
@@ -1520,10 +1854,15 @@ async fn a_cut_file_goes_on_where_it_stopped() {
 #[tokio::test]
 async fn only_the_announced_file_is_kept() {
     let fetching = Fetching::start().await;
-    let good: [Site; 5] = [
+    let good: [Site; 6] = [
         // An error that says that all is well, and not how long it is.
         |asked, seen| match asked {
             1 => without_length("<html>Too many downloads</html>".into()),
+            _ => give(seen, &book()),
+        },
+        // The same one, that does not even come to its end.
+        |asked, seen| match asked {
+            1 => broken(b"<html>Too many downloads</html>", None, false),
             _ => give(seen, &book()),
         },
         // It does not know ranges, nor how long the file is.
@@ -1579,6 +1918,18 @@ async fn only_the_announced_file_is_kept() {
         assert!(left.iter().all(|name| fs::metadata(name).unwrap().len() == 0), "{at}");
     }
     fetching.tested.no_secret_came_out();
+}
+
+/// It would last for ever.
+#[tokio::test]
+async fn a_file_that_comes_byte_by_byte_is_given_up() {
+    let (fetching, folder) = (Fetching::start().await, folder());
+    fs::write(folder.path().join(".chapiton-3"), &book()[..9]).unwrap();
+    let work = fetching.fetch(folder.path(), |_, seen| some(seen, 1));
+    let (result, seen, _) = tokio::time::timeout(Duration::from_secs(5), work).await.unwrap();
+    assert_eq!((problem(result), seen.len()), (Problem::NoAnswer, 3));
+    let part = fs::read(folder.path().join(".chapiton-3")).unwrap();
+    assert!(part == book()[..12], "what came is kept for the next time");
 }
 
 #[tokio::test]

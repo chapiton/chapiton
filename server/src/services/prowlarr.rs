@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use tokio::{sync::Semaphore, task::JoinSet};
 
 use super::{
-    Answer, Link, Problem, Service, Torrent, call,
+    Answer, Link, Place, Problem, Service, Torrent, call,
     public::{self, MAX_REDIRECTIONS},
     settings::{Access, access, numbers},
     short,
@@ -217,13 +217,16 @@ fn read_release(raw: RawRelease, indexer: &Indexer) -> Option<Release> {
     let addresses = || addresses.iter().flatten().filter(|address| address.len() <= MAX_LINK);
     // Either of the two may hold a magnet or an address of Prowlarr. A magnet
     // is better: nothing else has to be asked.
-    let link = addresses()
+    let place = addresses()
         .find(|address| address.starts_with("magnet:"))
-        .map(|magnet| Link::Magnet(magnet.clone()))
-        .or_else(|| addresses().find_map(|address| read_link(address, indexer.id)))?;
-    let info_hash = raw.info_hash.as_deref().and_then(check_hash).or_else(|| match &link {
-        Link::Magnet(magnet) => Some(Torrent::from_magnet(magnet)?.hash().to_owned()),
-        Link::Prowlarr { .. } => None,
+        .map(|magnet| Place::Magnet(magnet.clone()))
+        .or_else(|| addresses().find_map(|address| read_place(address, indexer.id)))?;
+    let link = Link { private: indexer.private, place };
+    let info_hash = raw.info_hash.as_deref().and_then(check_hash).or_else(|| match &link.place {
+        Place::Magnet(magnet) => {
+            Some(Torrent::from_magnet(magnet, link.private)?.hash().to_owned())
+        }
+        Place::Prowlarr { .. } => None,
     });
     let key = info_hash.clone().unwrap_or_else(|| {
         // An address of a private site may hold a password: only its number.
@@ -247,21 +250,22 @@ fn read_release(raw: RawRelease, indexer: &Indexer) -> Option<Release> {
 }
 
 /// Keeps what Prowlarr needs, and not its key, which is in the address too.
-fn read_link(address: &str, indexer: i64) -> Option<Link> {
+fn read_place(address: &str, indexer: i64) -> Option<Place> {
     let url = Url::parse(address).ok()?;
     let part = |wanted: &str| {
         let mut parts = url.query_pairs();
         parts.find(|(name, _)| name == wanted).map(|(_, value)| value.into_owned())
     };
-    Some(Link::Prowlarr { indexer, link: part("link")?, file: part("file")? })
+    Some(Place::Prowlarr { indexer, link: part("link")?, file: part("file")? })
 }
 
 /// Gets the torrent of a release.
 pub async fn torrent(app: &App, link: &Link) -> Result<Torrent> {
     const BAD: Error = Error::Outside(SERVICE, Problem::BadRelease);
-    let (indexer, link, file) = match link {
-        Link::Magnet(magnet) => return Torrent::from_magnet(magnet).ok_or(BAD),
-        Link::Prowlarr { indexer, link, file } => (indexer, link, file),
+    let private = link.private;
+    let (indexer, link, file) = match &link.place {
+        Place::Magnet(magnet) => return Torrent::from_magnet(magnet, private).ok_or(BAD),
+        Place::Prowlarr { indexer, link, file } => (indexer, link, file),
     };
     let access = access(app, SERVICE).await?;
     let mut here = Url::parse(&access.address).map_err(|_| BAD)?;
@@ -274,12 +278,12 @@ pub async fn torrent(app: &App, link: &Link) -> Result<Torrent> {
         }
         if !answer.status.is_redirection() {
             check(&answer)?;
-            return Torrent::from_file(answer.body).ok_or(BAD);
+            return Torrent::from_file(answer.body, private).ok_or(BAD);
         }
         // Prowlarr sends to a magnet, or to the site itself for some indexers.
         let next = public::next(&answer.headers).ok_or(BAD)?;
         if next.starts_with("magnet:") {
-            return Torrent::from_magnet(next).ok_or(BAD);
+            return Torrent::from_magnet(next, private).ok_or(BAD);
         }
         here = here.join(next).map_err(|_| BAD)?;
         request = public::ask(app, SERVICE, &here)?;

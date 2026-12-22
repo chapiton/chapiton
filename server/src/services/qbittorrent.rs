@@ -20,12 +20,15 @@ const SERVICE: Service = Service::Qbittorrent;
 const CATEGORY: &str = "chapiton";
 /// Of the web API: the one of qBittorrent 4.3.3.
 const OLDEST: (u32, u32) = (2, 8);
-/// They are written in the address, which may not be too long.
-const HASHES_IN_A_CALL: usize = 100;
+/// Each one may take several kilobytes: it repeats all its trackers.
+const ROWS_IN_A_CALL: usize = 500;
+const MAX_ROWS: usize = 100_000;
 /// "Nobody knows", in seconds.
 const NEVER: i64 = 8_640_000;
 /// How many times to look for a torrent that was just added.
 const LOOKS: u32 = 10;
+/// Of the path that it gives.
+const MAX_FOLDER: usize = 1000;
 
 const fn problem(problem: Problem) -> Error {
     Error::Outside(SERVICE, problem)
@@ -161,12 +164,25 @@ pub(super) async fn test(app: &App, access: &Access) -> Result<String> {
 #[derive(Deserialize)]
 struct Row {
     hash: String,
+    infohash_v1: Option<String>,
+    infohash_v2: Option<String>,
     category: String,
     state: String,
     progress: Option<f64>,
     size: i64,
     eta: i64,
     save_path: String,
+}
+
+impl Row {
+    /// A torrent with two hashes that was added by the first one takes the second
+    /// one as its `hash`, once it knows it.
+    fn is_one_of(&self, hashes: &[String]) -> bool {
+        let second = self.infohash_v2.as_deref().and_then(|hash| hash.get(..40));
+        let own = [Some(self.hash.as_str()), self.infohash_v1.as_deref(), second];
+        let known = |own: &str| hashes.iter().any(|hash| hash.eq_ignore_ascii_case(own));
+        own.into_iter().flatten().any(known)
+    }
 }
 
 /// The hashes in an id of ours. Nothing else is accepted: for qBittorrent "all"
@@ -176,35 +192,40 @@ fn hashes_of(id: &str) -> Vec<String> {
     hashes.filter(|hashes| hashes.len() <= 2).unwrap_or_default()
 }
 
-/// The torrents with these hashes, whoever added them.
-async fn find(app: &App, hashes: &[String]) -> Result<Vec<Row>> {
-    let mut found = Vec::new();
-    for some in hashes.chunks(HASHES_IN_A_CALL) {
-        let rows: Vec<Row> = read(app, "torrents/info", &[("hashes", &some.join("|"))]).await?;
-        // It must not matter whether the program understood the question.
-        found.extend(rows.into_iter().filter(|row| is_one_of(some, row)));
+/// Every torrent, or those of a category.
+async fn list(app: &App, category: Option<&str>) -> Result<Vec<Row>> {
+    let mut all: Vec<Row> = Vec::new();
+    while all.len() < MAX_ROWS {
+        let (limit, offset) = (ROWS_IN_A_CALL.to_string(), all.len().to_string());
+        let mut query = vec![("limit", limit.as_str()), ("offset", offset.as_str())];
+        query.extend(category.map(|category| ("category", category)));
+        let rows: Vec<Row> = read(app, "torrents/info", &query).await?;
+        let is_last = rows.len() < ROWS_IN_A_CALL;
+        all.extend(rows);
+        if is_last {
+            // We send it back later on, and "all" is every torrent.
+            all.retain(|row| check_hash(&row.hash).is_some());
+            return Ok(all);
+        }
     }
-    Ok(found)
+    Err(problem(Problem::Failed))
 }
 
-fn is_one_of(hashes: &[String], row: &Row) -> bool {
-    hashes.iter().any(|hash| hash.eq_ignore_ascii_case(&row.hash))
-}
-
-async fn find_ours(app: &App, hashes: &[String]) -> Result<Vec<Row>> {
-    let mut rows = find(app, hashes).await?;
+async fn ours(app: &App) -> Result<Vec<Row>> {
+    let mut rows = list(app, Some(CATEGORY)).await?;
+    // It must not matter whether the program understood the question.
     rows.retain(|row| row.category == CATEGORY);
     Ok(rows)
 }
 
 pub(super) async fn states(app: &App, ids: &[String]) -> Result<Vec<Download>> {
-    let hashes: Vec<_> = ids.iter().map(|id| hashes_of(id)).collect();
-    let rows = find_ours(app, &hashes.concat()).await?;
-    let download = |(id, hashes): (&String, &Vec<String>)| {
-        let row = rows.iter().find(|row| is_one_of(hashes, row));
+    let rows = ours(app).await?;
+    let download = |id: &String| {
+        let hashes = hashes_of(id);
+        let row = rows.iter().find(|row| row.is_one_of(&hashes));
         row.map_or_else(|| Download::gone(id), |row| describe(id, row))
     };
-    Ok(ids.iter().zip(&hashes).map(download).collect())
+    Ok(ids.iter().map(download).collect())
 }
 
 fn describe(id: &str, row: &Row) -> Download {
@@ -234,23 +255,19 @@ fn state(name: &str) -> State {
     }
 }
 
-/// Whether it has this torrent. With another category it belongs to somebody:
-/// adding it again would change it.
-async fn is_ours(app: &App, torrent: &Torrent) -> Result<bool> {
-    let rows = find(app, torrent.hashes()).await?;
-    if rows.iter().any(|row| row.category != CATEGORY) {
-        return Err(problem(Problem::Taken));
-    }
-    Ok(!rows.is_empty())
-}
-
 pub(super) async fn add(app: &App, torrent: &Torrent) -> Result<String> {
     let id = torrent.hashes().join("-");
-    if is_ours(app, torrent).await? {
-        return Ok(id);
+    let all = list(app, None).await?;
+    let mut same = all.iter().filter(|row| row.is_one_of(torrent.hashes())).peekable();
+    if same.peek().is_some() {
+        // With another category it belongs to somebody: adding it again would
+        // change it.
+        let is_ours = same.all(|row| row.category == CATEGORY);
+        return if is_ours { Ok(id) } else { Err(problem(Problem::Taken)) };
     }
     let access = access(app, SERVICE).await?;
-    let fill = |request: RequestBuilder| Ok(request.multipart(form(torrent)?));
+    let folder = own_folder(app, &access, torrent).await?;
+    let fill = |request: RequestBuilder| Ok(request.multipart(form(torrent, &folder)?));
     let answer = ask(app, &access, Method::POST, "torrents/add", fill).await?;
     let refused = matches!(answer.status.as_u16(), 409 | 415) || answer.text() == "Fails.";
     if !refused {
@@ -258,7 +275,7 @@ pub(super) async fn add(app: &App, torrent: &Torrent) -> Result<String> {
     }
     // It answers before the torrent is in its list.
     for look in 0..LOOKS {
-        if is_ours(app, torrent).await? {
+        if ours(app).await?.iter().any(|row| row.is_one_of(torrent.hashes())) {
             return Ok(id);
         }
         // A refusal may only mean that another call added it just before.
@@ -270,10 +287,31 @@ pub(super) async fn add(app: &App, torrent: &Torrent) -> Result<String> {
     Err(problem(Problem::Failed))
 }
 
-fn form(torrent: &Torrent) -> Result<Form> {
+/// Where the files of this torrent go, and no others: two releases may have the
+/// same names, and the usual folder holds what other torrents still give.
+///
+/// It is a path of the machine of qBittorrent. "/" works on every system there.
+async fn own_folder(app: &App, access: &Access, torrent: &Torrent) -> Result<String> {
+    let usual = check(ask(app, access, Method::GET, "app/defaultSavePath", Ok).await?)?;
+    let usual = usual.text();
+    if usual.is_empty() || usual.len() > MAX_FOLDER || usual.contains(char::is_control) {
+        return Err(problem(Problem::OtherProgram));
+    }
+    Ok(format!("{}/{CATEGORY}/{}", usual.trim_end_matches(['/', '\\']), torrent.hash()))
+}
+
+fn is_own_folder(folder: &str, hashes: &[String]) -> bool {
+    let mut parts = folder.trim_end_matches(['/', '\\']).rsplit(['/', '\\']);
+    let last = parts.next().unwrap_or_default();
+    hashes.iter().any(|hash| hash.eq_ignore_ascii_case(last)) && parts.next() == Some(CATEGORY)
+}
+
+fn form(torrent: &Torrent, folder: &str) -> Result<Form> {
     // "paused" is the name of "stopped" before version 5.
     let form = Form::new().text("category", CATEGORY).text("stopped", "false");
-    let form = form.text("paused", "false");
+    let form = form.text("paused", "false").text("savepath", folder.to_owned());
+    // With either of them the settings of the person choose another folder.
+    let form = form.text("autoTMM", "false").text("useDownloadPath", "false");
     Ok(match &torrent.source {
         Source::Magnet(magnet) => form.text("urls", magnet.clone()),
         Source::File(file) => {
@@ -292,8 +330,8 @@ pub(super) async fn files(app: &App, id: &str) -> Result<Vec<File>> {
         size: i64,
         priority: Option<i64>,
     }
-    let rows = find_ours(app, &hashes_of(id)).await?;
-    let row = rows.first().ok_or(problem(Problem::Gone))?;
+    let (rows, hashes) = (ours(app).await?, hashes_of(id));
+    let row = rows.iter().find(|row| row.is_one_of(&hashes)).ok_or(problem(Problem::Gone))?;
     let files: Vec<Raw> = read(app, "torrents/files", &[("hash", &row.hash)]).await?;
     let files = files.into_iter().enumerate();
     // Somebody chose not to download those of priority 0.
@@ -305,15 +343,38 @@ pub(super) async fn files(app: &App, id: &str) -> Result<Vec<File>> {
     Ok(files.map(file).collect())
 }
 
-pub(super) async fn remove(app: &App, id: &str, with_files: bool) -> Result<()> {
+pub(super) async fn remove(app: &App, id: &str, with_files: bool) -> Result<bool> {
+    let hashes = hashes_of(id);
+    let mut rows = ours(app).await?;
+    rows.retain(|row| row.is_one_of(&hashes));
     let access = access(app, SERVICE).await?;
-    let with_files = with_files.to_string();
-    for row in find_ours(app, &hashes_of(id)).await? {
-        let form = [("hashes", &row.hash), ("deleteFiles", &with_files)];
+    for row in &rows {
+        let with_files = with_files && is_alone(app, row, &hashes).await?;
+        let form = [("hashes", row.hash.as_str()), ("deleteFiles", &with_files.to_string())];
         let fill = |request: RequestBuilder| Ok(request.form(&form));
         check(ask(app, &access, Method::POST, "torrents/delete", fill).await?)?;
     }
-    Ok(())
+    Ok(!rows.is_empty())
+}
+
+/// Whether the files of a torrent of ours serve nobody else. Somebody may have
+/// moved it since, or gives the same files to another site.
+async fn is_alone(app: &App, row: &Row, hashes: &[String]) -> Result<bool> {
+    // Some systems do not tell "A" from "a", nor "/" from "\".
+    let path = |folder: &str| {
+        folder.to_lowercase().replace('\\', "/").trim_end_matches('/').to_owned() + "/"
+    };
+    let folder = path(&row.save_path);
+    let is_inside =
+        |other: &Row| other.hash != row.hash && path(&other.save_path).starts_with(&folder);
+    let is_alone =
+        is_own_folder(&row.save_path, hashes) && !list(app, None).await?.iter().any(is_inside);
+    if !is_alone {
+        tracing::warn!(
+            "the files of a removed torrent stay: they are not in a folder of their own"
+        );
+    }
+    Ok(is_alone)
 }
 
 #[cfg(test)]
@@ -329,6 +390,36 @@ mod tests {
             assert!(hashes_of(bad).is_empty(), "{bad}");
         }
         assert!(hashes_of(&format!("{a}-{a}-{a}")).is_empty());
+    }
+
+    #[test]
+    fn a_folder_of_ours_has_the_name_of_its_torrent() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let hashes = [a.clone(), b.clone()];
+        for own in [
+            format!("/downloads/chapiton/{a}"),
+            format!("/downloads/chapiton/{b}/"),
+            format!("C:\\Downloads\\chapiton\\{}\\", a.to_uppercase()),
+            format!("//nas/share/chapiton/{a}"),
+        ] {
+            assert!(is_own_folder(&own, &hashes), "{own}");
+        }
+        for other in [
+            String::new(),
+            "/".to_owned(),
+            "/downloads".to_owned(),
+            "/downloads/chapiton".to_owned(),
+            "/downloads/chapiton/".to_owned(),
+            format!("/downloads/{a}"),
+            format!("/downloads/chapiton/{}", "c".repeat(40)),
+            format!("/downloads/chapiton/{a}/.."),
+            format!("/downloads/chapiton/{a}/Salt"),
+            format!("/downloads/my chapiton/{a}"),
+            a.clone(),
+        ] {
+            assert!(!is_own_folder(&other, &hashes), "{other}");
+        }
+        assert!(!is_own_folder("/downloads/chapiton/", &[]));
     }
 
     #[test]

@@ -18,8 +18,15 @@ const MAX_DEPTH: usize = 50;
 /// How to get the torrent of a release. It may name an account of a tracker:
 /// store it, but never send it to a client.
 #[derive(Clone, Serialize, Deserialize)]
+pub struct Link {
+    /// What the release says. A magnet never tells it by itself.
+    pub private: bool,
+    pub place: Place,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Link {
+pub enum Place {
     Magnet(String),
     /// What Prowlarr asks for to fetch the file itself, without its key.
     Prowlarr {
@@ -31,23 +38,21 @@ pub enum Link {
 
 impl fmt::Debug for Link {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(match self {
-            Self::Magnet(_) => "Magnet(hidden)",
-            Self::Prowlarr { .. } => "Prowlarr(hidden)",
-        })
+        f.write_str("Link(hidden)")
     }
 }
 
 /// A torrent that can be given to a program.
+#[derive(Clone)]
 pub struct Torrent {
     /// One or two numbers of 40 hexadecimal digits: the info hash of version 1,
     /// then the start of the one of version 2. A program knows it by either.
     hashes: Vec<String>,
-    /// The torrent itself says that it is private.
-    pub private: bool,
+    private: bool,
     pub(super) source: Source,
 }
 
+#[derive(Clone)]
 pub(super) enum Source {
     Magnet(String),
     File(Bytes),
@@ -69,9 +74,16 @@ impl Torrent {
         &self.hashes
     }
 
+    /// The release says it, or the torrent itself.
+    pub fn is_private(&self) -> bool {
+        self.private
+    }
+
     /// Writes the magnet again with the parts that are understood: the program
     /// that receives it cannot see another torrent in it than we do.
-    pub fn from_magnet(text: &str) -> Option<Self> {
+    ///
+    /// `private` is what is known of the release: nothing in a magnet tells it.
+    pub fn from_magnet(text: &str, private: bool) -> Option<Self> {
         if text.len() > MAX_MAGNET {
             return None;
         }
@@ -110,11 +122,13 @@ impl Torrent {
         let mut magnet = Url::parse(&format!("magnet:?{}", topics.join("&"))).ok()?;
         magnet.query_pairs_mut().extend_pairs(others);
         let source = Source::Magnet(magnet.into());
-        Some(Self { hashes: hashes(first, second)?, private: false, source })
+        Some(Self { hashes: hashes(first, second)?, private, source })
     }
 
     /// Reads a torrent file. `None` if it is something else.
-    pub fn from_file(file: Vec<u8>) -> Option<Self> {
+    ///
+    /// `private` is what is known of the release. The file may only add to it.
+    pub fn from_file(file: Vec<u8>, private: bool) -> Option<Self> {
         let info = find(&file, b"info")??;
         let version_2 = find(info, b"meta version")? == Some(b"i2e");
         let version_1 = !version_2 || find(info, b"pieces")?.is_some();
@@ -122,7 +136,7 @@ impl Torrent {
         find(info, b"name")??;
         let first = version_1.then(|| hex(&sha1(info)));
         let second = version_2.then(|| hex(&Sha256::digest(info)));
-        let private = find(info, b"private")? == Some(b"i1e");
+        let private = private || find(info, b"private")? == Some(b"i1e");
         Some(Self { hashes: hashes(first, second)?, private, source: Source::File(file.into()) })
     }
 }
@@ -289,19 +303,36 @@ mod tests {
 
     #[test]
     fn a_file_is_known_by_the_bytes_of_its_info() {
-        let torrent = Torrent::from_file(file(V1)).unwrap();
+        let torrent = Torrent::from_file(file(V1), false).unwrap();
         assert_eq!(torrent.hashes(), [hex(&sha1(V1))]);
-        assert!(!torrent.private);
 
         let version_2 = b"d9:file treede12:meta versioni2e4:name4:book7:privatei1ee";
-        let torrent = Torrent::from_file(file(version_2)).unwrap();
+        let torrent = Torrent::from_file(file(version_2), false).unwrap();
         assert_eq!(torrent.hashes(), [&hex(&Sha256::digest(version_2))[..40]]);
-        assert!(torrent.private);
 
         let both = b"d12:meta versioni2e4:name4:book6:pieces0:e";
-        let torrent = Torrent::from_file(file(both)).unwrap();
+        let torrent = Torrent::from_file(file(both), false).unwrap();
         let version_2 = hex(&Sha256::digest(both));
         assert_eq!(torrent.hashes(), [hex(&sha1(both)), version_2[..40].to_owned()]);
+    }
+
+    /// The word of one of them is enough.
+    #[test]
+    fn a_torrent_is_private_if_anybody_says_so() {
+        let private = [&V1[..V1.len() - 1], b"7:privatei1ee"].concat();
+        for (info, release, expected) in [
+            (V1, false, false),
+            (V1, true, true),
+            (&private[..], false, true),
+            (&private[..], true, true),
+        ] {
+            let torrent = Torrent::from_file(file(info), release).unwrap();
+            assert_eq!(torrent.is_private(), expected);
+        }
+        let magnet = format!("magnet:?xt=urn:btih:{HASH}");
+        for private in [false, true] {
+            assert_eq!(Torrent::from_magnet(&magnet, private).unwrap().is_private(), private);
+        }
     }
 
     #[test]
@@ -325,7 +356,7 @@ mod tests {
             twice,
         ] {
             let start = String::from_utf8_lossy(&bad[..bad.len().min(40)]).into_owned();
-            assert!(Torrent::from_file(bad).is_none(), "{start}");
+            assert!(Torrent::from_file(bad, false).is_none(), "{start}");
         }
     }
 
@@ -333,7 +364,7 @@ mod tests {
 
     #[test]
     fn a_magnet_names_one_torrent_only() {
-        let magnet = |text: &str| Torrent::from_magnet(text);
+        let magnet = |text: &str| Torrent::from_magnet(text, false);
         let base_32 = "AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH";
         for text in [
             format!("magnet:?xt=urn:btih:{HASH}"),
@@ -365,7 +396,7 @@ mod tests {
             "magnet:?xt=urn:btih:{HASH}&dn=a%0Ahttp://evil.example/b\nmagnet:?xt=c\
              &tr=udp%3A%2F%2Ft.example%3A80&tr=file%3A%2F%2F%2Fetc%2Fpasswd&x.pe=192.0.2.1%3A80"
         );
-        let Source::Magnet(sent) = Torrent::from_magnet(&text).unwrap().source else {
+        let Source::Magnet(sent) = Torrent::from_magnet(&text, false).unwrap().source else {
             panic!("not a magnet")
         };
         assert!(sent.starts_with(&format!("magnet:?xt=urn:btih:{HASH}&dn=")), "{sent}");
@@ -375,10 +406,11 @@ mod tests {
 
     #[test]
     fn what_may_name_an_account_is_not_printed() {
-        let link = Link::Prowlarr { indexer: 1, link: "passkey".into(), file: "passkey".into() };
-        let magnet = Link::Magnet("magnet:?tr=passkey".into());
-        let torrent = Torrent::from_file(file(V1)).unwrap();
-        let printed = format!("{link:?} {magnet:?} {torrent:?}");
+        let place = Place::Prowlarr { indexer: 1, link: "passkey".into(), file: "passkey".into() };
+        let magnet = Place::Magnet("magnet:?tr=passkey".into());
+        let links = [place, magnet].map(|place| Link { private: true, place });
+        let torrent = Torrent::from_file(file(V1), false).unwrap();
+        let printed = format!("{links:?} {torrent:?}");
         assert!(!printed.contains("passkey") && !printed.contains("t.example"), "{printed}");
     }
 }

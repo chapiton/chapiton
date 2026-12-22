@@ -32,10 +32,10 @@ mod settings;
 pub mod torbox;
 pub mod torrent;
 
-pub use download::{Download, File, Program, State};
+pub use download::{Download, File, PrivateToTorbox, Program, State};
 pub use prowlarr::Release;
 pub use settings::is_set;
-pub use torrent::{Link, Torrent};
+pub use torrent::{Link, Place, Torrent};
 
 /// Of what an administrator sends.
 const MAX_BODY: usize = 16 * 1024;
@@ -114,7 +114,8 @@ pub enum Problem {
     OtherProgram,
     #[error("the plan of the account does not allow it")]
     Plan,
-    /// A limit of calls or of downloads, or a ban after wrong passwords.
+    /// A limit of calls or of downloads, a ban after wrong passwords, or files
+    /// that are not there yet.
     #[error("it asks to wait before the next try")]
     Busy,
     #[error("it failed")]
@@ -124,6 +125,8 @@ pub enum Problem {
     /// Whoever wrote it aims at the private network. See `public.rs`.
     #[error("this release leads to an address that is not public")]
     NotPublic,
+    #[error("this torrent is private, and nobody allowed to send it there")]
+    PrivateTorrent,
     #[error("it already has this torrent, outside of Chapiton")]
     Taken,
     #[error("it does not have this download any more")]
@@ -134,7 +137,10 @@ impl Problem {
     /// Another release may work. With all the others the program is the cause:
     /// the same release may work later.
     pub const fn is_of_the_release(self) -> bool {
-        matches!(self, Self::BadRelease | Self::NotPublic | Self::Taken | Self::Gone)
+        matches!(
+            self,
+            Self::BadRelease | Self::NotPublic | Self::PrivateTorrent | Self::Taken | Self::Gone
+        )
     }
 }
 
@@ -153,7 +159,7 @@ struct Shared {
     catalogue: audible::Catalogue,
     qbittorrent: tokio::sync::Mutex<qbittorrent::Session>,
     torbox: tokio::sync::Mutex<Option<torbox::Login>>,
-    torbox_add: tokio::sync::Mutex<()>,
+    torbox_left: tokio::sync::Mutex<Vec<torbox::Left>>,
 }
 
 /// What nobody chooses, except the tests.

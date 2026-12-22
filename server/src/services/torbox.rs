@@ -32,7 +32,7 @@ use ::torbox::{
     models::{
         CheckCached, ControlQueuedDownload, ControlTorrent, CreateTorrentResponseData,
         DeviceTokenSchema, EditTorrent, GetDownloadListResponseDataInner as Item,
-        GetTorrentResponseData,
+        GetTorrentResponseData as Found,
     },
 };
 use axum::{Json, extract::State as AppState};
@@ -48,7 +48,7 @@ use tokio::{
 };
 
 use super::{
-    Download, File, Problem, Service, State, Torrent,
+    Download, File, PrivateToTorbox, Problem, Service, State, Torrent,
     download::all_apart,
     lost,
     public::{self, MAX_REDIRECTIONS},
@@ -66,11 +66,15 @@ const SERVICE: Service = Service::Torbox;
 const TAG: &str = "chapiton";
 /// They are written in the address, which may not be too long.
 const ITEMS_IN_A_CALL: usize = 100;
+/// Where to look for a torrent that was just sent.
+const NEWEST: usize = 20;
 /// More than this, in seconds, means that nobody knows.
 const NEVER: f64 = 8_640_000.0;
 
-/// Tries for one file without a single new byte.
+/// Tries for one file without `USEFUL` more bytes.
 const TRIES: u32 = 3;
+/// Less than this in three tries, and a file would take for ever.
+const USEFUL: u64 = 256 * 1024;
 /// How long a file goes on after a job was told to stop.
 const TICK: Duration = Duration::from_millis(200);
 /// Written to the disk at once.
@@ -94,7 +98,7 @@ impl From<Refusal> for Error {
         let kind = match (refusal.code.as_str(), refusal.status) {
             ("NO_AUTH" | "BAD_TOKEN" | "AUTH_ERROR", _) => Problem::Refused,
             ("PLAN_RESTRICTED_FEATURE" | "UPGRADE_REQUIRED", _) => Problem::Plan,
-            ("ITEM_NOT_FOUND", _) => Problem::Gone,
+            ("ITEM_NOT_FOUND" | "NOT_OWNER", _) => Problem::Gone,
             ("BOZO_TORRENT" | "TOO_MUCH_DATA" | "DOWNLOAD_TOO_LARGE" | "ITEM_NOT_ALLOWED", _) => {
                 Problem::BadRelease
             }
@@ -167,19 +171,39 @@ impl Api {
         }
     }
 
-    async fn find(&self, id: i64) -> Result<Option<Item>> {
-        let items = self.list(&[id], 1).await?;
-        Ok(items.into_iter().find(|item| item.id == Some(id)))
+    /// A torrent as it is now: a list may be some seconds late.
+    async fn torrent(&self, id: i64, files: bool) -> Result<Found> {
+        let params = GetTorrentParams { id, bypass_cache: Some(true), files: Some(files) };
+        let answer = self.send(get_torrent(&self.config, params)).await?;
+        answer.data.ok_or(problem(Problem::Gone))
     }
 
     /// Only this call says whether the files can be fetched.
-    async fn whole(&self, id: i64, files: bool) -> Result<Option<GetTorrentResponseData>> {
-        let params = GetTorrentParams { id, bypass_cache: Some(true), files: Some(files) };
-        let answer = self.send(get_torrent(&self.config, params)).await?;
-        let ready = |torrent: &GetTorrentResponseData| {
+    async fn whole(&self, id: i64, files: bool) -> Result<Option<Found>> {
+        let ready = |torrent: &Found| {
             torrent.download_present == Some(true) && torrent.download_finished == Some(true)
         };
-        Ok(answer.data.filter(ready))
+        Ok(Some(self.torrent(id, files).await?).filter(ready))
+    }
+
+    async fn delete(&self, id: i64) -> Result<()> {
+        let control_torrent =
+            ControlTorrent { operation: "delete".to_owned(), torrent_id: Some(id), all: None };
+        let params = ControlTorrentParams { control_torrent };
+        match self.send(self::control_torrent(&self.config, params)).await.map_err(Error::from) {
+            Err(Error::Outside(_, Problem::Gone)) => Ok(()),
+            answer => answer.map(|_| ()),
+        }
+    }
+
+    async fn delete_queued(&self, id: i64) -> Result<()> {
+        let control_queued_download = ControlQueuedDownload {
+            operation: "delete".to_owned(),
+            queued_id: Some(id),
+            all: None,
+        };
+        let params = ControlQueuedDownloadsParams { control_queued_download };
+        Ok(self.send(control_queued_downloads(&self.config, params)).await.map(|_| ())?)
     }
 
     async fn link(&self, torrent_id: i64, file_id: i64) -> Result<Url> {
@@ -200,8 +224,8 @@ fn number(id: &str) -> Option<i64> {
     id.parse().ok().filter(|id| *id > 0)
 }
 
-fn is_ours(item: &Item) -> bool {
-    item.tags.iter().flatten().any(|tag| tag.eq_ignore_ascii_case(TAG))
+fn is_ours(torrent: &Found) -> bool {
+    torrent.tags.iter().flatten().any(|tag| tag.eq_ignore_ascii_case(TAG))
 }
 
 /// Gives nothing for the version: there is only one.
@@ -247,66 +271,159 @@ pub async fn ready(app: &App, hashes: &[String]) -> Result<HashSet<String>> {
     Ok(ready)
 }
 
-pub(super) async fn add(app: &App, torrent: &Torrent) -> Result<String> {
+/// The order of their list: the date, then the number.
+type Age = (Option<String>, Option<i64>);
+
+/// What TorBox received from us, and has no tag. Nobody would ever remove it.
+pub(super) enum Left {
+    /// `before` is the newest torrent of the account when we sent this one.
+    Torrent {
+        id: i64,
+        before: Option<Age>,
+    },
+    Queued(i64),
+}
+
+/// TorBox gives the same id for a torrent that the account already has. If it is
+/// not newer than the others, a person added it, and it stays theirs.
+fn is_new(created_at: &Option<String>, id: Option<i64>, before: &Option<Age>) -> bool {
+    before.as_ref().is_none_or(|(date, number)| (created_at, id) > (date, *number))
+}
+
+pub(super) async fn add(app: &App, torrent: &Torrent, private: PrivateToTorbox) -> Result<String> {
+    if torrent.is_private() && private == PrivateToTorbox::Refused {
+        return Err(problem(Problem::PrivateTorrent));
+    }
+    // It goes on if the caller goes away: a torrent has no tag at first.
+    let (app, torrent) = (app.clone(), torrent.clone());
+    let work = tokio::spawn(async move { add_and_tag(&app, &torrent).await });
+    work.await.map_err(|_| Error::Interrupted)?
+}
+
+async fn add_and_tag(app: &App, torrent: &Torrent) -> Result<String> {
     // One at a time: they share a file, and look at the newest torrent.
-    let _alone = app.outside.0.torbox_add.lock().await;
+    let mut left = app.outside.0.torbox_left.lock().await;
     let api = Api::of(app).await?;
-    let newest = api.list(&[], 1).await?.pop();
-    let created = create(app, &api, torrent).await?;
+    take_back(&api, &mut left).await;
+    let before = api.list(&[], 1).await?.pop().map(|item| (item.created_at, item.id));
+    let created = match create(app, &api, torrent).await {
+        // It may have the torrent even so.
+        Err(error @ Error::Outside(_, Problem::NoAnswer | Problem::Failed)) => {
+            find(&api, torrent).await.ok_or(error)
+        }
+        created => created,
+    }?;
     let Some(id) = created.torrent_id else {
         // All the places of the plan are taken. The queue of TorBox changes the
         // id later: we would lose it, so we come back instead.
-        if let Some(queued_id) = created.queued_id {
-            let control_queued_download = ControlQueuedDownload {
-                operation: "delete".to_owned(),
-                queued_id: Some(queued_id),
-                all: None,
-            };
-            let params = ControlQueuedDownloadsParams { control_queued_download };
-            api.send(control_queued_downloads(&api.config, params)).await?;
-        }
+        left.extend(created.queued_id.map(Left::Queued));
+        take_back(&api, &mut left).await;
         return Err(problem(Problem::Busy));
     };
-    // TorBox gives the same id for a torrent that the account already has. If it
-    // is not newer than the others, a person added it, and it stays theirs.
-    let item = api.find(id).await?.ok_or(problem(Problem::Failed))?;
-    // Two torrents of the same second are in the order of their ids.
-    let age = |item: &Item| (item.created_at.clone(), item.id);
-    let is_new = newest.is_none_or(|newest| age(&item) > age(&newest));
-    if is_new && !is_ours(&item) {
-        let edit_torrent = EditTorrent {
-            torrent_id: id,
-            tags: Some(item.tags.into_iter().flatten().chain([TAG.to_owned()]).collect()),
-            name: None,
-            alternative_hashes: None,
-            airlocked: None,
-        };
-        let params = EditTorrentItemParams { edit_torrent };
-        api.send(edit_torrent_item(&api.config, params)).await?;
+    // It still waits to be taken back: nobody may count on it.
+    if left.iter().any(|left| matches!(left, Left::Torrent { id: other, .. } if *other == id)) {
+        return Err(problem(Problem::Failed));
+    }
+    if let Err(error) = tag(&api, id, &before).await {
+        left.push(Left::Torrent { id, before });
+        take_back(&api, &mut left).await;
+        return Err(error);
     }
     Ok(id.to_string())
 }
 
 async fn create(app: &App, api: &Api, torrent: &Torrent) -> Result<CreateTorrentResponseData> {
     let mut params = CreateTorrentParams { allow_zip: Some(false), ..Default::default() };
-    let file = match &torrent.source {
+    let _on_disk = match &torrent.source {
         Source::Magnet(magnet) => {
             params.magnet = Some(magnet.clone());
             None
         }
         // Their function only takes a file of the disk.
         Source::File(content) => {
-            let path = app.data_dir.join("torbox.torrent");
-            fs::write(&path, content).await?;
-            params.file = Some(path.clone());
-            Some(path)
+            let on_disk = OnDisk::write(app.data_dir.join("torbox.torrent"), content).await?;
+            params.file = Some(on_disk.0.clone());
+            Some(on_disk)
         }
     };
-    let answer = api.send(create_torrent(&api.config, params)).await;
-    if let Some(path) = file {
-        fs::remove_file(path).await?;
+    let answer = api.send(create_torrent(&api.config, params)).await?;
+    answer.data.ok_or(problem(Problem::Failed))
+}
+
+/// A torrent file, for as long as this value lives. It may hold what opens the
+/// account of a person on a tracker.
+struct OnDisk(PathBuf);
+
+impl OnDisk {
+    async fn write(path: PathBuf, content: &[u8]) -> Result<Self> {
+        // The server may have been killed before it removed the last one.
+        let _ = fs::remove_file(&path).await;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&path).await?;
+        let on_disk = Self(path);
+        file.write_all(content).await?;
+        file.flush().await?;
+        Ok(on_disk)
     }
-    answer?.data.ok_or(problem(Problem::Failed))
+}
+
+impl Drop for OnDisk {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.0) {
+            tracing::warn!(%error, "a torrent file stays on the disk");
+        }
+    }
+}
+
+/// The torrent that TorBox did not answer for, if it has it.
+async fn find(api: &Api, torrent: &Torrent) -> Option<CreateTorrentResponseData> {
+    let is_it = |item: &Item| {
+        let hash = item.hash.as_deref().unwrap_or_default();
+        torrent.hashes().iter().any(|known| known.eq_ignore_ascii_case(hash))
+    };
+    let item = api.list(&[], NEWEST).await.ok()?.into_iter().find(is_it)?;
+    Some(CreateTorrentResponseData { torrent_id: item.id, ..Default::default() })
+}
+
+/// Makes a new torrent ours.
+async fn tag(api: &Api, id: i64, before: &Option<Age>) -> Result<()> {
+    let torrent = api.torrent(id, false).await?;
+    if is_ours(&torrent) || !is_new(&torrent.created_at, torrent.id, before) {
+        return Ok(());
+    }
+    let edit_torrent = EditTorrent {
+        torrent_id: id,
+        tags: Some(torrent.tags.into_iter().flatten().chain([TAG.to_owned()]).collect()),
+        name: None,
+        alternative_hashes: None,
+        airlocked: None,
+    };
+    let params = EditTorrentItemParams { edit_torrent };
+    api.send(edit_torrent_item(&api.config, params)).await?;
+    Ok(())
+}
+
+/// Removes what has no tag. What cannot be removed now waits for the next time.
+async fn take_back(api: &Api, left: &mut Vec<Left>) {
+    for one in std::mem::take(left) {
+        let result = match &one {
+            Left::Queued(id) => api.delete_queued(*id).await,
+            Left::Torrent { id, before } => match api.torrent(*id, false).await {
+                Ok(torrent) if is_new(&torrent.created_at, torrent.id, before) => {
+                    api.delete(*id).await
+                }
+                Ok(_) | Err(Error::Outside(_, Problem::Gone)) => Ok(()),
+                Err(error) => Err(error),
+            },
+        };
+        if result.is_err() {
+            tracing::warn!("a torrent that nobody uses stays in the account of TorBox for now");
+            left.push(one);
+        }
+    }
 }
 
 pub(super) async fn states(app: &App, ids: &[String]) -> Result<Vec<Download>> {
@@ -381,18 +498,13 @@ pub(super) async fn files(app: &App, id: &str) -> Result<Vec<File>> {
     files.collect::<Option<_>>().ok_or(problem(Problem::Failed))
 }
 
-pub(super) async fn remove(app: &App, id: &str) -> Result<()> {
-    let Some(id) = number(id) else { return Ok(()) };
+pub(super) async fn remove(app: &App, id: &str) -> Result<bool> {
+    let Some(id) = number(id) else { return Ok(false) };
     let api = Api::of(app).await?;
-    if !api.find(id).await?.is_some_and(|item| is_ours(&item)) {
-        return Ok(());
-    }
-    let control_torrent =
-        ControlTorrent { operation: "delete".to_owned(), torrent_id: Some(id), all: None };
-    let params = ControlTorrentParams { control_torrent };
-    match api.send(self::control_torrent(&api.config, params)).await {
-        Err(refusal) if refusal.code != "ITEM_NOT_FOUND" => Err(refusal.into()),
-        _ => Ok(()),
+    match api.torrent(id, false).await {
+        Ok(torrent) if is_ours(&torrent) => api.delete(id).await.map(|()| true),
+        Ok(_) | Err(Error::Outside(_, Problem::Gone)) => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -493,7 +605,7 @@ async fn fetch_file(
         if receive(&address, &mut part, progress).await? {
             link = Some(address);
         }
-        if part.length > longest {
+        if part.length >= longest + USEFUL {
             (longest, tries) = (part.length, 0);
         }
     }
@@ -528,6 +640,9 @@ async fn receive(link: &Url, part: &mut Part, progress: &mut Progress<'_>) -> Re
         part.empty().await?;
         return Ok(false);
     }
+    // Else it may be a page with an error.
+    let says_what_it_is =
+        answer.status() == StatusCode::PARTIAL_CONTENT || answer.content_length().is_some();
     let mut out = BufWriter::with_capacity(PIECE, &mut part.file);
     let end = loop {
         match unless_stopped(stop, answer.chunk()).await {
@@ -539,9 +654,7 @@ async fn receive(link: &Url, part: &mut Part, progress: &mut Progress<'_>) -> Re
                 part.length += piece.len() as u64;
                 progress.tell(part.length).await?;
             }
-            // If it says that this was all, and it is too short, then it is a page
-            // that did not tell its length. The next answer would go on from it.
-            Ok(Ok(None)) => break Ok(part.length == part.size),
+            Ok(Ok(None)) => break Ok(true),
             Ok(Err(error)) => {
                 lost(SERVICE, error);
                 break Ok(true);
@@ -549,10 +662,13 @@ async fn receive(link: &Url, part: &mut Part, progress: &mut Progress<'_>) -> Re
             Err(stopped) => break Err(stopped),
         }
     };
-    // What came before a cut is kept.
     out.flush().await?;
-    if matches!(end, Ok(false) | Err(Error::Outside(..))) {
+    // What came before a cut is kept, and the next answer goes on from it: it must
+    // be the start of the file.
+    let is_the_start = says_what_it_is || part.length == part.size;
+    if !is_the_start || matches!(end, Err(Error::Outside(..))) {
         part.empty().await?;
+        return end.map(|_| false);
     }
     end
 }
