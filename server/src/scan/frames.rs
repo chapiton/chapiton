@@ -38,11 +38,21 @@ struct Frame {
     announce: u64,
 }
 
+impl Frame {
+    /// Whether another frame of this bitrate may start so far from this one.
+    /// Their exact size is not a whole number of bytes: some have one more.
+    fn is_in_line(&self, distance: u64) -> bool {
+        let size = self.samples * self.bitrate;
+        let rest = distance * 8 * self.sample_rate % size;
+        rest.min(size - rest) <= 2 * 8 * self.sample_rate
+    }
+}
+
 type Parse = fn(&[u8; HEADER]) -> Option<Frame>;
 
 /// `None` if there is no sound in it.
 pub fn mp3(file: &File, stop: &Stop) -> Result<Option<Sound>> {
-    let mut stream = Stream::new(file, parse_mp3)?;
+    let mut stream = Stream::new(file, parse_mp3, stop)?;
     let Some((start, first)) = stream.next(0)? else { return Ok(None) };
     let end = stream.end;
     if let Some(samples) = stream.announced(start, first)? {
@@ -52,13 +62,13 @@ pub fn mp3(file: &File, stop: &Stop) -> Result<Option<Sound>> {
         let samples = (end - start) * 8 * first.sample_rate / first.bitrate;
         return Ok(Some(sound(first, samples)));
     }
-    stream.count(start, stop).map(|samples| Some(sound(first, samples)))
+    stream.count(start).map(|samples| Some(sound(first, samples)))
 }
 
 pub fn aac(file: &File, stop: &Stop) -> Result<Option<Sound>> {
-    let mut stream = Stream::new(file, parse_aac)?;
+    let mut stream = Stream::new(file, parse_aac, stop)?;
     let Some((start, first)) = stream.next(0)? else { return Ok(None) };
-    stream.count(start, stop).map(|samples| Some(sound(first, samples)))
+    stream.count(start).map(|samples| Some(sound(first, samples)))
 }
 
 fn sound(frame: Frame, samples: u64) -> Sound {
@@ -74,10 +84,11 @@ struct Stream<'a> {
     at: u64,
     end: u64,
     parse: Parse,
+    stop: &'a Stop,
 }
 
 impl<'a> Stream<'a> {
-    fn new(file: &'a File, parse: Parse) -> io::Result<Self> {
+    fn new(file: &'a File, parse: Parse, stop: &'a Stop) -> io::Result<Self> {
         let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut end = reader.seek(SeekFrom::End(0))?;
         if end > 128 {
@@ -88,7 +99,7 @@ impl<'a> Stream<'a> {
             end -= if &tag == b"TAG" { 128 } else { 0 };
         }
         reader.seek(SeekFrom::Start(0))?;
-        Ok(Self { reader, at: 0, end, parse })
+        Ok(Self { reader, at: 0, end, parse, stop })
     }
 
     /// Reads what there is at this place, up to the size of `bytes`.
@@ -117,7 +128,7 @@ impl<'a> Stream<'a> {
 
     /// Finds the first frame from this place on. Any two bytes may look like
     /// the start of a frame, so another one must follow it.
-    fn next(&mut self, mut at: u64) -> io::Result<Option<(u64, Frame)>> {
+    fn next(&mut self, mut at: u64) -> Result<Option<(u64, Frame)>> {
         while at < self.end {
             let mut head = [0; 10];
             let read = self.read(at, &mut head)?;
@@ -142,11 +153,12 @@ impl<'a> Stream<'a> {
         Ok(None)
     }
 
-    /// The next byte that may start a frame.
-    fn sync(&mut self, at: u64) -> io::Result<u64> {
+    /// The next byte that may start a frame. It may be very far.
+    fn sync(&mut self, at: u64) -> Result<u64> {
         self.reader.seek_relative(at as i64 - self.at as i64)?;
         self.at = at;
         loop {
+            self.stop.check()?;
             let buffer = self.reader.fill_buf()?;
             if buffer.is_empty() {
                 return Ok(self.end);
@@ -188,23 +200,29 @@ impl<'a> Stream<'a> {
         Ok(right.then(|| (frames * first.samples).saturating_sub(extra)))
     }
 
-    /// Whether all the places looked at have the same bitrate.
-    fn is_constant(&mut self, start: u64, first: Frame) -> io::Result<bool> {
-        for place in 0..PLACES {
-            let mut at = start + (self.end - start) / PLACES * place;
+    /// Whether there are only frames of one bitrate, up to the end. In all the
+    /// places looked at they are where such a file has them: a tag or a cover
+    /// between two files that were joined moves all those that follow.
+    fn is_constant(&mut self, start: u64, first: Frame) -> Result<bool> {
+        let size = self.end - start;
+        let places = (0..PLACES).map(|place| size / PLACES * place);
+        for place in places.chain([size - FRAMES as u64 * first.length]) {
+            let mut at = start + place;
             for _ in 0..FRAMES {
-                let Some((found, frame)) = self.next(at)? else { break };
-                // The first frame may be there only to announce the length.
-                if frame.bitrate != first.bitrate && found != start {
+                let Some((found, frame)) = self.next(at)? else { return Ok(false) };
+                if frame.bitrate != first.bitrate || !first.is_in_line(found - start) {
                     return Ok(false);
                 }
                 at = found + frame.length;
+                if at >= self.end {
+                    break;
+                }
             }
         }
         Ok(true)
     }
 
-    fn count(&mut self, start: u64, stop: &Stop) -> Result<u64> {
+    fn count(&mut self, start: u64) -> Result<u64> {
         let (mut at, mut samples, mut frames) = (start, 0, 0_u32);
         loop {
             let frame = match self.frame(at)? {
@@ -221,7 +239,7 @@ impl<'a> Stream<'a> {
             samples += frame.samples;
             frames += 1;
             if frames.is_multiple_of(10_000) {
-                stop.check()?;
+                self.stop.check()?;
             }
         }
     }
@@ -289,4 +307,60 @@ fn parse_aac(header: &[u8; HEADER]) -> Option<Frame> {
         bitrate: 0,
         announce: 0,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+    use crate::Error;
+
+    fn file(content: &[u8]) -> File {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(content).unwrap();
+        file
+    }
+
+    /// Frames of 128 kb/s at 44,100 Hz: 417.96 bytes on average.
+    fn sound(frames: usize) -> Vec<u8> {
+        let mut sound = Vec::new();
+        for frame in 1..=frames {
+            let is_longer = (frame * 144 * 128_000) / 44_100 - sound.len() > 417;
+            sound.extend([0xff, 0xfb, if is_longer { 0x92 } else { 0x90 }, 0xc0]);
+            sound.resize(frame * 144 * 128_000 / 44_100, 0);
+        }
+        sound
+    }
+
+    #[test]
+    fn what_is_between_the_frames_does_not_last() {
+        const PARTS: usize = 4;
+        let part = sound(2000);
+        let real = |frames: usize| (frames * 1152 * 1000 / 44_100) as i64;
+        let tag = [&b"ID3\x03\0\0\0\x12\x2f\x41"[..], &[1; 300_993]].concat();
+        let joined = [&tag[..], &part].concat().repeat(PARTS);
+        let ended = [&part.repeat(PARTS)[..], &[1; 200_000]].concat();
+        for (name, content) in [("joined", joined), ("ended", ended)] {
+            let found = mp3(&file(&content), &Stop::default()).unwrap().unwrap().duration_ms;
+            assert_eq!(found, real(2000 * PARTS), "{name}");
+        }
+        // Without any of that, there is no need to read the whole file.
+        let whole = file(&sound(2000 * PARTS));
+        let stop = Stop::default();
+        let mut stream = Stream::new(&whole, parse_mp3, &stop).unwrap();
+        let (start, first) = stream.next(0).unwrap().unwrap();
+        assert!(stream.is_constant(start, first).unwrap());
+    }
+
+    #[test]
+    fn a_file_without_any_sound_can_be_left() {
+        let empty = file(&[0; 200_000]);
+        assert!(mp3(&empty, &Stop::default()).unwrap().is_none());
+        let stop = Stop::default();
+        stop.now();
+        assert!(matches!(mp3(&empty, &stop), Err(Error::Interrupted)));
+        assert!(matches!(aac(&empty, &stop), Err(Error::Interrupted)));
+    }
 }
