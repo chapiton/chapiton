@@ -7,6 +7,7 @@ mod common;
 use std::{
     collections::HashMap,
     fs, io,
+    net::SocketAddr,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -118,6 +119,10 @@ impl Fake {
         self.seen.lock().unwrap().clone()
     }
 
+    fn socket(&self) -> SocketAddr {
+        self.address.trim_start_matches("http://").parse().unwrap()
+    }
+
     /// How many times it was asked this.
     fn count(&self, path: &str) -> usize {
         self.seen().iter().filter(|seen| seen.path == path).count()
@@ -126,6 +131,16 @@ impl Fake {
 
 /// An address where nothing listens.
 const NOBODY: &str = "http://127.0.0.1:1";
+
+/// No program at all, and never the real ones.
+fn nobody() -> Fixed {
+    Fixed {
+        audible: Some(NOBODY.to_owned()),
+        torbox: NOBODY.to_owned(),
+        strangers: Vec::new(),
+        patience: Duration::from_secs(3),
+    }
+}
 
 /// On an answer that never comes.
 const SILENCE: &str = "x-silence";
@@ -175,13 +190,14 @@ struct Tested {
 impl Tested {
     async fn start(audible: Option<&Fake>, torbox: Option<&Fake>) -> Self {
         let address = |fake: Option<&Fake>| fake.map_or(NOBODY, |fake| &fake.address).to_owned();
-        Self::with(address(audible), address(torbox), Duration::from_secs(3)).await
+        let (audible, torbox) = (Some(address(audible)), address(torbox));
+        Self::with(Fixed { audible, torbox, ..nobody() }).await
     }
 
-    async fn with(audible: String, torbox: String, patience: Duration) -> Self {
+    async fn with(fixed: Fixed) -> Self {
         log();
         let server = Server::start().await;
-        server.app.outside.fix(Fixed { audible: Some(audible), torbox, patience });
+        server.app.outside.fix(fixed);
         Self { server, said: Mutex::default() }
     }
 
@@ -420,7 +436,8 @@ async fn a_program_that_says_nothing_is_not_waited_for() {
     let silent = Fake::start(|_| silence()).await;
     for address in [&silent.address, NOBODY] {
         let patience = Duration::from_millis(50);
-        let tested = Tested::with(address.to_owned(), address.to_owned(), patience).await;
+        let (audible, torbox) = (Some(address.to_owned()), address.to_owned());
+        let tested = Tested::with(Fixed { audible, torbox, patience, ..nobody() }).await;
         for (name, body) in [
             ("audible", json!({})),
             ("prowlarr", json!({ "address": address, "key": KEY })),
@@ -621,8 +638,10 @@ fn indexers(seen: &Seen) -> Response {
     }
 }
 
-async fn with_prowlarr(fake: &Fake) -> Tested {
-    let tested = Tested::start(None, None).await;
+/// `site` plays the site of a stranger.
+async fn with_prowlarr(fake: &Fake, site: Option<&Fake>) -> Tested {
+    let strangers = site.map(Fake::socket).into_iter().collect();
+    let tested = Tested::with(Fixed { strangers, ..nobody() }).await;
     tested.set("prowlarr", json!({ "address": fake.address, "key": KEY })).await;
     tested
 }
@@ -630,7 +649,7 @@ async fn with_prowlarr(fake: &Fake) -> Tested {
 #[tokio::test]
 async fn a_slow_indexer_only_loses_its_own_releases() {
     let fake = Fake::start(indexers).await;
-    let tested = with_prowlarr(&fake).await;
+    let tested = with_prowlarr(&fake, None).await;
     let app = &tested.server.app;
     let search = prowlarr::search(app, " salt\n road ", Duration::from_millis(500));
     let mut found = search.await.unwrap();
@@ -707,7 +726,7 @@ async fn the_key_of_prowlarr_stays_with_prowlarr() {
         }
     })
     .await;
-    let tested = with_prowlarr(&fake).await;
+    let tested = with_prowlarr(&fake, Some(&site)).await;
     let app = &tested.server.app;
     for (indexer, hash) in [(1, INFO_HASH), (2, HASH), (3, INFO_HASH)] {
         let torrent = prowlarr::torrent(app, &link(indexer)).await.unwrap();
@@ -732,6 +751,89 @@ async fn the_key_of_prowlarr_stays_with_prowlarr() {
     assert!(site.count("/again") <= 5, "it does not turn forever");
     let magnet = Link::Magnet("magnet:?hush".to_owned());
     assert_eq!(problem(prowlarr::torrent(app, &magnet).await), Problem::BadRelease);
+    tested.no_secret_came_out();
+}
+
+/// Something of the user that answers to anybody of its network, and the many
+/// ways to write its address.
+async fn router() -> (Fake, Vec<String>) {
+    let router = Fake::start(|_| torrent_file(INFO).into_response()).await;
+    let port = router.socket().port();
+    let hosts = [
+        "127.0.0.1",
+        "localhost",
+        "2130706433",
+        "0x7f.1",
+        "127.0.0.1.",
+        "[::ffff:127.0.0.1]",
+        "[::ffff:7f00:1]",
+        "0.0.0.0",
+        "[::1]",
+        "[::]",
+        "me:hush@127.0.0.1",
+    ];
+    let places = hosts.map(|host| format!("http://{host}:{port}/file?hush")).to_vec();
+    (router, places)
+}
+
+/// Whoever writes a release chooses where its link leads.
+#[tokio::test]
+async fn a_release_never_leads_into_the_private_network() {
+    let (router, places) = router().await;
+    let to = |place: &str| (StatusCode::FOUND, [("location", place.to_owned())]).into_response();
+    // The site of a stranger, which is public, sends further.
+    let first = places[0].clone();
+    let site = Fake::start(move |_| to(&first)).await;
+    let mut targets = places.clone();
+    targets.push(site.address.clone());
+    let fake = Fake::start(move |seen| match seen.path.trim_matches('/').split_once('/') {
+        Some((number, "download")) => match targets.get(number.parse::<usize>().unwrap()) {
+            Some(place) => to(place),
+            None => to("/file"),
+        },
+        _ => torrent_file(INFO).into_response(),
+    })
+    .await;
+    let tested = with_prowlarr(&fake, Some(&site)).await;
+    let app = &tested.server.app;
+    for number in 0..=places.len() {
+        let result = prowlarr::torrent(app, &link(number as i64)).await;
+        tested.note(&result);
+        let text = result.as_ref().unwrap_err().to_string();
+        assert_eq!(text, "Prowlarr: this release leads to an address that is not public");
+        assert_eq!(problem(result), Problem::NotPublic, "{:?}", places.get(number));
+        assert!(Problem::NotPublic.is_of_the_release());
+    }
+    assert_eq!((router.seen().len(), site.seen().len()), (0, 1));
+
+    // The address that an administrator typed may be private, and send to itself.
+    let torrent = prowlarr::torrent(app, &link(99)).await.unwrap();
+    assert_eq!(torrent.hash(), INFO_HASH);
+    let last = fake.seen().pop().unwrap();
+    assert_eq!((last.path.as_str(), last.header("x-api-key")), ("/file", ""));
+    tested.no_secret_came_out();
+}
+
+#[tokio::test]
+async fn a_link_of_torbox_never_leads_into_the_private_network() {
+    let (router, places) = router().await;
+    let first = places[0].clone();
+    let site =
+        Fake::start(move |_| (StatusCode::FOUND, [("location", first.clone())]).into_response())
+            .await;
+    let (tested, _fake, state) = with_files(vec![], Some(&site)).await;
+    let (folder, task) = (folder(), task(&Stop::default()));
+    let files = [File { id: 3, path: "1.mp3".to_owned(), size: 9 }];
+    for place in places.into_iter().chain([site.address.clone()]) {
+        state.lock().unwrap().site = place.clone();
+        let result = torbox::fetch(&tested.server.app, "9", &files, folder.path(), &task).await;
+        tested.note(&result);
+        assert_eq!(problem(result), Problem::NotPublic, "{place}");
+    }
+    assert_eq!((router.seen().len(), site.seen().len()), (0, 1));
+    state.lock().unwrap().site = "file:///etc/passwd".to_owned();
+    let result = torbox::fetch(&tested.server.app, "9", &files, folder.path(), &task).await;
+    assert_eq!(problem(result), Problem::BadRelease);
     tested.no_secret_came_out();
 }
 
@@ -1115,10 +1217,19 @@ fn torbox_program(state: &Shared<Torbox>, seen: &Seen) -> Response {
 }
 
 async fn with_torbox(items: Vec<Value>) -> (Tested, Fake, Shared<Torbox>) {
-    let state = Arc::new(Mutex::new(Torbox { items, ..Default::default() }));
+    with_files(items, None).await
+}
+
+/// `site` plays the one where TorBox puts the files.
+async fn with_files(items: Vec<Value>, site: Option<&Fake>) -> (Tested, Fake, Shared<Torbox>) {
+    let address = site.map(|site| site.address.clone()).unwrap_or_default();
+    let state = Torbox { items, site: address, ..Default::default() };
+    let state = Arc::new(Mutex::new(state));
     let shared = Arc::clone(&state);
     let fake = Fake::start(move |seen| torbox_program(&shared, seen)).await;
-    let tested = Tested::start(None, Some(&fake)).await;
+    let strangers = site.map(Fake::socket).into_iter().collect();
+    let torbox = fake.address.clone();
+    let tested = Tested::with(Fixed { torbox, strangers, ..nobody() }).await;
     tested.set("torbox", json!({ "key": TORBOX_KEY })).await;
     (tested, fake, state)
 }
@@ -1271,10 +1382,7 @@ fn start(seen: &Seen) -> usize {
 
 /// As a good server answers.
 fn give(seen: &Seen, content: &[u8]) -> Response {
-    give_range(start(seen), content)
-}
-
-fn give_range(start: usize, content: &[u8]) -> Response {
+    let start = start(seen);
     if start == 0 {
         return content.to_vec().into_response();
     }
@@ -1326,8 +1434,7 @@ impl Fetching {
             current.1(current.0, seen)
         })
         .await;
-        let (tested, _, torbox) = with_torbox(vec![]).await;
-        torbox.lock().unwrap().site = site.address.clone();
+        let (tested, _, torbox) = with_files(vec![], Some(&site)).await;
         Self { tested, torbox, site, answers }
     }
 
@@ -1408,7 +1515,11 @@ async fn only_the_announced_file_is_kept() {
         // It gives another part than the one that was asked.
         |asked, seen| match asked {
             1 => broken(&book()[..300_000], Some(700_000), false),
-            2 => give_range(100_000, &book()),
+            2 => {
+                let headers = [("content-range", "bytes 100000-699999/700000")];
+                let body = book()[..700_000 - start(seen)].to_vec();
+                (StatusCode::PARTIAL_CONTENT, headers, body).into_response()
+            }
             _ => give(seen, &book()),
         },
         // An error that says that all is well.
@@ -1458,8 +1569,7 @@ async fn a_file_stops_with_its_job() {
         _ => give(seen, &book()),
     })
     .await;
-    let (tested, _fake, state) = with_torbox(vec![]).await;
-    state.lock().unwrap().site = site.address.clone();
+    let (tested, _fake, _) = with_files(vec![], Some(&site)).await;
     let (folder, stop) = (folder(), Stop::default());
     let files = [File { id: 3, path: "Salt/CD 1/01.mp3".to_owned(), size: 700_000 }];
     let app = &tested.server.app;
@@ -1489,8 +1599,7 @@ async fn a_file_stops_with_its_job() {
 #[tokio::test]
 async fn a_fetched_file_never_leaves_its_folder() {
     let site = Fake::start(|_| "abc".into_response()).await;
-    let (tested, fake, state) = with_torbox(vec![]).await;
-    state.lock().unwrap().site = site.address.clone();
+    let (tested, fake, _) = with_files(vec![], Some(&site)).await;
     let app = &tested.server.app;
     let (outer, task) = (folder(), task(&Stop::default()));
     let inner = outer.path().join("a/b");

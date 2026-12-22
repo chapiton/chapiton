@@ -37,8 +37,8 @@ use ::torbox::{
 };
 use axum::{Json, extract::State as AppState};
 use reqwest::{
-    Client, Response, StatusCode, Url,
-    header::{CONTENT_RANGE, LOCATION, RANGE},
+    Response, StatusCode, Url,
+    header::{CONTENT_RANGE, RANGE},
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -51,6 +51,7 @@ use super::{
     Download, File, Problem, Service, State, Torrent,
     download::all_apart,
     lost,
+    public::{self, MAX_REDIRECTIONS},
     settings::{Access, Secret, access, save_key},
     short,
     torrent::{Source, check_hash},
@@ -70,7 +71,6 @@ const NEVER: f64 = 8_640_000.0;
 
 /// Tries for one file without a single new byte.
 const TRIES: u32 = 3;
-const MAX_REDIRECTIONS: usize = 5;
 /// How long a file goes on after a job was told to stop.
 const TICK: Duration = Duration::from_millis(200);
 /// Written to the disk at once.
@@ -114,25 +114,23 @@ impl From<Refusal> for Error {
 struct Api {
     /// It holds the key: never print it.
     config: Configuration,
-    client: Client,
     patience: Duration,
 }
 
 impl Api {
     fn new(app: &App, key: Option<&Secret>) -> Result<Self> {
         let fixed = app.outside.fixed();
-        let client = app.outside.client()?;
         // Their own client would be a second one, with its own certificates.
         let config = Configuration {
             base_path: fixed.torbox.clone(),
             user_agent: None,
-            client: client.clone().into(),
+            client: app.outside.client()?.into(),
             basic_auth: None,
             oauth_access_token: None,
             bearer_access_token: key.map(|key| key.reveal().to_owned()),
             api_key: None,
         };
-        Ok(Self { config, client, patience: fixed.patience })
+        Ok(Self { config, patience: fixed.patience })
     }
 
     async fn of(app: &App) -> Result<Self> {
@@ -250,6 +248,8 @@ pub async fn ready(app: &App, hashes: &[String]) -> Result<HashSet<String>> {
 }
 
 pub(super) async fn add(app: &App, torrent: &Torrent) -> Result<String> {
+    // One at a time: they share a file, and look at the newest torrent.
+    let _alone = app.outside.0.torbox_add.lock().await;
     let api = Api::of(app).await?;
     let newest = api.list(&[], 1).await?.pop();
     let created = create(app, &api, torrent).await?;
@@ -295,7 +295,7 @@ async fn create(app: &App, api: &Api, torrent: &Torrent) -> Result<CreateTorrent
         }
         // Their function only takes a file of the disk.
         Source::File(content) => {
-            let path = app.data_dir.join(format!("{}.torrent", torrent.hash()));
+            let path = app.data_dir.join("torbox.torrent");
             fs::write(&path, content).await?;
             params.file = Some(path.clone());
             Some(path)
@@ -489,7 +489,7 @@ async fn fetch_file(
             None => unless_stopped(stop, api.link(torrent, file.id)).await??,
         };
         // A link works for some hours, then a new one is needed.
-        if receive(api, &address, &mut part, progress).await? {
+        if receive(&address, &mut part, progress).await? {
             link = Some(address);
         }
         if part.length > longest {
@@ -502,15 +502,14 @@ async fn fetch_file(
 
 /// Adds to a file what comes from a link, until the end or a cut: its length
 /// tells which one. Gives `false` if the link is of no use any more.
-async fn receive(
-    api: &Api,
-    link: &Url,
-    part: &mut Part,
-    progress: &mut Progress<'_>,
-) -> Result<bool> {
+async fn receive(link: &Url, part: &mut Part, progress: &mut Progress<'_>) -> Result<bool> {
     let stop = &progress.task.stop;
-    let answer = unless_stopped(stop, open(&api.client, link, part.length)).await?;
-    let Ok(mut answer) = answer else { return Ok(true) };
+    let answer = unless_stopped(stop, open(progress.app, link, part.length)).await?;
+    let mut answer = match answer {
+        Ok(answer) => answer,
+        Err(Error::Outside(_, why)) if why.is_of_the_release() => return Err(problem(why)),
+        Err(_) => return Ok(true),
+    };
     match answer.status() {
         StatusCode::OK => part.empty().await?,
         StatusCode::PARTIAL_CONTENT => {}
@@ -556,10 +555,10 @@ async fn receive(
 }
 
 /// Asks for a file from this byte on. The key does not go there.
-async fn open(client: &Client, link: &Url, start: u64) -> Result<Response> {
+async fn open(app: &App, link: &Url, start: u64) -> Result<Response> {
     let mut link = link.clone();
     for _ in 0..=MAX_REDIRECTIONS {
-        let mut request = client.get(link.clone());
+        let mut request = public::ask(app, SERVICE, &link, None)?;
         if start > 0 {
             request = request.header(RANGE, format!("bytes={start}-"));
         }
@@ -567,8 +566,7 @@ async fn open(client: &Client, link: &Url, start: u64) -> Result<Response> {
         if !answer.status().is_redirection() {
             return Ok(answer);
         }
-        let next = answer.headers().get(LOCATION).and_then(|next| next.to_str().ok());
-        let next = next.and_then(|next| link.join(next).ok());
+        let next = public::next(answer.headers()).and_then(|next| link.join(next).ok());
         link = next.ok_or(problem(Problem::Failed))?;
     }
     Err(problem(Problem::Failed))

@@ -3,16 +3,14 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::{Json, extract::State};
-use reqwest::{
-    RequestBuilder, StatusCode, Url,
-    header::{HeaderValue, LOCATION},
-};
+use reqwest::{RequestBuilder, StatusCode, Url, header::HeaderValue};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use tokio::{sync::Semaphore, task::JoinSet};
 
 use super::{
     Answer, Link, Problem, Service, Torrent, call,
+    public::{self, MAX_REDIRECTIONS},
     settings::{Access, access, numbers},
     short,
     torrent::{check_hash, hex},
@@ -35,7 +33,6 @@ const MAX_RELEASES: usize = 200;
 const MAX_QUERY: usize = 200;
 const MAX_TITLE: usize = 500;
 const MAX_LINK: usize = 16 * 1024;
-const MAX_REDIRECTIONS: usize = 5;
 
 /// Something that can be downloaded. The way to get it is not sent to clients.
 #[derive(Debug, Clone, Serialize)]
@@ -267,6 +264,8 @@ pub async fn torrent(app: &App, link: &Link) -> Result<Torrent> {
         Link::Prowlarr { indexer, link, file } => (indexer, link, file),
     };
     let access = access(app, SERVICE).await?;
+    let home = Url::parse(&access.address).map_err(|_| BAD)?;
+    let mut here = home.clone();
     let mut request = request(app, &access, &format!("{indexer}/download"))?
         .query(&[("link", link), ("file", file)]);
     for _ in 0..=MAX_REDIRECTIONS {
@@ -279,13 +278,12 @@ pub async fn torrent(app: &App, link: &Link) -> Result<Torrent> {
             return Torrent::from_file(answer.body).ok_or(BAD);
         }
         // Prowlarr sends to a magnet, or to the site itself for some indexers.
-        // The key does not go there.
-        let next = answer.headers.get(LOCATION).and_then(|next| next.to_str().ok()).ok_or(BAD)?;
+        let next = public::next(&answer.headers).ok_or(BAD)?;
         if next.starts_with("magnet:") {
             return Torrent::from_magnet(next).ok_or(BAD);
         }
-        let next = Url::parse(next).ok().filter(|url| matches!(url.scheme(), "http" | "https"));
-        request = app.outside.client()?.get(next.ok_or(BAD)?);
+        here = here.join(next).map_err(|_| BAD)?;
+        request = public::ask(app, SERVICE, &here, Some(&home))?;
     }
     Err(BAD)
 }

@@ -65,6 +65,37 @@ library, and that a small home machine does not notice.
 - The positions of the books have room between them. Adding or moving a book writes one of them. The whole list is
   numbered again only after about twenty moves to the same place.
 
+## Other programs
+
+`services/` has one file for each program that the server talks to, and one shared HTTP client. These types are all that
+the rest of the server needs from it:
+
+- `Release`: something that can be downloaded, found by `prowlarr::search`. Its `key` names it from one search to the
+  next. Its `link` may name an account of a tracker: store it, never send it to a client.
+- `Torrent`: what `prowlarr::torrent` makes of a link, with its info hash. `private` is what the torrent says of itself.
+- `Program`: qBittorrent or TorBox. `add` gives an id, then `states`, `files` and `remove` take it. No trait: there are
+  two of them.
+- `Download`: where one is. `State` is `waiting`, `running`, `done`, `stuck`, `failed` or `gone`.
+- `Problem`: why a program did not do what was asked. `is_of_the_release` tells a bad release from a program that is
+  away for a while: only the first one is worth another release.
+
+What must stay true:
+
+- **A secret never comes out**: not in an answer, a log, an error or a `Debug` output. Addresses are secrets too: many
+  hold a key. A stored key goes to the address it was typed for, and nowhere else: the client follows no redirection by
+  itself.
+- **Only what Chapiton added is changed.** In qBittorrent it has the category `chapiton`, in TorBox the tag `chapiton`.
+  Both are checked again on our side before each removal. A torrent that qBittorrent already has elsewhere is not added.
+- **An address that a stranger wrote only leads to the Internet**: a redirection, or a link in an answer. `public::ask`
+  is the only way to follow one. It checks numbers itself, and names at the moment of the connection, for each hop. Only
+  the address that an administrator typed may be private.
+- **A path from outside is checked** by `Program::files`, and again before a file is written.
+- After a wrong password nothing tries it again by itself: qBittorrent would ban the server.
+- Each indexer is asked apart, because Prowlarr answers once the slowest one has.
+- A file of TorBox grows as `.chapiton-{id}` in its folder, and gets its name once it is whole. Another call goes on
+  from there.
+- The tests never call the real programs: `app.outside.fix` says where theirs are.
+
 ## Rules for what comes next
 
 - **Scan.** Compare path, size and date first. Open a file only if one of them changed. Inodes may help to recognise a
@@ -76,7 +107,6 @@ library, and that a small home machine does not notice.
 - **Requests and library share the database.** Whether a book is already there is one query, made before any search.
 - **Moving in from Audiobookshelf.** One module reads the answers of a running server and writes people and positions
   here. There is no API compatible with its apps.
-- **Other programs.** `services/` has one file for each program that the server talks to, and one shared HTTP client.
 
 ## Why Rust and Svelte
 

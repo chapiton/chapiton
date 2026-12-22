@@ -6,6 +6,7 @@
 
 use std::{
     fmt,
+    net::SocketAddr,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -15,7 +16,9 @@ use axum::{
     extract::DefaultBodyLimit,
     routing::{get, post, put},
 };
-use reqwest::{Client, RequestBuilder, StatusCode, header::HeaderMap, redirect::Policy};
+use reqwest::{
+    Client, ClientBuilder, RequestBuilder, StatusCode, header::HeaderMap, redirect::Policy,
+};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{Error, Result, app::App};
@@ -23,6 +26,7 @@ use crate::{Error, Result, app::App};
 pub mod audible;
 pub mod download;
 pub mod prowlarr;
+mod public;
 mod qbittorrent;
 mod settings;
 pub mod torbox;
@@ -117,6 +121,9 @@ pub enum Problem {
     Failed,
     #[error("this release is damaged, refused or gone")]
     BadRelease,
+    /// Whoever wrote it aims at the private network. See `public.rs`.
+    #[error("this release leads to an address that is not public")]
+    NotPublic,
     #[error("it already has this torrent, outside of Chapiton")]
     Taken,
     #[error("it does not have this download any more")]
@@ -127,7 +134,7 @@ impl Problem {
     /// Another release may work. With all the others the program is the cause:
     /// the same release may work later.
     pub const fn is_of_the_release(self) -> bool {
-        matches!(self, Self::BadRelease | Self::Taken | Self::Gone)
+        matches!(self, Self::BadRelease | Self::NotPublic | Self::Taken | Self::Gone)
     }
 }
 
@@ -140,10 +147,13 @@ pub struct Outside(Arc<Shared>);
 struct Shared {
     /// Made at the first call: many servers never talk to anybody.
     client: OnceLock<Client>,
+    /// The same for the addresses that strangers write.
+    public: OnceLock<Client>,
     fixed: OnceLock<Fixed>,
     catalogue: audible::Catalogue,
     qbittorrent: tokio::sync::Mutex<qbittorrent::Session>,
     torbox: tokio::sync::Mutex<Option<torbox::Login>>,
+    torbox_add: tokio::sync::Mutex<()>,
 }
 
 /// What nobody chooses, except the tests.
@@ -152,6 +162,9 @@ pub struct Fixed {
     /// Instead of the address of the region.
     pub audible: Option<String>,
     pub torbox: String,
+    /// The servers that play the sites of strangers. They are on this machine,
+    /// where a link of a stranger may never lead.
+    pub strangers: Vec<SocketAddr>,
     /// For one call. A search and a file have limits of their own.
     pub patience: Duration,
 }
@@ -161,6 +174,7 @@ impl Default for Fixed {
         Self {
             audible: None,
             torbox: ::torbox::client::DEFAULT_BASE_URL.to_owned(),
+            strangers: Vec::new(),
             patience: Duration::from_secs(30),
         }
     }
@@ -170,17 +184,14 @@ impl Outside {
     /// It follows no redirection: a key in a header would go along, to a server
     /// that nobody chose.
     pub fn client(&self) -> Result<Client> {
-        if let Some(client) = self.0.client.get() {
-            return Ok(client.clone());
-        }
-        let client = Client::builder()
-            .user_agent("Chapiton")
-            .redirect(Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            // Between two pieces of an answer, so that a long file may take hours.
-            .read_timeout(Duration::from_secs(60))
-            .build()?;
-        Ok(self.0.client.get_or_init(|| client).clone())
+        once(&self.0.client, |client| client)
+    }
+
+    /// It only connects to public addresses. `public::ask` uses it, after it has
+    /// checked those that are written as numbers.
+    fn public_client(&self) -> Result<Client> {
+        // A proxy would look up the names in our place.
+        once(&self.0.public, |client| client.no_proxy().dns_resolver(public::PublicNames))
     }
 
     /// For the tests, before the first call: where their own servers are.
@@ -191,6 +202,23 @@ impl Outside {
     fn fixed(&self) -> &Fixed {
         self.0.fixed.get_or_init(Fixed::default)
     }
+}
+
+fn once(
+    place: &OnceLock<Client>,
+    change: impl FnOnce(ClientBuilder) -> ClientBuilder,
+) -> Result<Client> {
+    if let Some(client) = place.get() {
+        return Ok(client.clone());
+    }
+    let client = Client::builder()
+        .user_agent("Chapiton")
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        // Between two pieces of an answer, so that a long file may take hours.
+        .read_timeout(Duration::from_secs(60));
+    let client = change(client).build()?;
+    Ok(place.get_or_init(|| client).clone())
 }
 
 struct Answer {
@@ -229,8 +257,9 @@ async fn call(service: Service, request: RequestBuilder, limit: Duration) -> Res
 
 /// The address may hold a key, so it is taken off before the log.
 fn lost(service: Service, error: reqwest::Error) -> Error {
-    tracing::warn!(%service, error = %error.without_url(), "no answer");
-    Error::Outside(service, Problem::NoAnswer)
+    let problem = if public::is_refusal(&error) { Problem::NotPublic } else { Problem::NoAnswer };
+    tracing::warn!(%service, ?problem, error = %error.without_url(), "no answer");
+    Error::Outside(service, problem)
 }
 
 /// A text of a stranger, in one line and not longer than this.
