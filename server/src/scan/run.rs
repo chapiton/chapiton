@@ -22,6 +22,7 @@ use super::{
     cover::{self, Cover},
     store::{self, Known, Place},
     walk::{self, Book, MAX_WATCHED, Walk},
+    watch,
 };
 use crate::{
     Result,
@@ -252,6 +253,7 @@ struct Scan<'a> {
     before: Memory,
     broken: HashMap<String, i64>,
     /// Those to watch.
+    roots: Vec<PathBuf>,
     shelves: Vec<PathBuf>,
     leaves: Vec<PathBuf>,
     outcome: Outcome,
@@ -278,6 +280,7 @@ impl<'a> Scan<'a> {
             seen: HashSet::new(),
             before,
             broken: HashMap::new(),
+            roots: Vec::new(),
             shelves: Vec::new(),
             leaves: Vec::new(),
             outcome: Outcome::default(),
@@ -287,6 +290,7 @@ impl<'a> Scan<'a> {
     fn enter(&mut self, folder: i64, path: &str) {
         self.folder = folder;
         self.root = Path::new(path).into();
+        self.roots.push(path.into());
     }
 
     fn problem(&mut self, path: &str, reason: Reason) {
@@ -335,7 +339,6 @@ impl<'a> Scan<'a> {
             on_a_thread(self.stop, move || Ok(Walk::new(&root, &start, &data_dir)?)).await
         else {
             self.problem("", Reason::FolderUnreadable);
-            self.shelves.push(self.root.to_path_buf());
             return Ok(None);
         };
         if walk.is_empty {
@@ -346,7 +349,6 @@ impl<'a> Scan<'a> {
                 self.app.db.read(move |c| Ok(c.query_row(sql, [folder], |row| row.get(0))?));
             if had_books.await? {
                 self.problem("", Reason::FolderEmpty);
-                self.shelves.push(self.root.to_path_buf());
                 return Ok(None);
             }
         }
@@ -365,16 +367,22 @@ impl<'a> Scan<'a> {
                 Ok(statement.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
             })
             .await?;
-        let has_all_shelves = self.shelves.len() <= MAX_WATCHED;
-        let folders = take(&mut self.shelves).into_iter().chain(take(&mut self.leaves));
-        let folders: HashSet<_> = folders.take(MAX_WATCHED).collect();
+        let mut folders = take(&mut self.roots);
+        let mut is_whole = true;
+        if !watch::RECURSIVE {
+            is_whole = folders.len() + self.shelves.len() <= MAX_WATCHED;
+            folders.append(&mut self.shelves);
+            folders.append(&mut self.leaves);
+            folders.truncate(MAX_WATCHED);
+        }
+        let folders = folders.into_iter().collect();
         let (watch, library) = (Arc::clone(&self.app.watch), self.library);
         let has_new = on_a_thread(self.stop, move || {
             watch.keep(&libraries);
             Ok(watch.follow(library, folders))
         })
         .await?;
-        if has_new.is_none() || !has_all_shelves {
+        if has_new.is_none() || !is_whole {
             self.problem("", Reason::NotWatched);
         }
         Ok(has_new.unwrap_or_default())

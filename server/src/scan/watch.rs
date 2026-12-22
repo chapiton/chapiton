@@ -4,6 +4,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    fs,
     mem::replace,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -19,6 +20,10 @@ use tokio::runtime::Handle;
 use super::{QUIET, queue, walk};
 use crate::{Error, app::App, db::Db, jobs::Jobs};
 
+/// Linux watches one folder at a time, so the scan says which ones matter. The
+/// others watch all that is below a folder at once, and macOS would open several
+/// files for each one that it is given.
+pub const RECURSIVE: bool = !cfg!(target_os = "linux");
 /// One copy makes a thousand events.
 const PAUSE: Duration = Duration::from_secs(1);
 /// When the system lost count of what changed, and where.
@@ -61,6 +66,8 @@ impl Watch {
             // Not the whole of `app`, which holds this watcher.
             db: app.db.clone(),
             jobs: app.jobs.clone(),
+            data_dir: fs::canonicalize(&app.data_dir)
+                .unwrap_or_else(|_| app.data_dir.to_path_buf()),
             runtime: Handle::current(),
             libraries: Arc::default(),
         };
@@ -78,15 +85,20 @@ impl Watch {
     /// Watches these folders for a library, and no other one. Tells whether
     /// some are new: something may have changed there since they were read.
     /// `None` if the system refuses.
-    pub fn follow(&self, library: i64, folders: HashSet<PathBuf>) -> Option<bool> {
+    pub fn follow(&self, library: i64, mut folders: HashSet<PathBuf>) -> Option<bool> {
+        if RECURSIVE {
+            // To know the data folder, which may be below, by its real path.
+            let real = |path: PathBuf| fs::canonicalize(&path).unwrap_or(path);
+            folders = folders.into_iter().map(real).collect();
+        }
         let mut state = self.state();
         if state.watcher.is_none() {
             return (!state.is_refused).then_some(false);
         }
         let before = state.folders.remove(&library).unwrap_or_default();
         let has_new = !folders.is_subset(&before);
-        let config = WatchPathConfig::new(RecursiveMode::NonRecursive)
-            .with_user_data(library.unsigned_abs());
+        let mode = if RECURSIVE { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
+        let config = WatchPathConfig::new(mode).with_user_data(library.unsigned_abs());
         let gone = before.difference(&folders).cloned().map(PathOp::Unwatch);
         // Also those that are watched already: a folder that was removed and
         // made again is another one for the system.
@@ -128,6 +140,8 @@ impl Watch {
 struct Changes {
     db: Db,
     jobs: Jobs,
+    /// The server writes there all the time, and it may be in a library.
+    data_dir: PathBuf,
     runtime: Handle,
     /// Those that changed a moment ago.
     libraries: Arc<Mutex<HashSet<u64>>>,
@@ -139,7 +153,8 @@ impl Changes {
             Ok(event) if event.need_rescan() => ALL,
             Ok(event) => {
                 let is_ignored = |path: &PathBuf| {
-                    path.file_name().is_some_and(|name| walk::is_ignored(&name.to_string_lossy()))
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    walk::is_ignored(&name) || path.starts_with(&self.data_dir)
                 };
                 if !event.paths.is_empty() && event.paths.iter().all(is_ignored) {
                     return;
@@ -172,6 +187,7 @@ impl Changes {
 mod tests {
     use std::path::Path;
 
+    use notify::event::{CreateKind, EventKind, Flag};
     use serde_json::{Value, json};
     use tempfile::TempDir;
 
@@ -213,6 +229,34 @@ mod tests {
         fn kind() -> notify::WatcherKind {
             notify::WatcherKind::NullWatcher
         }
+    }
+
+    #[tokio::test]
+    async fn only_what_people_change_counts() {
+        let data = TempDir::new().unwrap();
+        let changes = Changes {
+            db: Db::open(&data.path().join("test.db")).unwrap().0,
+            jobs: Jobs::default(),
+            data_dir: "/books/chapiton".into(),
+            runtime: Handle::current(),
+            libraries: Arc::default(),
+        };
+        let after = |event: Event| {
+            changes.hear(Ok(event));
+            std::mem::take(&mut *changes.libraries.lock().unwrap())
+        };
+        let created = |path: &str| {
+            Event::new(EventKind::Create(CreateKind::File)).add_path(path.into()).set_user_data(7)
+        };
+        for path in ["/books/.hidden", "/books/a/1.mp3.part", "/books/chapiton/chapiton.db-wal"] {
+            assert_eq!(after(created(path)), HashSet::new(), "{path}");
+        }
+        for path in ["/books/a", "/books/a/1.mp3", "/books/chapiton 2/1.mp3"] {
+            assert_eq!(after(created(path)), HashSet::from([7]), "{path}");
+        }
+        // The system lost count: it may be anywhere.
+        let lost = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        assert_eq!(after(lost), HashSet::from([ALL]));
     }
 
     fn folders(names: &[&str]) -> HashSet<PathBuf> {

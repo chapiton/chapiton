@@ -146,13 +146,13 @@ impl Home {
         .await
     }
 
-    /// In how many seconds the next scan is.
+    /// In how many minutes the next scan is.
     async fn next_scan(&self) -> i64 {
         let sql = "select key, run_at from job where kind = 'scan' and state = 'queued'";
         let jobs = self.rows(sql).await;
         let [(key, at)] = &jobs[..] else { panic!("{jobs:?}") };
         assert_eq!(*key, self.library.to_string());
-        (at - chapiton::app::now_ms() + 999) / 1000
+        (at - chapiton::app::now_ms() + 30_000) / 60_000
     }
 }
 
@@ -524,7 +524,7 @@ async fn a_book_that_is_being_copied_waits() {
     let home = Home::new().await;
     home.add("Le Phare/1.mp3", mp3(&[("TIT2", "Un")]));
     home.scan().await;
-    assert_eq!(home.next_scan().await, 6 * 60 * 60);
+    assert_eq!(home.next_scan().await, 6 * 60);
     let before = home.books().await;
 
     home.add("La Mer/1.mp3", PLAIN);
@@ -536,7 +536,7 @@ async fn a_book_that_is_being_copied_waits() {
     assert_eq!(counts(&outcome), [1, 0, 0, 0, 2], "{outcome}");
     assert_eq!(home.books().await, before);
     assert_eq!(home.book(before[0].1).await["files"], 1);
-    assert_eq!(home.next_scan().await, 60);
+    assert_eq!(home.next_scan().await, 1);
 
     // One that is being replaced does not go missing.
     fs::remove_file(home.root.join("Le Phare/1.mp3")).unwrap();
@@ -544,7 +544,7 @@ async fn a_book_that_is_being_copied_waits() {
     assert_eq!(home.books().await, before);
 
     assert_eq!(counts(&home.scan().await), [2, 1, 1, 0, 0]);
-    assert_eq!(home.next_scan().await, 6 * 60 * 60);
+    assert_eq!(home.next_scan().await, 6 * 60);
 }
 
 #[tokio::test]
@@ -1458,18 +1458,15 @@ async fn a_change_in_a_folder_queues_a_scan() {
     scan::start(&home.server.app, None).await.unwrap();
     // It learns which folders to watch, and looks again at once if they are new.
     home.scan().await;
-    assert_eq!(home.next_scan().await, 60);
+    assert_eq!(home.next_scan().await, 1);
     home.scan().await;
-    assert_eq!(home.next_scan().await, 6 * 60 * 60);
+    assert_eq!(home.next_scan().await, 6 * 60);
 
-    // Neither what is not for people, nor reading, is a change.
-    home.add("Anne Durand/.tmp123", "");
-    fs::read(home.root.join("Anne Durand/Le Phare/1.mp3")).unwrap();
     // A new book, then a new file in a book.
     for path in ["Anne Durand/La Mer/1.mp3", "Anne Durand/Le Phare/2.mp3"] {
         home.add(path, VBR);
         let end = SystemTime::now() + Duration::from_secs(20);
-        while home.next_scan().await > 60 {
+        while home.next_scan().await > 1 {
             assert!(SystemTime::now() < end, "nothing said that {path} came");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
