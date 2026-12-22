@@ -798,10 +798,11 @@ async fn remove_user(State(app): State<App>, Path(id): Path<i64>) -> Result<Stat
 
 /// Called at the end of a change: an error undoes the whole of it.
 fn keep_an_admin(t: &Transaction) -> Result<()> {
+    if has_admin(t)? { Ok(()) } else { Err(Error::Conflict("the server needs an administrator")) }
+}
+
+/// Without one that can sign in, nobody can use the server.
+pub fn has_admin(connection: &Connection) -> Result<bool> {
     let sql = "select exists (select 1 from user where role = 'admin' and disabled = 0)";
-    if t.query_row(sql, [], |row| row.get(0))? {
-        Ok(())
-    } else {
-        Err(Error::Conflict("the server needs an administrator"))
-    }
+    Ok(connection.query_row(sql, [], |row| row.get(0))?)
 }

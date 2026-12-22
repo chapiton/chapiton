@@ -31,7 +31,7 @@ use tokio::{
 use tower_http::services::ServeFile;
 
 use crate::{
-    Error, Result,
+    Error, Result, accounts,
     app::{App, now_ms},
     catalog::MAX_PAGE,
     db,
@@ -116,13 +116,18 @@ pub fn plan(t: &Transaction) -> Result<()> {
 
 async fn daily(app: App, task: Task) -> Result<()> {
     app.db.write(plan).await?;
-    let keep = app.db.read(keep).await?;
-    save(&app, Some(keep), task.stop).await?;
+    let (keep, in_use) = app.db.read(|c| Ok((keep(c)?, accounts::has_admin(c)?))).await?;
+    // A server that lost its database starts with an empty one. Copies of it
+    // could not be restored, and would push the good ones out.
+    if in_use {
+        save(&app, Some(keep), task.stop).await?;
+    }
     Ok(())
 }
 
+/// Never zero, whatever a restored database says.
 fn keep(connection: &Connection) -> Result<usize> {
-    Ok(settings::get(connection, KEEP)?.unwrap_or(KEEP_DEFAULT))
+    Ok(settings::get(connection, KEEP)?.unwrap_or(KEEP_DEFAULT).clamp(1, KEEP_MAX))
 }
 
 fn folder(data_dir: &Path) -> PathBuf {
@@ -143,10 +148,18 @@ async fn save(app: &App, keep: Option<usize>, stop: Stop) -> Result<Backup> {
     blocking(move || {
         // They go with the work, and end when it really ends.
         let (_turn, stop) = (turn, stop);
-        let name = copy::save(app.db.path(), &folder, keep.is_some(), &stop)
-            .map_err(|error| if copy::is_broken(&error) { DAMAGED } else { error })?;
+        let name = copy::save(app.db.path(), &folder, keep.is_some(), &stop).map_err(|error| {
+            if !copy::is_broken(&error) {
+                return error;
+            }
+            tracing::error!(%error, "cannot copy the database");
+            DAMAGED
+        })?;
         if let Some(keep) = keep {
-            for old in names(&folder)?.iter().filter(|name| name.daily).skip(keep) {
+            // The new one stays, even if it is not the last by its date: the clock
+            // may have been ahead when the others were made.
+            let old = names(&folder)?.into_iter().filter(|old| old.daily && *old != name);
+            for old in old.skip(keep - 1) {
                 fs::remove_file(folder.join(old.to_string()))?;
             }
         }

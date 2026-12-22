@@ -4,6 +4,10 @@
 //! turns "database is locked" errors into a queue.
 
 use std::{
+    ffi::OsString,
+    fs::{self, File, Permissions},
+    io::ErrorKind,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
@@ -107,6 +111,7 @@ impl Db {
 
     /// One connection that writes, for a command that runs beside the server.
     pub fn connect(path: &Path) -> Result<Connection> {
+        protect(path)?;
         let mut connection = Connection::open(path)?;
         configure(&connection)?;
         connection.pragma_update(None, "journal_mode", "wal")?;
@@ -163,6 +168,36 @@ impl Db {
         self.writer.send(Some(job)).await.map_err(|_| Error::Interrupted)?;
         answer.await.map_err(|_| Error::Interrupted)?
     }
+}
+
+/// A database and the files that SQLite may leave beside it.
+pub fn with_logs(path: &Path) -> [PathBuf; 4] {
+    ["", "-wal", "-shm", "-journal"].map(|end| {
+        let mut path = OsString::from(path);
+        path.push(end);
+        path.into()
+    })
+}
+
+/// Creates the file if it is not there. It holds password hashes: only its owner
+/// can read it. SQLite gives the same permissions to the files that it adds.
+pub fn protect(path: &Path) -> Result<()> {
+    // Never opens one that exists: closing it would end the locks that SQLite
+    // may have on it in this process.
+    match File::options().write(true).create_new(true).mode(0o600).open(path) {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error.into()),
+        _ => {}
+    }
+    for file in with_logs(path) {
+        match fs::set_permissions(file, Permissions::from_mode(0o600)) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                // Some shares do not know permissions.
+                tracing::warn!(%error, "other users of this machine may read the database");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Replaces everything in one transaction: all or nothing. `source` has the

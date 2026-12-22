@@ -111,6 +111,10 @@ async fn send(server: &Server, request: Request<Body>) -> Answer {
     Answer { status: parts.status, headers: parts.headers, body }
 }
 
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
 async fn daily(server: &Server) -> chapiton::Result<()> {
     let task = Task { id: 0, key: String::new(), payload: Value::Null, stop: Stop::default() };
     (DAILY.run)(server.app.clone(), task).await
@@ -320,7 +324,6 @@ async fn a_copy_is_whole_while_the_server_writes_and_has_no_device() {
     live.extend(fs::read(server.dir.path().join("test.db-wal")).unwrap());
     assert!(contains(&live, b"tablette du salon") && contains(&live, &hashes[0]));
 
-    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&folder(&server)), 0o700);
     assert_eq!(files(&server).len(), 3);
     for name in [names.0, names.1, names.2] {
@@ -386,13 +389,17 @@ async fn only_the_last_daily_copies_stay() {
 async fn the_copy_of_the_day_is_made_and_the_next_one_planned() {
     let server = library().await;
     // What a crash left behind, and what no server can remove in this way.
-    fs::create_dir_all(folder(&server).join("odd.part/inside")).unwrap();
+    let odd = folder(&server).join("fedcba9876543210.part");
+    fs::create_dir_all(odd.join("inside")).unwrap();
     let left = folder(&server).join("0123456789abcdef.part-journal");
     fs::write(&left, "x").unwrap();
+    let of_a_person = folder(&server).join("old server.part1.rar");
+    fs::write(&of_a_person, "x").unwrap();
     backup::start(&server.app).await.unwrap();
-    fs::remove_dir_all(folder(&server).join("odd.part")).unwrap();
+    fs::remove_dir_all(odd).unwrap();
     backup::start(&server.app).await.unwrap();
-    assert!(!left.exists());
+    assert!(!left.exists() && of_a_person.exists());
+    fs::remove_file(of_a_person).unwrap();
 
     change(&server, "update job set run_at = 0").await;
     jobs::start(&server.app);
@@ -404,6 +411,49 @@ async fn the_copy_of_the_day_is_made_and_the_next_one_planned() {
     let next = "select count(*) = 1 and min(run_at) > max(created_at) + 86000000 from job
                 where state = 'queued'";
     assert!(one::<bool>(&server, next).await);
+}
+
+/// A server that lost its database starts with an empty one.
+#[tokio::test]
+async fn an_empty_server_does_not_push_the_good_copies_out() {
+    let server = library().await;
+    let good = folder(&server).join(back_up(&server).await);
+    let empty = Server::empty();
+    fs::create_dir(folder(&empty)).unwrap();
+    let kept: Vec<_> =
+        (1..=7).map(|day| format!("chapiton-2025010{day}-000000-daily.db")).collect();
+    for name in &kept {
+        fs::copy(&good, folder(&empty).join(name)).unwrap();
+    }
+    daily(&empty).await.unwrap();
+    assert_eq!(files(&empty), kept);
+}
+
+#[tokio::test]
+async fn a_clock_that_was_ahead_does_not_end_the_copies() {
+    let server = library().await;
+    let file = folder(&server).join(back_up(&server).await);
+    for day in 1..=7 {
+        let name = format!("chapiton-2099010{day}-000000-daily.db");
+        fs::copy(&file, folder(&server).join(name)).unwrap();
+    }
+    fs::remove_file(file).unwrap();
+    // It may come from a restored database, where nobody checked it.
+    for (keep, count) in [("7", 7), ("0", 1), ("1000", 2)] {
+        server
+            .app
+            .db
+            .write(move |t| {
+                let sql = "insert or replace into setting values ('backups_kept', ?1)";
+                Ok(t.execute(sql, [keep])?)
+            })
+            .await
+            .unwrap();
+        daily(&server).await.unwrap();
+        let left = files(&server);
+        assert_eq!(left.len(), count, "{left:?}");
+        assert!(!left[0].contains("2099"), "the new one is gone: {left:?}");
+    }
 }
 
 /// The good copies are the only thing left when the database breaks.
@@ -501,8 +551,7 @@ async fn a_backup_goes_to_another_server_and_comes_back() {
     assert_eq!(status, StatusCode::CREATED, "{brought}");
     assert_eq!((&brought["name"], &brought["daily"]), (&json!(BROUGHT), &json!(false)));
     assert_eq!(content(&open(&folder(&other).join(BROUGHT))), content_of(&server).await);
-    let mode = fs::metadata(folder(&other).join(BROUGHT)).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(mode(&folder(&other).join(BROUGHT)), 0o600);
 
     // The same name is never written over, even by two at once.
     assert_eq!(put(&other, BROUGHT, answer.body.clone()).await.0, StatusCode::CONFLICT);
@@ -697,6 +746,7 @@ async fn nothing_crosses_a_restore() {
     jobs::add(&server.app, &KIND, String::new(), Value::Null).await.unwrap();
 
     static POSITION: AtomicI64 = AtomicI64::new(100);
+    static WRITTEN: AtomicI64 = AtomicI64::new(0);
     let writers = (0..8).map(|_| {
         let server = Arc::clone(&server);
         tokio::spawn(async move {
@@ -705,7 +755,8 @@ async fn nothing_crosses_a_restore() {
                 let body = Some(json!({ "position_ms": position }));
                 let uri = "/api/v1/items/1/bookmarks";
                 match server.call(&server.listener, Method::POST, uri, body).await.0 {
-                    StatusCode::CREATED | StatusCode::CONFLICT => {}
+                    StatusCode::CREATED => _ = WRITTEN.fetch_add(1, SeqCst),
+                    StatusCode::CONFLICT => {}
                     StatusCode::UNAUTHORIZED => return,
                     status => panic!("{status}"),
                 }
@@ -740,13 +791,48 @@ async fn nothing_crosses_a_restore() {
     }
     assert_eq!(content_of(&server).await, old);
     assert_eq!(one::<String>(&server, "select group_concat(kind) from job").await, "backup");
-    // What came before is whole in the backup that the first of them made.
+    // All that was answered as done is in the backup that the first of them made.
     let saved = [first.1, second.1].into_iter().filter_map(|answer| {
         let copy = open(&folder(&server).join(answer["saved_as"].as_str()?));
         let count = "select count(*) from bookmark";
         Some(copy.query_row(count, [], |row| row.get::<_, i64>(0)).unwrap())
     });
-    assert!(saved.max().unwrap() > 40);
+    let (saved, written) = (saved.max().unwrap(), WRITTEN.load(SeqCst));
+    assert!(written > 40 && saved >= written, "{written} were written, {saved} saved");
+}
+
+#[tokio::test]
+async fn a_job_that_ran_during_the_backup_starts_again_after_the_restore() {
+    static RUNS: AtomicI64 = AtomicI64::new(0);
+    static KIND: Kind = Kind {
+        name: "scan",
+        heavy: true,
+        timeout: Duration::from_secs(60),
+        attempts: 3,
+        run: |_, _| {
+            Box::pin(async {
+                RUNS.fetch_add(1, SeqCst);
+                Ok(())
+            })
+        },
+    };
+    let server = library().await;
+    let rules =
+        Rules { kinds: vec![&KIND].leak(), pause: Duration::ZERO, grace: Duration::from_secs(1) };
+    jobs::start_with(&server.app, rules);
+    let name = back_up(&server).await;
+    let running = "insert into job (kind, state, attempts, run_at, created_at)
+                       values ('scan', 'running', 1, 0, 0)";
+    fs::write(folder(&server).join(BROUGHT), forged(&server, &name, running)).unwrap();
+    assert_eq!(restore(&server, BROUGHT).await.0, StatusCode::OK);
+    let done = "select count(*) = 1 from job where kind = 'scan' and state = 'done'";
+    let wait = async {
+        while !one::<bool>(&server, done).await {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), wait).await.expect("it never runs again");
+    assert_eq!(RUNS.load(SeqCst), 1);
 }
 
 /// A thread that goes on could write in the new content.
@@ -829,6 +915,27 @@ async fn a_restore_that_breaks_half_way_changes_nothing() {
     assert_eq!(content(&reader), content_of(&server).await);
 }
 
+/// It holds the same password hashes as its backups.
+#[tokio::test]
+async fn only_its_owner_reads_the_database() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("chapiton.db");
+    let files = ["", "-wal", "-shm"].map(|end| dir.path().join(format!("chapiton.db{end}")));
+    let modes = || files.each_ref().map(|file| mode(file));
+    let write = |t: &rusqlite::Transaction| Ok(t.execute("delete from session", [])?);
+    let (db, _) = Db::open(&path).unwrap();
+    db.write(write).await.unwrap();
+    assert_eq!(modes(), [0o600; 3]);
+
+    // One that an older version left open to everybody, with its two side files.
+    for file in &files {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let (again, _) = Db::open(&path).unwrap();
+    again.write(write).await.unwrap();
+    assert_eq!(modes(), [0o600; 3]);
+}
+
 /// The real program, in this data folder.
 fn command(data: &Path, file: &Path) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_chapiton"));
@@ -845,6 +952,7 @@ async fn the_command_line_restores_a_server_that_lost_its_database() {
     let restored = |output: &Output| {
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{text}{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(mode(&database), 0o600);
         let live = Db::connect(&database).unwrap();
         assert_eq!(content(&live), expected);
         let sessions = "select count(*) from session";
@@ -865,12 +973,26 @@ async fn the_command_line_restores_a_server_that_lost_its_database() {
     let kept = restored(&command(&data, &good)).unwrap();
     assert_eq!(content(&open(Path::new(&kept))), before);
 
-    // With one that is damaged.
-    damage(&database);
-    let nonsense = fs::read(&database).unwrap();
-    let kept = restored(&command(&data, &good)).unwrap();
-    assert!(kept.contains("chapiton.db.damaged-"), "{kept}");
-    assert_eq!(fs::read(&kept).unwrap(), nonsense);
+    // With one that is damaged, in a table or in the first bytes. SQLite has a
+    // different error for each.
+    let bad = server.dir.path().join("bad.db");
+    for place in [None, Some(47)] {
+        match place {
+            None => damage(&database),
+            Some(place) => {
+                let mut bytes = fs::read(&database).unwrap();
+                bytes[place] = 9;
+                fs::write(&database, bytes).unwrap();
+            }
+        }
+        let nonsense = fs::read(&database).unwrap();
+        fs::write(&bad, &nonsense).unwrap();
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o644)).unwrap();
+        let kept = restored(&command(&data, &good)).unwrap();
+        assert!(kept.contains("chapiton.db.damaged-"), "{kept}");
+        assert_eq!(fs::read(&kept).unwrap(), nonsense);
+        assert_eq!(mode(Path::new(&kept)), 0o600);
+    }
 
     // Refused, and nothing moves.
     let live = fs::read(&database).unwrap();
@@ -881,8 +1003,6 @@ async fn the_command_line_restores_a_server_that_lost_its_database() {
         assert!(text.contains(reason), "{text}");
         assert_eq!(fs::read(&database).unwrap(), live);
     };
-    let bad = server.dir.path().join("bad.db");
-    fs::write(&bad, &nonsense).unwrap();
     refused(&bad, "not a whole backup");
     refused(&server.dir.path().join("nowhere.db"), "No such file");
     let lock = fs::File::open(data.join("chapiton.lock")).unwrap();

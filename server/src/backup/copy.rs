@@ -12,7 +12,7 @@ use std::{
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, config::DbConfig, ffi};
 
 use super::{DAILY, Name, plan};
-use crate::{Error, Result, db, jobs::Stop};
+use crate::{Error, Result, accounts, db, jobs::Stop};
 
 const BROKEN: Error = Error::BadRequest("this file is not a whole backup of Chapiton");
 /// Two connections work together during a copy: a small cache is enough.
@@ -52,18 +52,18 @@ impl Part {
 
 impl Drop for Part {
     fn drop(&mut self) {
-        for file in with_logs(&self.0) {
+        for file in db::with_logs(&self.0) {
             let _ = fs::remove_file(file);
         }
     }
 }
 
-/// A database and the files that SQLite may leave beside it.
-fn with_logs(path: &Path) -> [PathBuf; 4] {
-    ["", "-wal", "-shm", "-journal"].map(|end| {
-        let mut path = OsString::from(path);
-        path.push(end);
-        path.into()
+/// The name of a `Part`, or of a file that SQLite left beside it.
+fn is_part(name: &str) -> bool {
+    name.split_once(".part").is_some_and(|(random, end)| {
+        random.len() == 16
+            && random.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && matches!(end, "" | "-wal" | "-shm" | "-journal")
     })
 }
 
@@ -78,7 +78,7 @@ pub fn clean(folder: &Path) -> Result<()> {
     }
     for entry in fs::read_dir(folder)? {
         let path = entry?.path();
-        if path.file_name().and_then(|name| name.to_str()).is_some_and(|n| n.contains(".part")) {
+        if path.file_name().and_then(|name| name.to_str()).is_some_and(is_part) {
             fs::remove_file(path)?;
         }
     }
@@ -260,10 +260,13 @@ fn check_paths(connection: &Connection) -> Result<()> {
 }
 
 /// The content is wrong, as opposed to a full disk or a file that is not there.
+/// SQLite has no single code for it: `Unknown` is the one of a version of the
+/// file format, or of the search, that does not exist.
 pub fn is_broken(error: &Error) -> bool {
+    use ErrorCode::{ConstraintViolation, DatabaseCorrupt, NotADatabase, Unknown};
     let Error::Database(error) = error else { return false };
     let code = error.sqlite_error_code();
-    matches!(code, Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt))
+    matches!(code, Some(NotADatabase | DatabaseCorrupt | ConstraintViolation | Unknown))
 }
 
 /// A disk that loses its data says so in this way.
@@ -288,7 +291,7 @@ pub fn schema(path: &Path) -> Result<Option<u32>> {
 pub fn prepare(backup: &Path, folder: &Path) -> Result<Part> {
     // SQLite writes beside the file that it opens, so it opens a copy.
     let source = Part::new(folder)?;
-    for (from, to) in with_logs(backup).iter().zip(with_logs(source.path())).take(2) {
+    for (from, to) in db::with_logs(backup).iter().zip(db::with_logs(source.path())).take(2) {
         // A database copied by hand while it was used has its last changes in
         // the second file.
         if to == source.path() || from.exists() {
@@ -300,8 +303,7 @@ pub fn prepare(backup: &Path, folder: &Path) -> Result<Part> {
     drop(source);
     let mut copy = open(part.path())?;
     let t = copy.transaction()?;
-    let sql = "select 1 from user where role = 'admin' and disabled = 0";
-    if !t.prepare(sql)?.exists([])? {
+    if !accounts::has_admin(&t)? {
         return Err(Error::BadRequest("this backup has no administrator: nobody could sign in"));
     }
     forget_backups(&t)?;
@@ -324,6 +326,7 @@ pub fn restore_file(database: &Path, file: &Path) -> Result<Option<PathBuf>> {
     } else {
         None
     };
+    db::protect(database)?;
     let mut connection = Connection::open(database)?;
     connection.pragma_update(None, "journal_mode", "wal")?;
     db::replace_content(&mut connection, ready.path())?;
@@ -336,10 +339,11 @@ fn set_aside(database: &Path) -> Result<PathBuf> {
     let mut target = OsString::from(database);
     target.push(format!(".damaged-{}", crate::app::now_ms()));
     let target = PathBuf::from(target);
-    for (from, to) in with_logs(database).iter().zip(with_logs(&target)) {
+    for (from, to) in db::with_logs(database).iter().zip(db::with_logs(&target)) {
         if from.exists() {
             fs::rename(from, to)?;
         }
     }
+    db::protect(&target)?;
     Ok(target)
 }
