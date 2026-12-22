@@ -6,14 +6,14 @@ when a test would fail if the problem came back.
 
 | Reported | Rule here | State |
 |---|---|---|
-| Out of memory when adding one episode to a playlist ([ABS #5129](https://github.com/advplyr/audiobookshelf/issues/5129)) | Never load a whole object | budget in place, playlists to do |
+| Out of memory when adding one episode to a playlist ([ABS #5129](https://github.com/advplyr/audiobookshelf/issues/5129)) | Never load a whole object | **done** |
 | Library and covers slow to load ([ABS #2073](https://github.com/advplyr/audiobookshelf/issues/2073)) | Lists use an index and leave heavy columns out | **done** for lists, covers to do |
-| Collections take minutes to load ([ABS #3569](https://github.com/advplyr/audiobookshelf/issues/3569)) | Every list has pages | **done** for books |
+| Collections take minutes to load ([ABS #3569](https://github.com/advplyr/audiobookshelf/issues/3569)) | Every list has pages | **done** |
 | Server stopped by one failed operation ([ABS #3194](https://github.com/advplyr/audiobookshelf/issues/3194)) | A panic fails one request only | **done** for the database |
 | Scan of several hours on a network share ([ABS #2509](https://github.com/advplyr/audiobookshelf/issues/2509)) | Path, size and date before opening a file | to do |
 | Crash when the system has no file watcher left ([ABS #3258](https://github.com/advplyr/audiobookshelf/issues/3258)) | Fall back to a regular scan and say so | to do |
 | A stuck download blocks the queue for ever ([ABS #4116](https://github.com/advplyr/audiobookshelf/issues/4116)) | Time limit and number of tries on every job | to do |
-| Two progress entries for one book ([ABS #3845](https://github.com/advplyr/audiobookshelf/issues/3845)) | A unique key on user and book | to do |
+| Two progress entries for one book ([ABS #3845](https://github.com/advplyr/audiobookshelf/issues/3845)) | A unique key on user and book | **done** |
 | The same series created several times ([ABS #2106](https://github.com/advplyr/audiobookshelf/issues/2106)) | A unique key on the normalised name | to do |
 | Files damaged by writing their tags ([ABS #1085](https://github.com/advplyr/audiobookshelf/issues/1085), [RMAB #511](https://github.com/kikootwo/ReadMeABook/issues/511)) | New file, check, rename | to do |
 | 22 ffmpeg merges at once instead of 2 ([RMAB #629](https://github.com/kikootwo/ReadMeABook/issues/629)) | One limit for the whole server | to do |

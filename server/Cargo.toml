@@ -22,6 +22,8 @@ lofty = "0.26"
 mp4ameta = "0.13"
 notify = "9"
 png = "0.18"
+# The one HTTP client of the server. The TorBox SDK brings it anyway.
+reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "query", "rustls", "stream"] }
 rusqlite.workspace = true
 rust-embed = { version = "8", features = ["include-exclude"] }
 serde.workspace = true
@@ -29,6 +31,8 @@ serde_json.workspace = true
 sha2 = "0.11"
 thiserror = "2"
 tokio.workspace = true
+# A new version comes out nearly every day: change this one by hand, after the tests.
+torbox = { version = "=9.4.2026121401", default-features = false, features = ["rustls"] }
 tower-http = { version = "0.7", default-features = false, features = ["fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "env-filter", "fmt"] }
