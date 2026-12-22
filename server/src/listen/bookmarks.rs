@@ -43,6 +43,9 @@ impl Bookmark {
 }
 
 /// In the order of the book.
+pub const OF_ITEM: &str = "select id, item_id, position_ms, note, created_at from bookmark
+     where user_id = ?1 and item_id = ?2 and position_ms > ?3 order by position_ms";
+
 pub async fn list(
     State(app): State<App>,
     user: User,
@@ -53,10 +56,7 @@ pub async fn list(
         .read(move |connection| {
             let duration = duration(connection, item)?;
             let [position] = query.after([-1])?;
-            let mut statement = connection.prepare_cached(
-                "select id, item_id, position_ms, note, created_at from bookmark
-                 where user_id = ?1 and item_id = ?2 and position_ms > ?3 order by position_ms",
-            )?;
+            let mut statement = connection.prepare_cached(OF_ITEM)?;
             query.page(statement.query([user.id, item, position])?, |row| {
                 let mut bookmark = Bookmark::read(row)?;
                 let key = [bookmark.position_ms];

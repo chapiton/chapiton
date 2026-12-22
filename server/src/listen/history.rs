@@ -98,6 +98,14 @@ pub fn add(
     Ok(heard)
 }
 
+/// How much was heard in the sitting of this device that ends at `ended_at`.
+pub fn length(t: &Transaction, user: &User, item: i64, ended_at: i64) -> Result<i64> {
+    let sql = "select listened_ms from listening where user_id = ?1 and item_id = ?2
+                   and device = ?3 and updated_at = ?4";
+    let values = params![user.id, item, user.device, ended_at];
+    Ok(t.prepare_cached(sql)?.query_row(values, |row| row.get(0))?)
+}
+
 /// The last sitting first.
 pub const SITTINGS: &str =
     "select id, device, started_at, updated_at, from_ms, to_ms, listened_ms from listening

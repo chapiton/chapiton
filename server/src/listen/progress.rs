@@ -24,6 +24,12 @@ use crate::{
 const MAX_REPORTS: usize = 200;
 /// In the year 5138. Sums of two dates below it never overflow.
 const MAX_DATE: i64 = 100_000_000_000_000;
+/// In 2020, before there was anything to listen to here. A clock that was never
+/// set says 1970, or the year when the device was made.
+const MIN_DATE: i64 = 1_577_836_800_000;
+/// Less than this after a jump is not yet a choice: a player that starts at 0
+/// before it goes to the right place, or a wrong tap that is corrected at once.
+const CHOICE_MS: i64 = 5000;
 
 #[derive(Serialize)]
 pub struct Progress {
@@ -80,7 +86,7 @@ pub struct OneReport {
     report: Report,
 }
 
-/// What a phone kept while it was offline.
+/// What a phone kept while it was offline, in the order in which it was heard.
 #[derive(Deserialize)]
 pub struct Queue {
     /// What the clock of the device says now, so that a wrong one is noticed.
@@ -140,31 +146,52 @@ fn save_all(
     sent_at: Option<i64>,
     mut reports: Vec<Report>,
 ) -> Result<()> {
-    for report in &mut reports {
-        report.listened_at = report.listened_at.clamp(0, MAX_DATE);
-    }
-    reports.sort_by_key(|report| report.listened_at);
-    let newest = reports.last().map_or(0, |report| report.listened_at);
     let now = now_ms();
-    // Nobody listened in the future: without `sent_at`, a clock that is ahead
-    // is still noticed.
-    let clock = sent_at.map_or(newest.max(now), |sent_at| sent_at.clamp(0, MAX_DATE));
+    correct_dates(&mut reports, sent_at, now);
     for report in reports {
-        let mut at = report.listened_at + correction(now, clock);
-        if at > now + MINUTE_MS {
-            // This clock was wrong for a while, and is right again.
-            at = report.listened_at + correction(now, newest);
-        }
-        apply(t, user, &report, at.max(0), now)?;
+        apply(t, user, &report, report.listened_at, now)?;
     }
     Ok(())
 }
 
+/// Brings the dates of a device to the clock of the server, and sorts by them.
+fn correct_dates(reports: &mut [Report], sent_at: Option<i64>, now: i64) {
+    for report in &mut *reports {
+        report.listened_at = report.listened_at.clamp(0, MAX_DATE);
+    }
+    let newest = reports.iter().map(|report| report.listened_at).max().unwrap_or(0);
+    // Nobody listened in the future: without `sent_at`, a clock that is ahead
+    // is still noticed.
+    let clock = sent_at.map_or(newest.max(now), |sent_at| sent_at.clamp(0, MAX_DATE));
+    let all = correction(now, clock);
+    // Some dates may still be impossible: the clock was wrong for a while, and
+    // is right again. They come just before what was heard next.
+    let mut next = now;
+    let mut last_wrong = None;
+    for report in reports.iter_mut().rev() {
+        let at = report.listened_at + all;
+        if (MIN_DATE..=now + MINUTE_MS).contains(&at) {
+            report.listened_at = at;
+            next = at - MINUTE_MS;
+            last_wrong = None;
+        } else {
+            let last = *last_wrong.get_or_insert(report.listened_at);
+            let at = report.listened_at + correction(next, last);
+            report.listened_at = at.clamp(0, now + MINUTE_MS);
+        }
+    }
+    reports.sort_by_key(|report| report.listened_at);
+}
+
 /// What to add to the dates of a device whose clock says `clock`. In whole
-/// minutes: the same reports sent again get the same dates, however long the
-/// network takes.
+/// minutes: the same reports sent again get the same dates. Less than one is
+/// the time that the network took, and not a wrong clock.
 fn correction(now: i64, clock: i64) -> i64 {
-    (now - clock + MINUTE_MS / 2).div_euclid(MINUTE_MS) * MINUTE_MS
+    let late = now - clock;
+    if late.abs() < MINUTE_MS {
+        return 0;
+    }
+    (late + MINUTE_MS / 2).div_euclid(MINUTE_MS) * MINUTE_MS
 }
 
 #[derive(Default)]
@@ -204,15 +231,23 @@ fn apply(t: &Transaction, user: &User, report: &Report, at: i64, now: i64) -> Re
         }
         None => 0,
     };
+    let follows = history::follows(stored.position_ms, position.unwrap_or(0), heard);
+    let nothing_to_lose = stored.finished_at.is_none() && (stored.position_ms == 0 || follows);
+    let chosen = heard > 0
+        && (nothing_to_lose || history::length(t, user, report.item_id, at)? >= CHOICE_MS);
 
     let at = at.min(now);
     // The clock of the server was wrong too if it wrote a date in the future.
     // Waiting for that date would refuse every position until then.
     let past = |date: i64| if date > now + MINUTE_MS { 0 } else { date };
-    let last_heard = past(stored.listened_at);
+    // At 0 nothing was heard yet: the book was only marked.
+    let last_heard = if stored.position_ms > 0 { past(stored.listened_at) } else { 0 };
     let last_finished = stored.finished_at.map_or(0, past);
-    let moved = position.filter(|_| heard > 0 && at >= last_heard);
-    let marked = report.finished.filter(|_| at >= last_heard.max(last_finished));
+    let moved = position.filter(|_| chosen && at >= last_heard);
+    let marked = report.finished.filter(|finished| {
+        // Nobody is in the middle of a book that was never started.
+        (*finished || !is_new) && at >= last_heard.max(last_finished)
+    });
     if moved.is_none() && marked.is_none() {
         return Ok(());
     }
@@ -220,10 +255,9 @@ fn apply(t: &Transaction, user: &User, report: &Report, at: i64, now: i64) -> Re
     let position = moved.unwrap_or(stored.position_ms);
     let finished = marked.unwrap_or_else(|| {
         // Only one wrong tap away from the end is not the end.
-        let arrived =
-            stored.finished_at.is_some() || history::follows(stored.position_ms, position, heard);
-        // Or it was marked as finished on another device, after this was heard.
-        in_credits(position, duration) && arrived || last_finished > at
+        let arrived = stored.finished_at.is_some() || follows;
+        // Or it was marked as finished after this was heard, or while it was.
+        in_credits(position, duration) && arrived || last_finished > at - heard
     });
     t.prepare_cached(
         "insert into progress (user_id, item_id, position_ms, listened_at, started_at, finished_at)
