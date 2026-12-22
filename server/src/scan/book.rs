@@ -33,8 +33,9 @@ pub struct Track {
     pub track: Option<u16>,
     /// Its tags are among those that say what the book is.
     pub describes: bool,
-    /// Inside the file, when it has several.
-    pub chapters: Vec<(i64, String)>,
+    /// Inside the file, when it has several. `None` if nobody remembers them:
+    /// those of the book came from the file beside it.
+    pub chapters: Option<Vec<(i64, String)>>,
 }
 
 impl Track {
@@ -55,7 +56,11 @@ pub struct Content {
     pub tracks: Vec<Track>,
     /// `None` if no file could be opened this time: what is known stays.
     pub metadata: Option<Metadata>,
-    pub chapters: Vec<(i64, String)>,
+    /// `None` in the same way.
+    pub chapters: Option<Vec<(i64, String)>>,
+    /// Whether they are not those inside the files, but those of the file beside
+    /// the book.
+    pub has_outer_chapters: bool,
     pub picture: Option<Picture>,
     /// Every file was opened: a cover that was not found does not exist.
     pub complete: bool,
@@ -72,11 +77,14 @@ impl Content {
     /// Why a file was not read. What the system refused is read again by the
     /// next scan, what is `broken` is not.
     pub fn refused(&mut self, error: &Error, broken: Reason) -> Reason {
-        let is_refused = matches!(error, Error::Io(error)
-            if !matches!(error.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof));
-        self.retry |= is_refused;
-        if is_refused { Reason::FileUnreadable } else { broken }
+        self.retry |= is_refused(error);
+        if is_refused(error) { Reason::FileUnreadable } else { broken }
     }
+}
+
+fn is_refused(error: &Error) -> bool {
+    matches!(error, Error::Io(error)
+        if !matches!(error.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof))
 }
 
 /// `known` are the files of this book that the database knows. They are not
@@ -86,38 +94,58 @@ impl Content {
 pub fn read(
     root: &Path,
     book: &Book,
-    mut known: Vec<Track>,
+    known: Vec<Track>,
     again: bool,
     stop: &Stop,
 ) -> Result<Content> {
     let mut content = Content {
         tracks: Vec::with_capacity(book.sounds.len()),
         metadata: None,
-        chapters: Vec::new(),
+        chapters: None,
+        has_outer_chapters: false,
         picture: book.picture.as_ref().map(|file| Picture::File(root.join(&file.path))),
         complete: true,
         retry: false,
         problems: Vec::new(),
     };
-    let is_there =
-        |track: &Track| book.sounds.iter().any(|file| track.path == file.path && track.is(file));
-    let kept: HashSet<_> = known.iter().filter(|t| is_there(t)).map(|t| t.path.clone()).collect();
-    // The file that said what the book is may be gone: another one says it.
-    let is_described = known.iter().any(|t| t.describes && book.sounds.iter().any(|f| t.is(f)));
-    for file in &book.sounds {
-        let same = take_same(&mut known, &kept, file);
-        let is_named = content.metadata.as_ref().is_some_and(|tags| !tags.title.is_empty());
-        let is_silent = |track: &Track| is_named || is_described && !track.describes;
-        if !again && same.as_ref().is_some_and(is_silent) {
+    let json = match &book.json {
+        Some(file) => json::read(&root.join(&file.path)).unwrap_or_else(|error| {
+            let reason = content.refused(&error, Reason::JsonBroken);
+            content.problems.push(Problem::new(root, &file.path, reason));
+            Json::default()
+        }),
+        None => Json::default(),
+    };
+    let is_there = |track: &Track| book.sounds.iter().any(|file| track.is(file));
+    // What it said before stays until it can be read again.
+    let is_waited_for = content.retry && known.iter().any(is_there);
+    let has_outer_chapters = !json.chapters.is_empty()
+        || is_waited_for && known.iter().any(|track| track.chapters.is_none());
+
+    // One of those that said what the book is may be gone: others say it.
+    let mut describing = known.iter().filter(|track| track.describes).peekable();
+    let is_described = describing.peek().is_some() && describing.all(is_there);
+    let mut dates = HashMap::new();
+    for track in &known {
+        *dates.entry((track.size, track.modified_at)).or_insert(0) += 1;
+    }
+    let mut lost_description = false;
+    for (file, same) in book.sounds.iter().zip(find_known(known, &book.sounds)) {
+        let is_named =
+            is_waited_for || content.metadata.as_ref().is_some_and(|tags| !tags.title.is_empty());
+        // Files of one size and one date may have changed places.
+        let is_sure = dates.get(&(file.size, file.modified_at)) == Some(&1);
+        let has_nothing_new = |track: &Track| {
+            is_sure
+                && track.is(file)
+                && (is_named || is_described && !track.describes)
+                && (has_outer_chapters || track.chapters.is_some())
+        };
+        if !again && same.as_ref().is_some_and(has_nothing_new) {
             content.complete = false;
             content.tracks.extend(same);
             continue;
         }
-        // Changed, it is still the same file of the book.
-        let same = same.or_else(|| {
-            let at = known.iter().position(|track| track.path == file.path)?;
-            Some(known.remove(at))
-        });
         match audio::read(&root.join(&file.path), content.picture.is_none(), stop) {
             Ok(mut sound) => {
                 content.picture = content.picture.or(sound.picture.take().map(Picture::Bytes));
@@ -133,60 +161,80 @@ pub fn read(
             Err(error) => {
                 let reason = content.refused(&error, Reason::FileBroken);
                 content.problems.push(Problem::new(root, &file.path, reason));
-                content.tracks.extend(same.filter(|_| reason == Reason::FileUnreadable));
+                let kept = same.filter(|_| reason == Reason::FileUnreadable);
+                lost_description |= kept.as_ref().is_some_and(|track| track.describes);
+                content.tracks.extend(kept);
             }
         }
     }
-    let json = match &book.json {
-        Some(file) => json::read(&root.join(&file.path)).unwrap_or_else(|error| {
-            let reason = content.refused(&error, Reason::JsonBroken);
-            content.problems.push(Problem::new(root, &file.path, reason));
-            Json::default()
-        }),
-        None => Json::default(),
-    };
     order(&mut content.tracks, &book.sounds);
-    if let Some(tags) = content.metadata.take() {
+    if let Some(tags) = content.metadata.take().filter(|_| !lost_description) {
         let title =
             if let [only] = &content.tracks[..] { only.title.clone() } else { String::new() };
         content.metadata = Some(describe(book, json.metadata, tags, title));
     }
-    let title = content.metadata.as_ref().map(|metadata| metadata.title.as_str());
-    content.chapters = chapters(&content.tracks, json.chapters, title.unwrap_or_default());
+    let are_known = content.tracks.iter().all(|track| track.chapters.is_some());
+    content.has_outer_chapters = has_outer_chapters || !are_known;
+    if !content.has_outer_chapters || !json.chapters.is_empty() {
+        let title = content.metadata.as_ref().map(|metadata| metadata.title.as_str());
+        let chapters = chapters(&content.tracks, json.chapters, title.unwrap_or_default());
+        content.chapters = Some(chapters);
+    }
     Ok(content)
 }
 
-/// Whether every file is a book of its own: all their albums are known, and all
-/// different. It opens files until it knows, `first` ones first.
+/// What is known of each file. First the same content in its place, then the
+/// same one that was renamed, then another one that took its name.
+fn find_known(known: Vec<Track>, files: &[File]) -> Vec<Option<Track>> {
+    let mut known: Vec<_> = known.into_iter().map(Some).collect();
+    let mut found: Vec<_> = files.iter().map(|_| None).collect();
+    let rules: [fn(&Track, &File) -> bool; 3] = [
+        |track, file| track.path == file.path && track.is(file),
+        |track, file| track.is(file),
+        |track, file| track.path == file.path,
+    ];
+    for is_same in rules {
+        for (file, found) in files.iter().zip(&mut found).filter(|(_, found)| found.is_none()) {
+            let mut left = known.iter_mut();
+            let same = left.find(|track| track.as_ref().is_some_and(|track| is_same(track, file)));
+            let same = same.and_then(Option::take);
+            *found = same.map(|track| Track { path: file.path.clone(), ..track });
+        }
+    }
+    found
+}
+
+/// Whether every file is a book of its own, or the file that the system refused
+/// and that would tell.
+pub type Separate = std::result::Result<bool, Problem>;
+
+/// All their albums are known, and all different. It opens files until it knows,
+/// `first` ones first.
 pub fn are_separate(
     root: &Path,
     files: &[File],
     first: impl Fn(&File) -> bool,
     stop: &Stop,
-) -> Result<bool> {
-    let mut albums = HashSet::new();
+) -> Result<Separate> {
+    let (mut albums, mut refused) = (HashSet::new(), None);
     let (first, others): (Vec<_>, Vec<_>) = files.iter().partition(|file| first(file));
     for file in first.into_iter().chain(others) {
         let album = match audio::read(&root.join(&file.path), false, stop) {
             Ok(sound) => key(&names::without_part(&sound.tags.album())),
             Err(Error::Interrupted) => return Err(Error::Interrupted),
-            Err(_) => continue,
+            Err(error) => {
+                if is_refused(&error) {
+                    refused = Some(Problem::new(root, &file.path, Reason::FileUnreadable));
+                }
+                continue;
+            }
         };
         if album.is_empty() || !albums.insert(album) {
-            return Ok(false);
+            return Ok(Ok(false));
         }
     }
-    Ok(albums.len() > 1)
-}
-
-/// The same content, even if it was renamed. Files of one size and one date are
-/// not always the same: those that are `kept` in their place are not renamed.
-fn take_same(known: &mut Vec<Track>, kept: &HashSet<String>, file: &File) -> Option<Track> {
-    let at = known.iter().position(|track| track.path == file.path && track.is(file));
-    let renamed = |track: &Track| track.is(file) && !kept.contains(&track.path);
-    let at = at.or_else(|| known.iter().position(renamed))?;
-    let track = known.remove(at);
-    Some(Track { path: file.path.clone(), ..track })
+    let are_several = albums.len() > 1;
+    Ok(refused.filter(|_| !are_several).map_or(Ok(are_several), Err))
 }
 
 fn track(file: &File, sound: Sound) -> Track {
@@ -203,7 +251,7 @@ fn track(file: &File, sound: Sound) -> Track {
         disc: sound.tags.disc(),
         track: sound.tags.track(),
         describes: false,
-        chapters: sound.chapters,
+        chapters: Some(sound.chapters),
     }
 }
 
@@ -284,11 +332,12 @@ fn chapters(tracks: &[Track], known: Vec<(i64, String)>, book: &str) -> Vec<(i64
         let shared = tracks.iter().all(|track| key(&track.title) == key(&tracks[0].title));
         let mut start = 0;
         for track in tracks {
-            if track.chapters.is_empty() && tracks.len() > 1 {
+            let inside = track.chapters.as_deref().unwrap_or_default();
+            if inside.is_empty() && tracks.len() > 1 {
                 let real = !shared && key(&track.title) != key(book);
                 chapters.push((start, if real { track.title.clone() } else { String::new() }));
             }
-            let inside = track.chapters.iter().filter(|(at, _)| *at < track.duration_ms);
+            let inside = inside.iter().filter(|(at, _)| *at < track.duration_ms);
             chapters.extend(inside.map(|(at, title)| (start + at, title.clone())));
             start += track.duration_ms;
         }

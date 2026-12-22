@@ -15,7 +15,7 @@ use super::{
 use crate::{Error, Result, app::now_ms, metadata};
 
 const PAGE: i64 = 200;
-/// Disc, track, and whether its tags describe the book.
+/// Of a file: disc, track, and whether its tags describe the book.
 const NUMBERS: usize = 5;
 
 /// The books of a folder that are not missing yet, in the order of their paths.
@@ -109,13 +109,15 @@ pub fn candidate(c: &Connection, id: i64) -> Result<Option<Candidate>> {
     Ok(Some((known, tracks, folder)))
 }
 
-/// The files of a book as they were read, with the chapters inside them.
+/// The files of a book as they were read, with the chapters inside them if the
+/// database has those.
 pub fn tracks(c: &Connection, item: &Known) -> Result<Vec<Track>> {
     let mut chapters: Vec<(i64, String)> = c
         .prepare_cached("select start_ms, title from chapter where item_id = ?1 order by start_ms")?
         .query_map([item.id], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let numbers = item.fingerprint.as_deref().unwrap_or_default().get(32..).unwrap_or_default();
+    let after = item.fingerprint.as_deref().unwrap_or_default().get(32..).unwrap_or_default();
+    let (&has_outer_chapters, numbers) = after.split_first().unwrap_or((&1, &[]));
     let mut numbers = numbers.as_chunks::<NUMBERS>().0.iter();
     let mut tracks = Vec::new();
     let mut statement = c.prepare_cached(
@@ -148,17 +150,18 @@ pub fn tracks(c: &Connection, item: &Known) -> Result<Vec<Track>> {
             disc: number([a, b]),
             track: number([c, d]),
             describes: describes == 1,
-            chapters: inside,
+            chapters: (has_outer_chapters == 0).then_some(inside),
         });
     }
     Ok(tracks)
 }
 
 /// The fingerprint in the database is longer: it holds what only the next scan
-/// needs to know about each file, so that adding one does not open the others.
-fn with_numbers(fingerprint: &[u8; 32], tracks: &[Track]) -> Vec<u8> {
+/// needs to know, so that adding a file does not open the others.
+fn with_numbers(fingerprint: &[u8; 32], content: &Content) -> Vec<u8> {
     let mut all = fingerprint.to_vec();
-    for track in tracks {
+    all.push(content.has_outer_chapters.into());
+    for track in &content.tracks {
         for number in [track.disc, track.track] {
             all.extend(number.unwrap_or(u16::MAX).to_le_bytes());
         }
@@ -202,7 +205,7 @@ pub fn write(
     )?
     .execute(params![place.folder, place.path, id, now])?;
     // Nothing equals no fingerprint at all: the book is read again next time.
-    let mut fingerprint = with_numbers(fingerprint, &content.tracks);
+    let mut fingerprint = with_numbers(fingerprint, content);
     if content.retry {
         fingerprint[..32].fill(0);
     }
@@ -237,10 +240,10 @@ pub fn write(
         t.prepare_cached("update item set cover = ?2, color = ?3 where id = ?1")?
             .execute(params![id, cover.number, cover.color])?;
     }
-    if !edited.contains("chapters") {
+    if let Some(chapters) = content.chapters.as_ref().filter(|_| !edited.contains("chapters")) {
         t.prepare_cached("delete from chapter where item_id = ?1")?.execute([id])?;
         let mut insert = t.prepare_cached("insert into chapter values (?1, ?2, ?3)")?;
-        for (start, title) in &content.chapters {
+        for (start, title) in chapters {
             insert.execute(params![id, start, title])?;
         }
     }

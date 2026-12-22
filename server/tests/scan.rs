@@ -374,6 +374,44 @@ async fn equal_files_are_not_taken_for_each_other() {
     assert_eq!((after[0].0.as_str(), &after[1..]), ("x/A.mp3A", &before[..]));
 }
 
+/// Neither their sizes nor their dates tell which one is which.
+#[tokio::test]
+async fn equal_files_that_change_places_are_read_again() {
+    let home = Home::new().await;
+    let day = SystemTime::now() - Duration::from_secs(500_000);
+    for name in ["1", "2", "3"] {
+        home.add(&format!("x/{name}.mp3"), mp3(&[("TALB", "Le Phare"), ("TIT2", name)]));
+        set_date(&home.root.join(format!("x/{name}.mp3")), day);
+    }
+    home.scan().await;
+    home.rename("x/2.mp3", "x/1.mp3");
+    home.rename("x/3.mp3", "x/2.mp3");
+    home.scan().await;
+    let titles = home.rows("select title, start_ms from file order by position").await;
+    assert_eq!(titles, [("2".to_owned(), 0), ("3".to_owned(), SECOND)]);
+}
+
+#[tokio::test]
+async fn files_that_are_numbered_again_keep_their_own_numbers() {
+    let home = Home::new().await;
+    let part = |title: &str| mp3(&[("TALB", "Le Phare"), ("TIT2", title)]);
+    home.add("x/1.mp3", part("La lampe"));
+    home.add("x/2.mp3", part("La tempête"));
+    home.scan().await;
+    let files = "select title, id from file order by position";
+    let before = home.rows(files).await;
+    home.rename("x/2.mp3", "x/3.mp3");
+    home.rename("x/1.mp3", "x/2.mp3");
+    home.add("x/1.mp3", part("Avant"));
+    // The last one is not opened: nothing in it is new.
+    settle(&home.root);
+    poison(&home.root.join("x/3.mp3"));
+    let outcome = home.scan().await;
+    assert_eq!(problems(&home, &outcome), vec![]);
+    let after = home.rows(files).await;
+    assert_eq!((after[0].0.as_str(), &after[1..]), ("Avant", &before[..]));
+}
+
 #[tokio::test]
 async fn another_file_says_what_the_book_is() {
     let home = Home::new().await;
@@ -388,6 +426,18 @@ async fn another_file_says_what_the_book_is() {
     home.add("x/metadata.json", json!({ "title": "Le Grand Phare" }).to_string());
     assert_eq!(problems(&home, &home.scan().await), vec![]);
     assert_eq!(home.book(home.id("x").await).await["title"], "Le Grand Phare");
+
+    // The first file names nobody, and the one that did is gone.
+    home.add("y/1.mp3", mp3(&[("TPE1", "Anne Durand")]));
+    for name in ["2", "3"] {
+        home.add(&format!("y/{name}.mp3"), mp3(&[("TALB", "La Mer"), ("TIT2", name)]));
+    }
+    home.scan().await;
+    let id = home.id("y").await;
+    assert_eq!(home.book(id).await["title"], "La Mer");
+    fs::remove_file(home.root.join("y/2.mp3")).unwrap();
+    home.scan().await;
+    assert_eq!(home.book(id).await["title"], "La Mer");
 }
 
 #[tokio::test]
@@ -444,6 +494,48 @@ async fn a_book_that_moves_keeps_its_positions() {
     assert_eq!((&book["library_id"], &book["path"]), (&json!(library), &place));
     assert_eq!(counts(&home.scan().await), [2, 0, 0, 0, 0]);
     assert_eq!(home.positions().await.len(), 3);
+}
+
+/// A volume comes before the others, so each folder takes the next number.
+#[tokio::test]
+async fn a_series_that_is_numbered_again_moves_nobody() {
+    let home = Home::new().await;
+    let titles = [("1", "Le Phare"), ("2", "La Mer du Nord"), ("3", "Le Puits")];
+    // Folders, files side by side, and files whose tags say nothing.
+    let places = |number: &str| {
+        [("Saga/Tome {}/1.mp3", 1), ("Cycle/Tome {}.mp3", 1), ("Suite/Tome {}/1.mp3", 0)]
+            .map(|(place, tagged)| (place.replace("{}", number), tagged == 1))
+    };
+    let sound = |title: &str, tagged: bool| match tagged {
+        true => mp3(&[("TALB", title)]),
+        false => mp3(&[("TXXX", title)]),
+    };
+    for (number, title) in titles {
+        for (path, tagged) in places(number) {
+            home.add(&path, sound(title, tagged));
+        }
+    }
+    home.scan().await;
+    let mut expected = Vec::new();
+    for (path, id) in home.books().await {
+        home.listen(id, id).await;
+        let next = [("e 3", "e 4"), ("e 2", "e 3"), ("e 1", "e 2")];
+        let next = next.iter().fold(path, |path, (from, to)| path.replace(from, to));
+        expected.push((next, id));
+    }
+    for number in (1..=3).rev() {
+        home.rename(&format!("Saga/Tome {number}"), &format!("Saga/Tome {}", number + 1));
+        home.rename(&format!("Suite/Tome {number}"), &format!("Suite/Tome {}", number + 1));
+        home.rename(&format!("Cycle/Tome {number}.mp3"), &format!("Cycle/Tome {}.mp3", number + 1));
+    }
+    for (path, tagged) in places("1") {
+        home.add(&path, sound("Le Tout Premier Livre", tagged));
+    }
+    let outcome = home.scan().await;
+    assert_eq!(counts(&outcome), [12, 3, 9, 0, 0], "{outcome}");
+    assert_eq!(home.positions().await, expected);
+    assert_eq!(home.book(home.id("Saga/Tome 1").await).await["title"], "Le Tout Premier Livre");
+    assert_eq!(counts(&home.scan().await), [12, 0, 0, 0, 0]);
 }
 
 #[tokio::test]
@@ -829,6 +921,35 @@ async fn several_books_may_share_a_folder() {
     assert_eq!(home.positions().await, [("Anne Durand".to_owned(), 9)]);
 }
 
+/// Two books in one folder. One of them could be the first part of the other, as
+/// far as anybody knows now.
+#[tokio::test]
+async fn a_file_that_is_refused_does_not_put_two_books_together() {
+    let home = Home::new().await;
+    let add = |title: &str, author: &str| {
+        let tags = [("TALB", title), ("TPE1", author)];
+        home.add(&format!("Contes/{title}.mp3"), mp3(&tags));
+    };
+    add("La Clef", "Anne");
+    add("Le Puits", "Anne");
+    home.scan().await;
+    let books = home.books().await;
+    add("La Clef", "Anne Durand");
+    add("Le Puits", "Anne Durand");
+    settle(&home.root);
+    let file = home.root.join("Contes/La Clef.mp3");
+    if !refuse(&file) {
+        return;
+    }
+    let outcome = home.scan_now().await;
+    assert_eq!(home.books().await, books);
+    assert_eq!(problems(&home, &outcome), pairs(&[("Contes/La Clef.mp3", "file_unreadable")]));
+    allow(&file);
+    assert_eq!(counts(&home.scan_now().await), [2, 0, 2, 0, 0]);
+    assert_eq!(home.books().await, books);
+    assert_eq!(home.rows("select path, id from item").await.len(), 2);
+}
+
 #[tokio::test]
 async fn a_broken_file_stops_nothing() {
     let home = Home::new().await;
@@ -972,6 +1093,111 @@ async fn chapters_come_from_the_tags_or_from_the_files() {
         home.add("Trois/a.mp3", with_tag(&tag));
         home.scan().await;
     }
+}
+
+#[tokio::test]
+async fn chapters_of_the_file_beside_a_book_leave_with_it() {
+    let home = Home::new().await;
+    home.add("x/1.m4b", M4B);
+    home.add("x/2.m4b", M4B);
+    home.scan().await;
+    let id = home.id("x").await;
+    let own = home.book(id).await["chapters"].clone();
+    let four: Vec<_> =
+        (0..4).map(|at| json!({ "start": at, "title": format!("{at} h") })).collect();
+    let with = json!({ "title": "Le Phare", "chapters": four }).to_string();
+
+    // It leaves, then it stays without them.
+    home.add("x/metadata.json", &with);
+    home.scan().await;
+    assert_eq!(home.book(id).await["chapters"][2]["title"], "2 h");
+    fs::remove_file(home.root.join("x/metadata.json")).unwrap();
+    home.scan().await;
+    assert_eq!(home.book(id).await["chapters"], own);
+    home.add("x/metadata.json", &with);
+    home.scan().await;
+    home.add("x/metadata.json", json!({ "title": "Le Phare" }).to_string());
+    home.scan().await;
+    assert_eq!(home.book(id).await["chapters"], own);
+
+    // While it has them, no sound is opened for them.
+    home.add("x/metadata.json", &with);
+    home.scan().await;
+    poison(&home.root.join("x/2.m4b"));
+    home.add("x/metadata.json", with.replace("2 h", "deux"));
+    assert_eq!(problems(&home, &home.scan().await), vec![]);
+    assert_eq!(home.book(id).await["chapters"][2]["title"], "deux");
+}
+
+/// The chapters inside a file are not known when those beside it leave.
+#[tokio::test]
+async fn a_refused_file_gives_its_name_and_its_chapters_later() {
+    let home = Home::new().await;
+    home.add("x/1.m4b", M4B);
+    home.add("x/2.mp3", mp3(&[("TIT2", "Fin")]));
+    home.scan().await;
+    let id = home.id("x").await;
+    let own = home.book(id).await;
+    let chapters = [json!({ "start": 0, "title": "Un" }), json!({ "start": 1, "title": "Deux" })];
+    home.add("x/metadata.json", json!({ "chapters": chapters }).to_string());
+    home.scan().await;
+    fs::remove_file(home.root.join("x/metadata.json")).unwrap();
+    home.add("x/2.mp3", mp3(&[("TALB", "Un autre livre"), ("TIT2", "Fin")]));
+    settle(&home.root);
+    let file = home.root.join("x/1.m4b");
+    if !refuse(&file) {
+        return;
+    }
+    let outcome = home.scan_now().await;
+    assert_eq!(problems(&home, &outcome), pairs(&[("x/1.m4b", "file_unreadable")]));
+    let book = home.book(id).await;
+    assert_eq!((&book["title"], book["chapters"].as_array().unwrap().len()), (&own["title"], 2));
+    allow(&file);
+    home.scan_now().await;
+    let book = home.book(id).await;
+    assert_eq!((&book["title"], &book["chapters"]), (&own["title"], &own["chapters"]));
+}
+
+/// What it said is known, and stays until it can be read again.
+#[tokio::test]
+async fn a_metadata_json_that_is_refused_takes_nothing_away() {
+    let home = Home::new().await;
+    let json = home.root.join("x/metadata.json");
+    let chapters = [json!({ "start": 0, "title": "Un" }), json!({ "start": 1, "title": "Deux" })];
+    home.add("x/1.mp3", mp3(&[("TALB", "Faux titre"), ("TIT2", "a")]));
+    home.add("x/2.mp3", mp3(&[("TALB", "Faux titre"), ("TIT2", "b")]));
+    home.add("x/metadata.json", json!({ "title": "Le Phare", "chapters": chapters }).to_string());
+    home.scan().await;
+    let id = home.id("x").await;
+    let before = home.book(id).await;
+    home.add("x/1.mp3", mp3(&[("TALB", "Autre titre"), ("TIT2", "c")]));
+    home.add("x/3.mp3", mp3(&[("TALB", "Faux titre"), ("TIT2", "d")]));
+    settle(&home.root);
+    if !refuse(&json) {
+        return;
+    }
+    let asked = async || {
+        home.server
+            .app
+            .db
+            .write(
+                move |t| Ok(t.execute("update item set fingerprint = null where id = ?1", [id])?),
+            )
+            .await
+            .unwrap()
+    };
+    for _ in 0..2 {
+        home.scan_now().await;
+        let book = home.book(id).await;
+        assert_eq!((&book["title"], &book["files"]), (&before["title"], &json!(3)));
+        assert_eq!(book["chapters"], before["chapters"]);
+        // Also when somebody asks to read all of it again.
+        asked().await;
+    }
+    allow(&json);
+    home.scan_now().await;
+    let book = home.book(id).await;
+    assert_eq!((&book["title"], &book["chapters"]), (&before["title"], &before["chapters"]));
 }
 
 #[tokio::test]

@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     Problem, QUIET, Reason, blocking,
-    book::{self, Content, Track},
+    book::{self, Content, Separate, Track},
     cover::{self, Cover},
     store::{self, Known, Place},
     walk::{self, Book, MAX_WATCHED, Walk},
@@ -103,6 +103,7 @@ pub async fn library(app: &App, task: &Task, library: i64) -> Result<bool> {
         })
         .await?;
     let again = has_new || scan.outcome.waiting > 0;
+    scan.outcome.books = scan.seen.len() as i64;
     scan.outcome.finished_at = Some(now_ms());
     let memory = Memory { outcome: scan.outcome, broken: scan.broken };
     app.db
@@ -140,13 +141,8 @@ pub async fn one_book(app: &App, task: &Task, item: i64) -> Result<bool> {
     // Somebody repaired its files, or wants to know.
     scan.before.broken.clear();
     scan.enter(folder, &root);
-    if let Some(mut walk) = scan.open(&path).await? {
-        let (back, found) = on_a_thread(&task.stop, move || {
-            let found = walk.next();
-            Ok((walk, found))
-        })
-        .await?;
-        walk = back;
+    if let Some(walk) = scan.open(&path).await? {
+        let (walk, found) = scan.next(walk).await?;
         if let Some(found) = found {
             scan.visit(found).await?;
         }
@@ -264,6 +260,9 @@ struct Scan<'a> {
     shelves: Vec<PathBuf>,
     leaves: Vec<PathBuf>,
     outcome: Outcome,
+    /// Folders where all the files are new, to read when the others have their
+    /// books. `None` when nothing can wait any more.
+    later: Option<Vec<String>>,
 }
 
 impl<'a> Scan<'a> {
@@ -291,6 +290,7 @@ impl<'a> Scan<'a> {
             shelves: Vec::new(),
             leaves: Vec::new(),
             outcome: Outcome::default(),
+            later: None,
         })
     }
 
@@ -307,13 +307,10 @@ impl<'a> Scan<'a> {
     async fn folder(&mut self, task: &Task, progress: impl Fn(f64) -> u16) -> Result<()> {
         let Some(mut walk) = self.open("").await? else { return Ok(()) };
         let (mut total, mut reported) = (0, Instant::now());
+        self.later = Some(Vec::new());
         loop {
             self.stop.check()?;
-            let (back, found) = on_a_thread(self.stop, move || {
-                let found = walk.next();
-                Ok((walk, found))
-            })
-            .await?;
+            let (back, found) = self.next(walk).await?;
             walk = back;
             let Some(found) = found else { break };
             if reported.elapsed() >= REPORT {
@@ -330,11 +327,24 @@ impl<'a> Scan<'a> {
         }
         self.shelves.extend(walk.shelves);
         self.leaves.extend(walk.leaves);
-        // The disk may have left while it was being read.
-        if self.open("").await?.is_some() {
-            self.find_missing(&walk.unreadable).await?;
+        for folder in self.later.take().unwrap_or_default() {
+            self.stop.check()?;
+            let Some(one) = self.open(&folder).await? else { return Ok(()) };
+            let (one, found) = self.next(one).await?;
+            walk.unreadable.extend(one.unreadable);
+            if let Some(found) = found {
+                self.visit(found).await?;
+            }
         }
-        Ok(())
+        self.find_missing(&walk.unreadable).await
+    }
+
+    async fn next(&self, mut walk: Walk) -> Result<(Walk, Option<Book>)> {
+        on_a_thread(self.stop, move || {
+            let found = walk.next();
+            Ok((walk, found))
+        })
+        .await
     }
 
     /// `None` if the folder cannot be read, or lost everything at once: a disk
@@ -411,6 +421,16 @@ impl<'a> Scan<'a> {
                 continue;
             }
             let (book, is_separate) = self.is_separate(book).await?;
+            let is_separate = match is_separate {
+                Ok(is_separate) => is_separate,
+                Err(problem) => {
+                    self.outcome.add_problem(problem);
+                    if self.leave(&book).await? {
+                        continue;
+                    }
+                    false
+                }
+            };
             if !is_separate {
                 self.book(book).await?;
                 continue;
@@ -425,8 +445,8 @@ impl<'a> Scan<'a> {
         Ok(())
     }
 
-    /// Whatever is known there stays as it is.
-    async fn leave(&mut self, book: &Book) -> Result<()> {
+    /// Whatever is known there stays as it is. Tells whether something is.
+    async fn leave(&mut self, book: &Book) -> Result<bool> {
         let folder = self.folder;
         let mut paths = vec![book.path.clone()];
         paths.extend(book.sounds.iter().map(|file| file.path.clone()));
@@ -438,9 +458,9 @@ impl<'a> Scan<'a> {
                 Ok(known.collect::<Result<Vec<_>>>()?.into_iter().flatten().map(|k| k.id).collect())
             })
             .await?;
-        self.outcome.books += known.len() as i64;
+        let is_known = !known.is_empty();
         self.seen.extend(known);
-        Ok(())
+        Ok(is_known)
     }
 
     /// No file of this folder could be read, and none of them changed.
@@ -472,9 +492,9 @@ impl<'a> Scan<'a> {
     }
 
     /// Whether the files of a folder are as many books.
-    async fn is_separate(&self, book: Book) -> Result<(Book, bool)> {
+    async fn is_separate(&self, book: Book) -> Result<(Book, Separate)> {
         if book.sounds.len() < 2 || book.sounds.iter().any(|file| file.disc.is_some()) {
-            return Ok((book, false));
+            return Ok((book, Ok(false)));
         }
         let folder = self.folder;
         let place = |file: &walk::File| (file.path.clone(), file.fingerprint());
@@ -505,7 +525,7 @@ impl<'a> Scan<'a> {
             })
             .await?;
         if let Some(decided) = decided {
-            return Ok((book, decided));
+            return Ok((book, Ok(decided)));
         }
         let (root, stop) = (self.root.clone(), self.stop.clone());
         on_a_thread(self.stop, move || {
@@ -543,8 +563,21 @@ impl<'a> Scan<'a> {
         let is_same = known.as_ref().is_some_and(|(_, tracks)| {
             book.sounds.iter().any(|file| tracks.iter().any(|track| track.is(file)))
         });
-        let known = if is_same { known } else { self.moved(&book).await?.or(known) };
-        let (known, tracks) = known.unzip();
+        let moved = if is_same { None } else { self.moved(&book).await? };
+        // The book that was here may be in a folder that comes later, with the
+        // positions of people.
+        if known.is_some()
+            && !is_same
+            && moved.is_none()
+            && let Some(later) = &mut self.later
+        {
+            let folder = book.folder().to_owned();
+            if later.last() != Some(&folder) {
+                later.push(folder);
+            }
+            return Ok(());
+        }
+        let (known, tracks) = moved.or(known).unzip();
 
         let (root, stop) = (self.root.clone(), self.stop.clone());
         let data_dir = self.app.data_dir.clone();
@@ -578,12 +611,10 @@ impl<'a> Scan<'a> {
             .app
             .db
             .write(move |t| store::write(t, &place, known, &fingerprint, &content, cover));
-        self.seen.insert(written.await?);
-        self.outcome.books += 1;
-        if is_new {
-            self.outcome.added += 1;
-        } else {
-            self.outcome.changed += 1;
+        // The books beside one that waited are looked at twice.
+        if self.seen.insert(written.await?) {
+            let count = if is_new { &mut self.outcome.added } else { &mut self.outcome.changed };
+            *count += 1;
         }
         Ok(())
     }
@@ -591,7 +622,6 @@ impl<'a> Scan<'a> {
     async fn unchanged(&mut self, known: &Known, book: &Book) -> Result<()> {
         let id = known.id;
         self.seen.insert(id);
-        self.outcome.books += 1;
         if known.is_missing {
             let sql = "update item set missing_at = null where id = ?1";
             self.app.db.write(move |t| Ok(t.execute(sql, [id])?)).await?;
@@ -659,6 +689,10 @@ impl<'a> Scan<'a> {
     }
 
     async fn find_missing(&mut self, unreadable: &[String]) -> Result<()> {
+        // The disk may have left while it was being read.
+        if self.open("").await?.is_none() {
+            return Ok(());
+        }
         let (folder, mut after) = (self.folder, String::new());
         loop {
             let page = self.app.db.read(move |c| store::page(c, folder, &after)).await?;
