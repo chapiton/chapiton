@@ -2,11 +2,9 @@
 //! header may be absent, or tell the length of the first of several files that
 //! were joined, and guessing from the bitrate is wrong when it varies.
 
-use std::{
-    fs::File,
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
-};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 
+use super::source::Source;
 use crate::{Result, jobs::Stop};
 
 /// Enough for the header of any frame.
@@ -51,7 +49,7 @@ impl Frame {
 type Parse = fn(&[u8; HEADER]) -> Option<Frame>;
 
 /// `None` if there is no sound in it.
-pub fn mp3(file: &File, stop: &Stop) -> Result<Option<Sound>> {
+pub fn mp3(file: &Source, stop: &Stop) -> Result<Option<Sound>> {
     let mut stream = Stream::new(file, parse_mp3, stop)?;
     let Some((start, first)) = stream.next(0)? else { return Ok(None) };
     let end = stream.end;
@@ -65,7 +63,7 @@ pub fn mp3(file: &File, stop: &Stop) -> Result<Option<Sound>> {
     stream.count(start).map(|samples| Some(sound(first, samples)))
 }
 
-pub fn aac(file: &File, stop: &Stop) -> Result<Option<Sound>> {
+pub fn aac(file: &Source, stop: &Stop) -> Result<Option<Sound>> {
     let mut stream = Stream::new(file, parse_aac, stop)?;
     let Some((start, first)) = stream.next(0)? else { return Ok(None) };
     stream.count(start).map(|samples| Some(sound(first, samples)))
@@ -80,7 +78,7 @@ fn sound(frame: Frame, samples: u64) -> Sound {
 }
 
 struct Stream<'a> {
-    reader: BufReader<&'a File>,
+    reader: BufReader<&'a Source>,
     at: u64,
     end: u64,
     parse: Parse,
@@ -88,7 +86,7 @@ struct Stream<'a> {
 }
 
 impl<'a> Stream<'a> {
-    fn new(file: &'a File, parse: Parse, stop: &'a Stop) -> io::Result<Self> {
+    fn new(file: &'a Source, parse: Parse, stop: &'a Stop) -> io::Result<Self> {
         let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut end = reader.seek(SeekFrom::End(0))?;
         if end > 128 {
@@ -317,10 +315,10 @@ mod tests {
     use super::*;
     use crate::Error;
 
-    fn file(content: &[u8]) -> File {
+    fn file(content: &[u8]) -> Source {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(content).unwrap();
-        file
+        file.into()
     }
 
     /// Frames of 128 kb/s at 44,100 Hz: 417.96 bytes on average.

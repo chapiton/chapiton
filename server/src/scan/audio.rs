@@ -1,7 +1,6 @@
 //! What an audio file says about itself. Nothing else opens one.
 
 use std::{
-    fs::File,
     io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom},
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
@@ -19,7 +18,7 @@ use lofty::{
 };
 use mp4ameta::{DataIdent, ReadConfig};
 
-use super::{cover, frames, id3, names, tags::Tags};
+use super::{cover, frames, id3, names, source::Source, tags::Tags};
 use crate::{Error, Result, jobs::Stop};
 
 /// The files that make a book, and what a browser calls them.
@@ -76,13 +75,22 @@ pub fn is_unplayable(name: &str) -> bool {
     OTHERS.contains(&extension(name).as_str())
 }
 
-/// Reads one file. Any error other than `Interrupted` means that it is broken.
+/// Reads one file. An `Error::Io` comes from the disk, and says nothing about
+/// the file.
 pub fn read(path: &Path, picture: bool, stop: &Stop) -> Result<Sound> {
     stop.check()?;
+    read_source(&Source::open(path)?, &extension(&path.to_string_lossy()), picture, stop)
+}
+
+fn read_source(file: &Source, extension: &str, picture: bool, stop: &Stop) -> Result<Sound> {
     // These readers meet every kind of damaged file, and one of them could
     // panic: that file is broken, and the others are read.
-    let sound = catch_unwind(AssertUnwindSafe(|| open(path, picture, stop)));
-    let mut sound = sound.unwrap_or(Err(BROKEN))?;
+    let sound = catch_unwind(AssertUnwindSafe(|| open(file, extension, picture, stop)));
+    file.check()?;
+    let mut sound = match sound {
+        Ok(Err(Error::Interrupted)) => return Err(Error::Interrupted),
+        sound => sound.unwrap_or(Err(BROKEN)).map_err(|_| BROKEN)?,
+    };
     if !(1..=MAX_DURATION).contains(&sound.duration_ms) {
         return Err(BROKEN);
     }
@@ -96,40 +104,25 @@ pub fn read(path: &Path, picture: bool, stop: &Stop) -> Result<Sound> {
 
 const BROKEN: Error = Error::BadRequest("this audio file cannot be read");
 
-/// Tells a damaged file from one that the system could not read this time.
-fn broken(error: impl std::error::Error + 'static) -> Error {
-    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
-    while let Some(error) = cause {
-        if let Some(error) = error.downcast_ref::<io::Error>()
-            && !matches!(error.kind(), ErrorKind::UnexpectedEof | ErrorKind::InvalidData)
-        {
-            return Error::Io(error.kind().into());
-        }
-        cause = error.source();
-    }
-    BROKEN
-}
-
-fn open(path: &Path, picture: bool, stop: &Stop) -> Result<Sound> {
-    let file = File::open(path)?;
-    match extension(&path.to_string_lossy()).as_str() {
-        "mp3" => open_frames(&file, "mp3", frames::mp3(&file, stop)?, picture),
-        "aac" => open_frames(&file, "aac", frames::aac(&file, stop)?, picture),
-        "m4b" | "m4a" | "mp4" => open_mp4(&file, picture),
-        _ => open_other(&file, picture),
+fn open(file: &Source, extension: &str, picture: bool, stop: &Stop) -> Result<Sound> {
+    match extension {
+        "mp3" => open_frames(file, "mp3", frames::mp3(file, stop)?, picture),
+        "aac" => open_frames(file, "aac", frames::aac(file, stop)?, picture),
+        "m4b" | "m4a" | "mp4" => open_mp4(file, picture),
+        _ => open_other(file, picture),
     }
 }
 
 /// Stops a reader that follows a crafted file: without it, a hundred bytes in
 /// the right place announce billions of chapters.
 struct Limited<'a> {
-    reader: BufReader<&'a File>,
+    reader: BufReader<&'a Source>,
     bytes: usize,
     reads: usize,
 }
 
 impl<'a> Limited<'a> {
-    fn new(file: &'a File) -> io::Result<Self> {
+    fn new(file: &'a Source) -> io::Result<Self> {
         let mut reader = BufReader::new(file);
         reader.rewind()?;
         Ok(Self { reader, bytes: MAX_READ, reads: MAX_READS })
@@ -170,7 +163,7 @@ impl Seek for Limited<'_> {
 
 /// These two formats only have ID3 tags.
 fn open_frames(
-    file: &File,
+    file: &Source,
     codec: &'static str,
     frames: Option<frames::Sound>,
     picture: bool,
@@ -192,10 +185,10 @@ fn open_frames(
     Ok(sound)
 }
 
-fn open_mp4(file: &File, picture: bool) -> Result<Sound> {
+fn open_mp4(file: &Source, picture: bool) -> Result<Sound> {
     let options = ParseOptions::new().read_tags(false);
     let mp4 = Mp4File::read_from(&mut Limited::new(file)?, options);
-    let mp4 = mp4.map_err(broken)?;
+    let mp4 = mp4.map_err(|_| BROKEN)?;
     let properties = mp4.properties();
     let mut sound = Sound {
         duration_ms: properties.duration().as_millis() as i64,
@@ -260,8 +253,8 @@ fn open_mp4(file: &File, picture: bool) -> Result<Sound> {
     Ok(sound)
 }
 
-fn open_other(file: &File, picture: bool) -> Result<Sound> {
-    let probe = Probe::new(Limited::new(file)?).guess_file_type().map_err(broken)?;
+fn open_other(file: &Source, picture: bool) -> Result<Sound> {
+    let probe = Probe::new(Limited::new(file)?).guess_file_type().map_err(|_| BROKEN)?;
     let kind = probe.file_type().ok_or(BROKEN)?;
     // Sound that can be played stays, even if its tags are damaged or huge.
     let options = ParseOptions::new;
@@ -273,34 +266,39 @@ fn open_other(file: &File, picture: bool) -> Result<Sound> {
     read_other(file, kind, options().read_tags(false), picture)
 }
 
-fn read_other(file: &File, kind: FileType, options: ParseOptions, picture: bool) -> Result<Sound> {
+fn read_other(
+    file: &Source,
+    kind: FileType,
+    options: ParseOptions,
+    picture: bool,
+) -> Result<Sound> {
     let mut reader = Limited::new(file)?;
     let mut sound = Sound::default();
     match kind {
         FileType::Flac => {
-            let mut flac = FlacFile::read_from(&mut reader, options).map_err(broken)?;
+            let mut flac = FlacFile::read_from(&mut reader, options).map_err(|_| BROKEN)?;
             sound.set("flac", (*flac.properties()).into());
             sound.picture = first_picture(&mut flac);
             sound.add_comments(flac.vorbis_comments_mut());
         }
         FileType::Opus => {
-            let mut opus = OpusFile::read_from(&mut reader, options).map_err(broken)?;
+            let mut opus = OpusFile::read_from(&mut reader, options).map_err(|_| BROKEN)?;
             sound.set("opus", (*opus.properties()).into());
             sound.add_comments(Some(opus.vorbis_comments_mut()));
         }
         FileType::Vorbis => {
-            let mut vorbis = VorbisFile::read_from(&mut reader, options).map_err(broken)?;
+            let mut vorbis = VorbisFile::read_from(&mut reader, options).map_err(|_| BROKEN)?;
             sound.set("vorbis", (*vorbis.properties()).into());
             sound.add_comments(Some(vorbis.vorbis_comments_mut()));
         }
         FileType::Wav => {
             let wav = WavFile::read_from(&mut reader, { options }.read_tags(false));
-            sound.set("pcm", (*wav.map_err(broken)?.properties()).into());
+            sound.set("pcm", (*wav.map_err(|_| BROKEN)?.properties()).into());
             sound.add_chunk(file, picture)?;
         }
         FileType::Aiff => {
             let aiff = AiffFile::read_from(&mut reader, { options }.read_tags(false));
-            sound.set("pcm", aiff.map_err(broken)?.properties().clone().into());
+            sound.set("pcm", aiff.map_err(|_| BROKEN)?.properties().clone().into());
             sound.add_chunk(file, picture)?;
         }
         _ => return Err(BROKEN),
@@ -329,7 +327,7 @@ impl Sound {
         self.picture = self.picture.take().or_else(|| first_picture(comments));
     }
 
-    fn add_chunk(&mut self, file: &File, picture: bool) -> Result<()> {
+    fn add_chunk(&mut self, file: &Source, picture: bool) -> Result<()> {
         let mut reader = BufReader::new(file);
         reader.rewind()?;
         if id3::find(&mut reader)? {
@@ -343,5 +341,62 @@ impl Sound {
         if self.chapters.len() < MAX_CHAPTERS {
             self.chapters.push((start, names::clip(&title, names::MAX_NAME)));
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    fn open(content: &[u8]) -> Source {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(content).unwrap();
+        file.into()
+    }
+
+    /// Every format, each time with one more answer of the disk.
+    #[test]
+    fn a_disk_that_refuses_leaves_nothing_unsaid() {
+        let mp3 = include_bytes!("../../tests/fixtures/plain.mp3");
+        // A title, then a picture that is larger than what is read at once.
+        let tag =
+            b"ID3\x03\0\0\0\x01\x1d\x22TALB\0\0\0\x05\0\0\0VentAPIC\0\0\x4e\x89\0\0\0a\0\x03\0";
+        let tag = [&tag[..], &[1; 20_100]].concat();
+        let chunk = [b"id3 ", &(tag.len() as u32).to_le_bytes()[..], &tag].concat();
+        let wav = [
+            b"RIFF\0\x80\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0",
+            &b"data\x40\x1f\0\0"[..],
+            &[0x80; 8000],
+            &chunk,
+        ]
+        .concat();
+        let mut silent = Vec::new();
+        for (extension, content) in [
+            ("mp3", &[&tag[..], mp3].concat()[..]),
+            ("mp3", mp3),
+            ("m4b", include_bytes!("../../tests/fixtures/chapters.m4b")),
+            ("flac", include_bytes!("../../tests/fixtures/silence.flac")),
+            ("opus", include_bytes!("../../tests/fixtures/silence.opus")),
+            ("wav", &wav),
+        ] {
+            let read = |file: &Source| read_source(file, extension, true, &Stop::default());
+            let (file, all) = (open(content), usize::MAX);
+            let whole = read(&file).unwrap();
+            let has_tag = content.starts_with(b"ID3") || extension == "wav";
+            assert_eq!(whole.picture.is_some() && whole.tags.album() == "Vent", has_tag);
+            let needed = all - file.answers.get();
+            for answers in 0..needed {
+                let file = open(content);
+                file.answers.set(answers);
+                match read(&file) {
+                    Err(Error::Io(error)) if error.kind() == ErrorKind::TimedOut => {}
+                    found => silent.push((extension, answers, needed, found.err())),
+                }
+            }
+        }
+        assert!(silent.is_empty(), "{silent:?}");
     }
 }

@@ -30,6 +30,7 @@ mod json;
 mod libraries;
 mod names;
 pub mod run;
+mod source;
 pub mod store;
 mod tags;
 pub mod walk;
