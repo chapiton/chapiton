@@ -22,10 +22,10 @@ People who get lost easily must be able to use Chapiton alone. This rule wins ov
 3. **Listening**: streaming that can start anywhere, a position that is never lost and is the same on every device.
 4. **Search**, series, authors, and lists such as in progress and finished.
 5. **Requests**: look for a book, download it, check it, put it in the library. A book already there is never fetched
-   again.
-6. **Moving in and staying safe**: import positions from Audiobookshelf, back up and restore the database.
-7. **Audiobookshelf apps** work with this server until ours exist.
-8. Later: **photos of authors and narrators**. The database has a place for them (`person.photo`).
+   again. Found with the Audible catalogue and Prowlarr, downloaded with qBittorrent or TorBox.
+6. **Moving in and staying safe**: import people and positions from Audiobookshelf, back up and restore the database.
+   The apps of Audiobookshelf are not supported.
+7. Later: **photos of authors and narrators**. The database has a place for them (`person.photo`).
 
 It must be easy to install: one container, one folder of books, and everything else chosen in the page. Nothing is set
 in a file that can be found by itself or tested with a button.

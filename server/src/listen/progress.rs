@@ -1,0 +1,279 @@
+//! Where each person is in each book.
+//!
+//! The newest report wins, by the time when the person was there and not by the
+//! time when it arrives. Only what was heard moves a position: a player that
+//! has just loaded says 0, and a tap on a chapter is not yet a choice.
+
+use std::collections::BTreeSet;
+
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::StatusCode,
+};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use serde::{Deserialize, Serialize};
+
+use super::{MAX_POSITION_MS, MINUTE_MS, duration, history, within};
+use crate::{
+    Error, Result,
+    accounts::User,
+    app::{App, now_ms},
+};
+
+const MAX_REPORTS: usize = 200;
+/// In the year 5138. Sums of two dates below it never overflow.
+const MAX_DATE: i64 = 100_000_000_000_000;
+
+#[derive(Serialize)]
+pub struct Progress {
+    item_id: i64,
+    position_ms: i64,
+    listened_at: i64,
+    started_at: i64,
+    finished_at: Option<i64>,
+}
+
+impl Progress {
+    /// Reads position_ms, listened_at, started_at and finished_at, from the
+    /// column number `first`.
+    pub fn read(row: &Row, first: usize, item: i64, duration: i64) -> rusqlite::Result<Self> {
+        Ok(Self {
+            item_id: item,
+            position_ms: within(row.get(first)?, duration),
+            listened_at: row.get(first + 1)?,
+            started_at: row.get(first + 2)?,
+            finished_at: row.get(first + 3)?,
+        })
+    }
+}
+
+pub fn find(connection: &Connection, user: i64, item: i64) -> Result<Option<Progress>> {
+    let progress = connection
+        .prepare_cached(
+            "select duration_ms, position_ms, listened_at, started_at, finished_at
+             from progress join item on item.id = item_id where user_id = ?1 and item_id = ?2",
+        )?
+        .query_row([user, item], |row| Progress::read(row, 1, item, row.get(0)?))
+        .optional()?;
+    Ok(progress)
+}
+
+#[derive(Deserialize)]
+pub struct Report {
+    /// Not in a report about the book of the address.
+    #[serde(default)]
+    item_id: i64,
+    /// Without it, or at 0, only `finished` counts.
+    position_ms: Option<i64>,
+    /// When the person was there, by the clock of the device.
+    listened_at: i64,
+    /// How much was heard since the last report, in real time at any speed.
+    listened_ms: Option<i64>,
+    finished: Option<bool>,
+}
+
+#[derive(Deserialize)]
+pub struct OneReport {
+    sent_at: Option<i64>,
+    #[serde(flatten)]
+    report: Report,
+}
+
+/// What a phone kept while it was offline.
+#[derive(Deserialize)]
+pub struct Queue {
+    /// What the clock of the device says now, so that a wrong one is noticed.
+    sent_at: Option<i64>,
+    reports: Vec<Report>,
+}
+
+/// Answers with the position that is now stored, or null.
+pub async fn save(
+    State(app): State<App>,
+    user: User,
+    Path(item): Path<i64>,
+    Json(OneReport { sent_at, mut report }): Json<OneReport>,
+) -> Result<Json<Option<Progress>>> {
+    report.item_id = item;
+    app.db
+        .write(move |t| {
+            duration(t, item)?;
+            save_all(t, &user, sent_at, vec![report])?;
+            find(t, user.id, item)
+        })
+        .await
+        .map(Json)
+}
+
+/// Answers with the positions that are now stored for these books. A book that
+/// was deleted meanwhile is left out: it must not hold up the others.
+pub async fn save_queue(
+    State(app): State<App>,
+    user: User,
+    Json(queue): Json<Queue>,
+) -> Result<Json<Vec<Progress>>> {
+    if queue.reports.len() > MAX_REPORTS {
+        return Err(Error::BadRequest("200 reports at most"));
+    }
+    app.db
+        .write(move |t| {
+            let items: BTreeSet<_> = queue.reports.iter().map(|report| report.item_id).collect();
+            save_all(t, &user, queue.sent_at, queue.reports)?;
+            find_all(t, user.id, items)
+        })
+        .await
+        .map(Json)
+}
+
+fn find_all(
+    connection: &Connection,
+    user: i64,
+    items: impl IntoIterator<Item = i64>,
+) -> Result<Vec<Progress>> {
+    items.into_iter().filter_map(|item| find(connection, user, item).transpose()).collect()
+}
+
+fn save_all(
+    t: &Transaction,
+    user: &User,
+    sent_at: Option<i64>,
+    mut reports: Vec<Report>,
+) -> Result<()> {
+    for report in &mut reports {
+        report.listened_at = report.listened_at.clamp(0, MAX_DATE);
+    }
+    reports.sort_by_key(|report| report.listened_at);
+    let newest = reports.last().map_or(0, |report| report.listened_at);
+    let now = now_ms();
+    // Nobody listened in the future: without `sent_at`, a clock that is ahead
+    // is still noticed.
+    let clock = sent_at.map_or(newest.max(now), |sent_at| sent_at.clamp(0, MAX_DATE));
+    for report in reports {
+        let mut at = report.listened_at + correction(now, clock);
+        if at > now + MINUTE_MS {
+            // This clock was wrong for a while, and is right again.
+            at = report.listened_at + correction(now, newest);
+        }
+        apply(t, user, &report, at.max(0), now)?;
+    }
+    Ok(())
+}
+
+/// What to add to the dates of a device whose clock says `clock`. In whole
+/// minutes: the same reports sent again get the same dates, however long the
+/// network takes.
+fn correction(now: i64, clock: i64) -> i64 {
+    (now - clock + MINUTE_MS / 2).div_euclid(MINUTE_MS) * MINUTE_MS
+}
+
+#[derive(Default)]
+struct Stored {
+    position_ms: i64,
+    listened_at: i64,
+    finished_at: Option<i64>,
+}
+
+fn apply(t: &Transaction, user: &User, report: &Report, at: i64, now: i64) -> Result<()> {
+    let duration = match duration(t, report.item_id) {
+        Err(Error::NotFound) => return Ok(()),
+        duration => duration?,
+    };
+    let sql = "select position_ms, listened_at, finished_at from progress
+               where user_id = ?1 and item_id = ?2";
+    let stored = t
+        .prepare_cached(sql)?
+        .query_row([user.id, report.item_id], |row| {
+            Ok(Stored {
+                position_ms: row.get(0)?,
+                listened_at: row.get(1)?,
+                finished_at: row.get(2)?,
+            })
+        })
+        .optional()?;
+    let is_new = stored.is_none();
+    let stored = stored.unwrap_or_default();
+
+    // Whoever has heard something is not at 0: a player says so when it closes.
+    let position = report.position_ms.map(|position| position.clamp(0, MAX_POSITION_MS));
+    let position = position.filter(|position| *position > 0);
+    let heard = match position {
+        Some(position) => {
+            let listened = report.listened_ms.unwrap_or(0);
+            history::add(t, user, report.item_id, position, listened, at)?
+        }
+        None => 0,
+    };
+
+    let at = at.min(now);
+    // The clock of the server was wrong too if it wrote a date in the future.
+    // Waiting for that date would refuse every position until then.
+    let past = |date: i64| if date > now + MINUTE_MS { 0 } else { date };
+    let last_heard = past(stored.listened_at);
+    let last_finished = stored.finished_at.map_or(0, past);
+    let moved = position.filter(|_| heard > 0 && at >= last_heard);
+    let marked = report.finished.filter(|_| at >= last_heard.max(last_finished));
+    if moved.is_none() && marked.is_none() {
+        return Ok(());
+    }
+
+    let position = moved.unwrap_or(stored.position_ms);
+    let finished = marked.unwrap_or_else(|| {
+        // Only one wrong tap away from the end is not the end.
+        let arrived =
+            stored.finished_at.is_some() || history::follows(stored.position_ms, position, heard);
+        // Or it was marked as finished on another device, after this was heard.
+        in_credits(position, duration) && arrived || last_finished > at
+    });
+    t.prepare_cached(
+        "insert into progress (user_id, item_id, position_ms, listened_at, started_at, finished_at)
+         values (?1, ?2, ?3, ?4, ?5, ?6)
+         on conflict (user_id, item_id) do update set position_ms = excluded.position_ms,
+             listened_at = excluded.listened_at, finished_at = excluded.finished_at, hidden = 0",
+    )?
+    .execute(params![
+        user.id,
+        report.item_id,
+        position,
+        if moved.is_some() || is_new { at } else { stored.listened_at },
+        at - heard,
+        finished.then(|| stored.finished_at.unwrap_or(at)),
+    ])?;
+    Ok(())
+}
+
+/// Credits last a minute at most in a long book, and less in a short one: 36
+/// seconds for half an hour. A share of the duration alone would skip the last
+/// chapter of a book of 60 hours.
+fn in_credits(position: i64, duration: i64) -> bool {
+    let credits = (duration / 50).min(MINUTE_MS);
+    // Far beyond the end, the device plays another version of the book, or the
+    // scan has lost a file: nobody knows where the end is.
+    duration > 0 && (duration - credits..=duration + MINUTE_MS).contains(&position)
+}
+
+#[derive(Deserialize)]
+pub struct Items {
+    items: String,
+}
+
+pub async fn of_items(
+    State(app): State<App>,
+    user: User,
+    Query(query): Query<Items>,
+) -> Result<Json<Vec<Progress>>> {
+    let ids = query.items.split(',').filter(|id| !id.is_empty()).take(MAX_REPORTS + 1);
+    let items: Option<Vec<i64>> = ids.map(|id| id.trim().parse().ok()).collect();
+    let items = items.ok_or(Error::BadRequest("items are numbers with commas between them"))?;
+    if items.len() > MAX_REPORTS {
+        return Err(Error::BadRequest("200 books at most"));
+    }
+    app.db.read(move |connection| find_all(connection, user.id, items)).await.map(Json)
+}
+
+/// Takes a book off the home page. Its position stays.
+pub async fn hide(State(app): State<App>, user: User, Path(item): Path<i64>) -> Result<StatusCode> {
+    let sql = "update progress set hidden = 1 where user_id = ?1 and item_id = ?2";
+    let hidden = app.db.write(move |t| Ok(t.execute(sql, [user.id, item])?)).await?;
+    if hidden == 0 { Err(Error::NotFound) } else { Ok(StatusCode::NO_CONTENT) }
+}

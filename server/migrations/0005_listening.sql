@@ -35,6 +35,8 @@ create table listening (
 
 create index listening_by_user on listening (user_id, updated_at, id);
 create index listening_by_item on listening (user_id, item_id, updated_at);
+-- Removing a book must not read everything that everyone listened to.
+create index listening_of_item on listening (item_id);
 
 create table bookmark (
     id          integer primary key,
@@ -45,6 +47,8 @@ create table bookmark (
     created_at  integer not null,
     unique (user_id, item_id, position_ms)
 ) strict;
+
+create index bookmark_of_item on bookmark (item_id);
 
 -- Lists that people make themselves.
 create table list (

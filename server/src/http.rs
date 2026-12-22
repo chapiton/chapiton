@@ -1,23 +1,15 @@
 use std::{net::IpAddr, sync::Arc};
 
 use axum::{
-    Json, Router,
-    extract::{Path, Query, Request, State},
+    Router,
+    extract::{Request, State},
     http::{header, uri::Authority},
     middleware::{self, Next},
     response::Response,
     routing::{any, get},
 };
-use serde::Deserialize;
 
-use crate::{
-    Error, Result, accounts,
-    app::App,
-    backup, browse,
-    catalog::{self, Library, Page, Sort},
-    db::Db,
-    jobs, listen, scan, web,
-};
+use crate::{Error, Result, accounts, app::App, backup, browse, db::Db, jobs, listen, scan, web};
 
 /// `hosts` are the domain names that the server is reached by, if any.
 pub fn router(app: App, hosts: Vec<String>) -> Router {
@@ -47,8 +39,6 @@ fn api(app: &App) -> Router<App> {
         .merge(scan::admin_routes())
         .route_layer(middleware::from_fn(accounts::require_admin));
     Router::new()
-        .route("/libraries", get(libraries))
-        .route("/libraries/{id}/items", get(items))
         .merge(accounts::routes())
         .merge(browse::routes())
         .merge(listen::routes())
@@ -91,29 +81,4 @@ async fn check_host(
 /// Healthy means that the database answers, not only that the port is open.
 async fn healthcheck(State(db): State<Db>) -> Result<&'static str> {
     db.read(|connection| Ok(connection.query_row("select 1", [], |_| Ok("OK"))?)).await
-}
-
-async fn libraries(State(db): State<Db>) -> Result<Json<Vec<Library>>> {
-    db.read(catalog::libraries).await.map(Json)
-}
-
-#[derive(Deserialize)]
-struct PageQuery {
-    #[serde(default)]
-    sort: Sort,
-    after: Option<String>,
-    limit: Option<u32>,
-}
-
-async fn items(
-    State(db): State<Db>,
-    Path(library): Path<i64>,
-    Query(query): Query<PageQuery>,
-) -> Result<Json<Page>> {
-    db.read(move |connection| {
-        let limit = query.limit.unwrap_or(50);
-        catalog::page(connection, library, query.sort, query.after.as_deref(), limit)
-    })
-    .await
-    .map(Json)
 }

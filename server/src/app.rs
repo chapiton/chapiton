@@ -8,7 +8,7 @@ use std::{
 
 use axum::extract::FromRef;
 
-use crate::{accounts::Gate, backup::Turns, db::Db, jobs::Jobs};
+use crate::{accounts::Gate, backup::Turns, db::Db, jobs::Jobs, services::Outside};
 
 /// Cheap to clone.
 #[derive(Clone)]
@@ -17,6 +17,7 @@ pub struct App {
     /// Holds the database and the pictures.
     pub data_dir: Arc<Path>,
     pub jobs: Jobs,
+    pub outside: Outside,
     pub(crate) gate: Arc<Gate>,
     pub(crate) backups: Arc<Turns>,
 }
@@ -27,6 +28,7 @@ impl App {
             db,
             data_dir: data_dir.into(),
             jobs: Jobs::default(),
+            outside: Outside::default(),
             gate: Arc::default(),
             backups: Arc::default(),
         }

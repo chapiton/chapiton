@@ -42,7 +42,7 @@ async fn paging_returns_every_item_once_and_in_order() {
         loop {
             let cursor = after.take();
             let page = db
-                .read(move |c| catalog::page(c, 1, sort, cursor.as_deref(), limit))
+                .read(move |c| catalog::page(c, 1, sort, None, cursor.as_deref(), limit))
                 .await
                 .unwrap();
             assert!(!page.items.is_empty(), "empty page, {sort:?} by {limit}");
