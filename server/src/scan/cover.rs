@@ -20,6 +20,7 @@ use super::book::Picture;
 use crate::{Error, Result};
 
 pub const MAX_SIZE: u64 = 10 * 1024 * 1024;
+pub const TOO_LARGE: Error = Error::BadRequest("a picture has at most 10 MiB");
 /// The longest side of the small picture, in pixels.
 const SMALL: usize = 400;
 const QUALITY: u8 = 82;
@@ -95,12 +96,10 @@ pub fn store(data_dir: &Path, picture: Picture) -> Result<Cover> {
 pub fn keep(data_dir: &Path, temporary: &Temporary) -> Result<Cover> {
     let mut file = File::open(temporary.path())?;
     if file.metadata()?.len() > MAX_SIZE {
-        return Err(Error::BadRequest("a picture has at most 10 MiB"));
+        return Err(TOO_LARGE);
     }
-    let mut head = Vec::new();
-    (&file).take(12).read_to_end(&mut head)?;
-    let kind = kind(&head).ok_or(Error::BadRequest("a cover is a JPEG, PNG or WebP picture"))?;
-    file.rewind()?;
+    let not_a_picture = Error::BadRequest("a cover is a JPEG, PNG or WebP picture");
+    let kind = kind_of(temporary.path())?.ok_or(not_a_picture)?;
     let number = number(&mut file)?;
     file.rewind()?;
 
@@ -130,13 +129,15 @@ pub fn keep(data_dir: &Path, temporary: &Temporary) -> Result<Cover> {
 }
 
 /// Known by its first bytes: names and headers may lie.
-pub fn kind(head: &[u8]) -> Option<&'static str> {
-    match head {
+pub fn kind_of(picture: &Path) -> io::Result<Option<&'static str>> {
+    let mut head = Vec::new();
+    File::open(picture)?.take(12).read_to_end(&mut head)?;
+    Ok(match head[..] {
         [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
         [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some("image/png"),
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
         _ => None,
-    }
+    })
 }
 
 fn number(file: &mut File) -> Result<i64> {

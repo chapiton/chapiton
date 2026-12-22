@@ -26,6 +26,11 @@ const IGNORED: [&str; 7] = [
 ];
 /// Files that another program is still writing.
 const UNFINISHED: [&str; 6] = [".tmp", ".part", ".partial", ".!qb", ".crdownload", ".download"];
+/// Watching a folder costs memory. Beyond this number, the regular scan is
+/// enough for those that only hold one book.
+pub const MAX_WATCHED: usize = 2000;
+/// A library that is all wrong must not fill the memory with reasons.
+const MAX_PROBLEMS: usize = 1000;
 /// The best one first.
 const PICTURES: [&str; 3] = ["cover", "folder", "front"];
 const PICTURE_TYPES: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
@@ -48,14 +53,18 @@ pub struct Book {
     pub sounds: Vec<File>,
     pub json: Option<File>,
     pub picture: Option<File>,
+    /// When a file last came or left, in its folder or in those of its discs.
+    /// Programs that copy a book often keep the dates of the files.
+    pub changed_at: i64,
 }
 
 impl Book {
     /// Each file as a book of its own.
     pub fn split(self) -> impl Iterator<Item = Self> {
-        self.sounds.into_iter().map(|file| Self {
+        self.sounds.into_iter().map(move |file| Self {
             path: file.path.clone(),
             sounds: vec![file],
+            changed_at: self.changed_at,
             ..Self::default()
         })
     }
@@ -70,7 +79,8 @@ impl Book {
 
     /// Something was written there a moment ago: more is probably coming.
     pub fn is_recent(&self, now: i64, quiet_ms: i64) -> bool {
-        self.files().any(|file| (now - file.modified_at).abs() < quiet_ms)
+        let mut dates = self.files().map(|file| file.modified_at).chain([self.changed_at]);
+        dates.any(|date| (now - date).abs() < quiet_ms)
     }
 
     /// Names, sizes and dates. Names are relative to the book: moving it does
@@ -111,6 +121,10 @@ pub struct Walk {
     pub problems: Vec<Problem>,
     /// Folders that could not be read: nobody knows what is in them now.
     pub unreadable: Vec<String>,
+    /// Folders that hold other folders: new books come there.
+    pub shelves: Vec<PathBuf>,
+    /// The other ones, as many as can be watched.
+    pub leaves: Vec<PathBuf>,
     /// Nothing at all in the root.
     pub is_empty: bool,
 }
@@ -130,6 +144,10 @@ impl Iterator for Walk {
             self.unreadable.push(path.clone());
             book = Book { path, ..Book::default() };
         }
+        // What is beside the books of the library has nothing to do with them.
+        if book.path.is_empty() {
+            book.changed_at = 0;
+        }
         self.pending[first..].sort_unstable_by(|a, b| b.cmp(a));
         book.sounds.sort_by_cached_key(|file| (file.disc, text::natural(&file.path)));
         Some(book)
@@ -137,12 +155,10 @@ impl Iterator for Walk {
 }
 
 impl Walk {
-    /// `start` is the first folder to read, empty for all of them.
+    /// `start` is the path of one book, empty for all of them.
     pub fn new(root: &Path, start: &str, data_dir: &Path) -> io::Result<Self> {
         let real = fs::canonicalize(root)?;
-        let is_empty = !fs::read_dir(&real)?.any(|entry| {
-            entry.is_ok_and(|entry| !is_ignored(&entry.file_name().to_string_lossy()))
-        });
+        let is_empty = !has_files(&real)?;
         let mut walk = Self {
             root: root.to_owned(),
             real,
@@ -151,10 +167,15 @@ impl Walk {
             followed: HashSet::new(),
             problems: Vec::new(),
             unreadable: Vec::new(),
+            shelves: Vec::new(),
+            leaves: Vec::new(),
             is_empty,
         };
         match fs::canonicalize(root.join(start)) {
-            Ok(first) if first.starts_with(&walk.real) => walk.pending.push(start.to_owned()),
+            Ok(first) if first.starts_with(&walk.real) => {
+                let folder = start.rsplit_once('/').map_or("", |(folder, _)| folder);
+                walk.pending.push(if first.is_dir() { start } else { folder }.to_owned());
+            }
             Ok(_) => walk.problem(start, Reason::LinkOutside),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -174,7 +195,10 @@ impl Walk {
         book: &mut Book,
         best: &mut (u8, usize),
     ) -> io::Result<()> {
-        let entries = fs::read_dir(self.root.join(folder))?.collect::<io::Result<Vec<_>>>()?;
+        let place = self.root.join(folder);
+        book.changed_at = book.changed_at.max(modified_at(&fs::metadata(&place)?));
+        let pending = self.pending.len();
+        let entries = fs::read_dir(&place)?.collect::<io::Result<Vec<_>>>()?;
         let mut entries: Vec<_> =
             entries.into_iter().map(|entry| (entry.file_name(), entry)).collect();
         // In order, so that two scans find the same thing.
@@ -230,6 +254,11 @@ impl Walk {
                 book.picture = Some(file);
             }
         }
+        let is_shelf = folder.is_empty() || self.pending.len() > pending;
+        let folders = if is_shelf { &mut self.shelves } else { &mut self.leaves };
+        if folders.len() <= MAX_WATCHED {
+            folders.push(place);
+        }
         Ok(())
     }
 
@@ -270,8 +299,22 @@ impl Walk {
     }
 
     fn problem(&mut self, path: &str, reason: Reason) {
-        self.problems.push(Problem::new(&self.root, path, reason));
+        if self.problems.len() < MAX_PROBLEMS {
+            self.problems.push(Problem::new(&self.root, path, reason));
+        }
     }
+}
+
+/// `false` when a disk is not mounted there.
+pub fn has_files(folder: &Path) -> io::Result<bool> {
+    Ok(fs::read_dir(folder)?
+        .any(|entry| entry.is_ok_and(|e| !is_ignored(&e.file_name().to_string_lossy()))))
+}
+
+/// `None` if there is no such file.
+pub fn size_and_date(file: &Path) -> Option<(i64, i64)> {
+    let metadata = fs::metadata(file).ok()?;
+    Some((metadata.len() as i64, modified_at(&metadata)))
 }
 
 /// Not `true` for a folder whose name only starts the same.

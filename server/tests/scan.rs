@@ -1,0 +1,1035 @@
+//! What a scan finds, and above all what it never loses. The sounds are a few
+//! kB of silence: other cases are made from them here.
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use std::{
+    fs::{self, File},
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime},
+};
+
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode},
+};
+use chapiton::{
+    Error, http,
+    jobs::{Kind, Stop, Task},
+    scan::{self, audio, run},
+};
+use common::{LISTENER, Server};
+use http_body_util::BodyExt;
+use rusqlite::params;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+const PLAIN: &[u8] = include_bytes!("fixtures/plain.mp3");
+const VBR: &[u8] = include_bytes!("fixtures/vbr.mp3");
+const M4B: &[u8] = include_bytes!("fixtures/chapters.m4b");
+const FLAC: &[u8] = include_bytes!("fixtures/silence.flac");
+const OPUS: &[u8] = include_bytes!("fixtures/silence.opus");
+/// Of `PLAIN`.
+const SECOND: i64 = 1071;
+
+/// A server with one library, whose only folder is empty at first.
+struct Home {
+    server: Server,
+    root: PathBuf,
+    library: i64,
+    dir: TempDir,
+}
+
+impl Home {
+    async fn new() -> Self {
+        let (server, dir) = (Server::start().await, TempDir::new().unwrap());
+        let root = dir.path().join("books");
+        fs::create_dir(&root).unwrap();
+        let mut home = Self { server, root, library: 0, dir };
+        let (status, library) = home
+            .admin(Method::POST, "/libraries", json!({ "name": "Livres", "folders": [home.root] }))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{library}");
+        home.library = library["id"].as_i64().unwrap();
+        home
+    }
+
+    async fn admin(&self, method: Method, uri: &str, body: Value) -> (StatusCode, Value) {
+        let body = Some(body).filter(|body| !body.is_null());
+        self.server.call(&self.server.admin, method, &format!("/api/v1{uri}"), body).await
+    }
+
+    fn add(&self, path: &str, content: impl AsRef<[u8]>) {
+        let path = self.root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn rename(&self, from: &str, to: &str) {
+        let to = self.root.join(to);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::rename(self.root.join(from), to).unwrap();
+    }
+
+    /// Scans when nothing has changed for a while.
+    async fn scan(&self) -> Value {
+        settle(&self.root);
+        self.scan_now().await
+    }
+
+    async fn scan_now(&self) -> Value {
+        job(&self.server, &scan::LIBRARY, self.library, &Stop::default()).await.unwrap();
+        let (status, outcome) = self
+            .admin(Method::GET, &format!("/libraries/{}/scan", self.library), Value::Null)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        outcome
+    }
+
+    async fn book(&self, id: i64) -> Value {
+        self.admin(Method::GET, &format!("/items/{id}"), Value::Null).await.1
+    }
+
+    /// Path and number of each book that is there, in the order of the paths.
+    async fn books(&self) -> Vec<(String, i64)> {
+        self.rows("select path, id from item where missing_at is null order by path").await
+    }
+
+    async fn id(&self, path: &str) -> i64 {
+        let books = self.books().await;
+        let found = books.iter().find(|(known, _)| known == path);
+        found.unwrap_or_else(|| panic!("{path} is not in {books:?}")).1
+    }
+
+    async fn rows(&self, sql: &'static str) -> Vec<(String, i64)> {
+        let read = self.server.app.db.read(move |c| {
+            let mut statement = c.prepare(sql)?;
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        });
+        read.await.unwrap()
+    }
+
+    /// The listener stops there.
+    async fn listen(&self, item: i64, position: i64) {
+        let write = self.server.app.db.write(move |t| {
+            t.execute(
+                "insert into progress (user_id, item_id, position_ms, listened_at, started_at)
+                 values (?1, ?2, ?3, 1, 1)",
+                params![LISTENER, item, position],
+            )?;
+            Ok(())
+        });
+        write.await.unwrap();
+    }
+
+    async fn positions(&self) -> Vec<(String, i64)> {
+        self.rows(
+            "select item.path, position_ms from progress join item on id = item_id order by path",
+        )
+        .await
+    }
+
+    /// In how many seconds the next scan is.
+    async fn next_scan(&self) -> i64 {
+        let sql = "select key, run_at from job where kind = 'scan' and state = 'queued'";
+        let jobs = self.rows(sql).await;
+        let [(key, at)] = &jobs[..] else { panic!("{jobs:?}") };
+        assert_eq!(*key, self.library.to_string());
+        (at - chapiton::app::now_ms() + 999) / 1000
+    }
+}
+
+/// The runner is elsewhere: this is what it does with a job.
+async fn job(server: &Server, kind: &Kind, key: i64, stop: &Stop) -> chapiton::Result<()> {
+    let (name, key) = (kind.name, key.to_string());
+    let task = Task { id: 0, key: key.clone(), payload: Value::Null, stop: stop.clone() };
+    let taken = server.app.db.write(move |t| {
+        Ok(t.execute("delete from job where kind = ?1 and key = ?2", [name, &*key])?)
+    });
+    taken.await.unwrap();
+    (kind.run)(server.app.clone(), task).await
+}
+
+/// As if everything written a moment ago was written yesterday, each file at
+/// its own time.
+fn settle(folder: &Path) {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for entry in fs::read_dir(folder).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            settle(&entry.path());
+        } else if entry.file_type().unwrap().is_file() {
+            let age = 90_000 + NEXT.fetch_add(1, Ordering::Relaxed);
+            make_older(&entry.path(), age);
+        }
+    }
+    make_older(folder, 80_000);
+}
+
+fn make_older(path: &Path, seconds: u64) {
+    let is_new = date(path).elapsed().is_ok_and(|age| age < Duration::from_secs(3600));
+    if is_new {
+        set_date(path, SystemTime::now() - Duration::from_secs(seconds));
+    }
+}
+
+fn date(path: &Path) -> SystemTime {
+    fs::metadata(path).unwrap().modified().unwrap()
+}
+
+fn set_date(path: &Path, date: SystemTime) {
+    File::open(path).unwrap().set_modified(date).unwrap();
+}
+
+/// Nobody can read it any more, and nothing tells from outside. A scan that
+/// opens it finds it broken.
+fn poison(path: &Path) {
+    let (before, size) = (date(path), fs::metadata(path).unwrap().len());
+    fs::write(path, vec![b'?'; size as usize]).unwrap();
+    set_date(path, before);
+}
+
+fn poison_all(folder: &Path) {
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() { poison_all(&path) } else { poison(&path) }
+    }
+}
+
+/// One second of silence with an ID3 tag.
+fn mp3(tags: &[(&str, &str)]) -> Vec<u8> {
+    let text = |(name, value): &(&str, &str)| frame(name, &[b"\x03", value.as_bytes()].concat());
+    with_tag(&tags.iter().flat_map(text).collect::<Vec<_>>())
+}
+
+fn with_tag(frames: &[u8]) -> Vec<u8> {
+    [b"ID3\x04\0\0", &synchsafe(frames.len())[..], frames, PLAIN].concat()
+}
+
+fn frame(name: &str, content: &[u8]) -> Vec<u8> {
+    [name.as_bytes(), &synchsafe(content.len()), &[0, 0], content].concat()
+}
+
+fn synchsafe(size: usize) -> [u8; 4] {
+    [21, 14, 7, 0].map(|shift| (size >> shift & 127) as u8)
+}
+
+fn picture(width: u16, height: u16) -> Vec<u8> {
+    let mut jpeg = Vec::new();
+    let pixels = [200, 40, 30].repeat(usize::from(width) * usize::from(height));
+    jpeg_encoder::Encoder::new(&mut jpeg, 80)
+        .encode(&pixels, width, height, jpeg_encoder::ColorType::Rgb)
+        .unwrap();
+    jpeg
+}
+
+/// Paths below the library folder, with the reason of each.
+fn problems(home: &Home, outcome: &Value) -> Vec<(String, String)> {
+    let root = home.root.to_str().unwrap();
+    let problems = outcome["problems"].as_array().unwrap().iter();
+    let mut problems: Vec<_> = problems
+        .map(|problem| {
+            let path = problem["path"].as_str().unwrap().strip_prefix(root).unwrap();
+            let path = path.trim_start_matches('/').to_owned();
+            (path, problem["reason"].as_str().unwrap().to_owned())
+        })
+        .collect();
+    problems.sort();
+    problems
+}
+
+fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+    expected.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect()
+}
+
+fn counts(outcome: &Value) -> [i64; 5] {
+    ["books", "added", "changed", "missing", "waiting"].map(|name| outcome[name].as_i64().unwrap())
+}
+
+#[tokio::test]
+async fn a_second_scan_opens_no_file() {
+    let home = Home::new().await;
+    for number in 1..=3 {
+        home.add(&format!("Anne Durand/Le Phare/{number}.mp3"), mp3(&[("TIT2", "Un")]));
+    }
+    home.add("Anne Durand/Le Phare/cover.jpg", picture(20, 20));
+    home.add("Le Vent/Le Vent.m4b", M4B);
+    home.add("Le Vent/metadata.json", "{ not json");
+    home.add("Contes/a.mp3", mp3(&[("TALB", "La Clef")]));
+    home.add("Contes/b.mp3", mp3(&[("TALB", "Le Puits")]));
+    home.add("Contes/c.mp3", "this is not a sound");
+    home.add("Seul.flac", FLAC);
+    home.add("Rien/bruit.mp3", "neither is this");
+
+    let first = home.scan().await;
+    assert_eq!(counts(&first), [5, 5, 0, 0, 0], "{first}");
+    let broken = [
+        ("Contes/c.mp3", "file_broken"),
+        ("Le Vent/metadata.json", "json_broken"),
+        ("Rien/bruit.mp3", "file_broken"),
+    ];
+    assert_eq!(problems(&home, &first), pairs(&broken));
+    let books = home.books().await;
+    let mut before = Vec::new();
+    for (_, id) in &books {
+        before.push(home.book(*id).await);
+    }
+
+    poison_all(&home.root);
+    for _ in 0..2 {
+        let next = home.scan().await;
+        assert_eq!(counts(&next), [5, 0, 0, 0, 0], "{next}");
+        // What was wrong is still said.
+        assert_eq!(problems(&home, &next), pairs(&broken));
+        assert_eq!(home.books().await, books);
+        for ((_, id), before) in books.iter().zip(&before) {
+            assert_eq!(home.book(*id).await, *before);
+        }
+    }
+
+    // The proof that opening one would have been noticed.
+    let touched = home.root.join("Seul.flac");
+    set_date(&touched, date(&touched) + Duration::from_secs(1));
+    let last = home.scan().await;
+    assert!(problems(&home, &last).contains(&("Seul.flac".into(), "file_broken".into())));
+}
+
+#[tokio::test]
+async fn only_the_file_that_changed_is_opened() {
+    let home = Home::new().await;
+    let file = |number: usize| {
+        let title = format!("{number}{}", "e partie".repeat(number));
+        mp3(&[("TALB", "Le Phare"), ("TIT2", &title), ("TRCK", &number.to_string())])
+    };
+    for number in 1..=3 {
+        home.add(&format!("Le Phare/{number}.mp3"), file(number));
+    }
+    home.scan().await;
+    let id = home.id("Le Phare").await;
+    let numbers = "select path, id from file order by position";
+    let before = home.rows(numbers).await;
+
+    // The first one says what the book is, and is the only one read again.
+    poison(&home.root.join("Le Phare/2.mp3"));
+    poison(&home.root.join("Le Phare/3.mp3"));
+    home.add("Le Phare/0.mp3", mp3(&[("TALB", "Le Phare"), ("TRCK", "4"), ("TIT2", "Fin")]));
+    let outcome = home.scan().await;
+    assert_eq!((counts(&outcome), problems(&home, &outcome)), ([1, 0, 1, 0, 0], vec![]));
+    let book = home.book(id).await;
+    assert_eq!((&book["title"], &book["files"]), (&json!("Le Phare"), &json!(4)));
+    assert_eq!(book["duration_ms"], json!(4 * SECOND));
+    // Its track number puts it last, although the numbers of the others were
+    // not read this time.
+    let after = home.rows(numbers).await;
+    assert_eq!(after[..3], before[..]);
+    assert_eq!(after[3].0, "Le Phare/0.mp3");
+}
+
+#[tokio::test]
+async fn a_book_that_moves_keeps_its_positions() {
+    let home = Home::new().await;
+    for (path, title) in
+        [("A/Le Phare", "Le Phare"), ("A/La Mer", "La Mer du Nord"), ("Seul", "Seul")]
+    {
+        home.add(&format!("{path}/1.mp3"), mp3(&[("TALB", title)]));
+        home.add(&format!("{path}/2.mp3"), mp3(&[("TALB", title), ("TIT2", "La suite")]));
+    }
+    home.scan().await;
+    let (phare, mer, seul) =
+        (home.id("A/Le Phare").await, home.id("A/La Mer").await, home.id("Seul").await);
+    for (item, position) in [(phare, 111), (mer, 222), (seul, 333)] {
+        home.listen(item, position).await;
+    }
+
+    // Renamed, moved with its files renamed, and left where it was.
+    home.rename("A/Le Phare", "Anne Durand/Le Phare (2015)");
+    home.rename("Seul", "Anne Durand/Tout seul");
+    home.rename("Anne Durand/Tout seul/1.mp3", "Anne Durand/Tout seul/01 - Début.mp3");
+    let outcome = home.scan().await;
+    assert_eq!(counts(&outcome), [3, 0, 2, 0, 0], "{outcome}");
+    let places = [
+        ("A/La Mer".to_owned(), 222),
+        ("Anne Durand/Le Phare (2015)".to_owned(), 111),
+        ("Anne Durand/Tout seul".to_owned(), 333),
+    ];
+    assert_eq!(home.positions().await, places);
+    assert_eq!(home.id("Anne Durand/Le Phare (2015)").await, phare);
+
+    // Two books exchange their folders: the files say which one is which.
+    home.rename("A/La Mer", "ailleurs");
+    home.rename("Anne Durand/Le Phare (2015)", "A/La Mer");
+    home.rename("ailleurs", "Anne Durand/Le Phare (2015)");
+    home.scan().await;
+    assert_eq!(home.id("A/La Mer").await, phare);
+    assert_eq!(home.id("Anne Durand/Le Phare (2015)").await, mer);
+    assert_eq!(home.book(mer).await["title"], "La Mer du Nord");
+    assert_eq!(home.positions().await.len(), 3);
+
+    // To another library.
+    let other = home.dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let new = json!({ "name": "Autres", "folders": [other] });
+    let library = home.admin(Method::POST, "/libraries", new).await.1["id"].as_i64().unwrap();
+    fs::rename(home.root.join("A/La Mer"), other.join("Le Phare")).unwrap();
+    settle(&other);
+    // Whichever is scanned first.
+    job(&home.server, &scan::LIBRARY, library, &Stop::default()).await.unwrap();
+    let book = home.book(phare).await;
+    let place = json!(other.join("Le Phare"));
+    assert_eq!((&book["library_id"], &book["path"]), (&json!(library), &place));
+    assert_eq!(counts(&home.scan().await), [2, 0, 0, 0, 0]);
+    assert_eq!(home.positions().await.len(), 3);
+}
+
+#[tokio::test]
+async fn a_copy_never_takes_the_place_of_the_book() {
+    let home = Home::new().await;
+    home.add("Le Phare/1.mp3", mp3(&[("TALB", "Le Phare")]));
+    home.scan().await;
+    let id = home.id("Le Phare").await;
+    home.listen(id, 500).await;
+
+    // With the dates of the first one, as many programs do.
+    home.add("Copie/1.mp3", mp3(&[("TALB", "Le Phare")]));
+    set_date(&home.root.join("Copie/1.mp3"), date(&home.root.join("Le Phare/1.mp3")));
+    let outcome = home.scan().await;
+    assert_eq!(counts(&outcome), [2, 1, 0, 0, 0], "{outcome}");
+    assert_eq!(home.id("Le Phare").await, id);
+
+    // The first copy is removed after a scan saw both: the book is the same.
+    fs::remove_dir_all(home.root.join("Le Phare")).unwrap();
+    let outcome = home.scan().await;
+    assert_eq!(outcome["missing"], 0);
+    assert_eq!(home.books().await, [("Copie".to_owned(), id)]);
+    assert_eq!(home.positions().await, [("Copie".to_owned(), 500)]);
+
+    // Other dates, other tags and another folder, all at once.
+    fs::remove_dir_all(home.root.join("Copie")).unwrap();
+    home.add("Anne Durand/Le Phare/01.mp3", mp3(&[("TALB", "Le Phare"), ("TPE1", "Anne Durand")]));
+    home.scan().await;
+    assert_eq!(home.books().await, [("Anne Durand/Le Phare".to_owned(), id)]);
+    assert_eq!(home.book(id).await["authors"][0]["name"], "Anne Durand");
+    assert_eq!(home.positions().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_copy_that_somebody_listens_to_stays_another_book() {
+    let home = Home::new().await;
+    home.add("A/1.mp3", mp3(&[("TALB", "Le Phare")]));
+    home.add("B/1.mp3", mp3(&[("TALB", "Le Phare")]));
+    home.scan().await;
+    let (a, b) = (home.id("A").await, home.id("B").await);
+    home.listen(a, 100).await;
+    home.listen(b, 200).await;
+    fs::remove_dir_all(home.root.join("A")).unwrap();
+    assert_eq!(counts(&home.scan().await), [1, 0, 0, 1, 0]);
+    assert_eq!(home.positions().await, [("A".to_owned(), 100), ("B".to_owned(), 200)]);
+}
+
+#[tokio::test]
+async fn a_disk_that_is_not_mounted_changes_nothing() {
+    let home = Home::new().await;
+    home.add("Le Phare/1.mp3", PLAIN);
+    home.add("La Mer/1.mp3", VBR);
+    home.scan().await;
+    let books = home.books().await;
+    let away = home.dir.path().join("away");
+    fs::rename(&home.root, &away).unwrap();
+    assert_eq!(problems(&home, &home.scan_now().await), pairs(&[("", "folder_unreadable")]));
+    assert_eq!(home.books().await, books);
+
+    // An empty folder is what is left where a disk was.
+    fs::create_dir(&home.root).unwrap();
+    fs::write(home.root.join(".hidden"), "").unwrap();
+    assert_eq!(problems(&home, &home.scan().await), pairs(&[("", "folder_empty")]));
+    assert_eq!(home.books().await, books);
+    // The same for one book that is asked for.
+    job(&home.server, &scan::BOOK, books[0].1, &Stop::default()).await.unwrap();
+    assert_eq!(home.books().await, books);
+
+    fs::remove_dir_all(&home.root).unwrap();
+    fs::rename(&away, &home.root).unwrap();
+    let outcome = home.scan().await;
+    assert_eq!((counts(&outcome), problems(&home, &outcome)), ([2, 0, 0, 0, 0], vec![]));
+}
+
+#[tokio::test]
+async fn a_disk_that_leaves_does_not_make_its_books_move() {
+    let home = Home::new().await;
+    let other = home.dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let folders = json!({ "folders": [home.root, other] });
+    let uri = format!("/libraries/{}", home.library);
+    assert_eq!(home.admin(Method::PATCH, &uri, folders).await.0, StatusCode::OK);
+    fs::create_dir(other.join("Le Phare")).unwrap();
+    fs::write(other.join("Le Phare/1.mp3"), PLAIN).unwrap();
+    settle(&other);
+    home.add("La Mer/1.mp3", VBR);
+    home.scan().await;
+    let id = home.id("Le Phare").await;
+
+    // The disk is away, and a copy of its book appears.
+    home.add("Copie/1.mp3", PLAIN);
+    set_date(&home.root.join("Copie/1.mp3"), date(&other.join("Le Phare/1.mp3")));
+    fs::rename(&other, home.dir.path().join("away")).unwrap();
+    let outcome = home.scan().await;
+    assert_eq!(outcome["added"], 1, "{outcome}");
+    assert_eq!(home.id("Le Phare").await, id);
+}
+
+#[tokio::test]
+async fn files_that_come_back_are_the_same_book() {
+    let home = Home::new().await;
+    home.add("Le Phare/1.mp3", PLAIN);
+    home.add("La Mer/1.mp3", VBR);
+    home.scan().await;
+    let id = home.id("Le Phare").await;
+    home.listen(id, 700).await;
+
+    let away = home.dir.path().join("away");
+    fs::rename(home.root.join("Le Phare"), &away).unwrap();
+    assert_eq!(counts(&home.scan().await), [1, 0, 0, 1, 0]);
+    assert!(home.book(id).await["missing_at"].is_number());
+    fs::rename(&away, home.root.join("Le Phare")).unwrap();
+    assert_eq!(counts(&home.scan().await), [2, 0, 1, 0, 0]);
+    assert!(home.book(id).await["missing_at"].is_null());
+
+    // Back somewhere else, after a scan without it.
+    fs::rename(home.root.join("Le Phare"), &away).unwrap();
+    home.scan().await;
+    fs::rename(&away, home.root.join("Retour")).unwrap();
+    assert_eq!(home.scan().await["added"], 0);
+    assert_eq!(home.positions().await, [("Retour".to_owned(), 700)]);
+}
+
+#[tokio::test]
+async fn a_book_that_is_being_copied_waits() {
+    let home = Home::new().await;
+    home.add("Le Phare/1.mp3", mp3(&[("TIT2", "Un")]));
+    home.scan().await;
+    assert_eq!(home.next_scan().await, 6 * 60 * 60);
+    let before = home.books().await;
+
+    home.add("La Mer/1.mp3", PLAIN);
+    home.add("Le Phare/2.mp3", PLAIN);
+    // Many programs give a copy the date of the first file.
+    let folder = home.root.join("La Mer");
+    set_date(&folder.join("1.mp3"), SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000));
+    let outcome = home.scan_now().await;
+    assert_eq!(counts(&outcome), [1, 0, 0, 0, 2], "{outcome}");
+    assert_eq!(home.books().await, before);
+    assert_eq!(home.book(before[0].1).await["files"], 1);
+    assert_eq!(home.next_scan().await, 60);
+
+    // One that is being replaced does not go missing.
+    fs::remove_file(home.root.join("Le Phare/1.mp3")).unwrap();
+    home.scan_now().await;
+    assert_eq!(home.books().await, before);
+
+    assert_eq!(counts(&home.scan().await), [2, 1, 1, 0, 0]);
+    assert_eq!(home.next_scan().await, 6 * 60 * 60);
+}
+
+#[tokio::test]
+async fn a_scan_that_stops_in_the_middle_loses_nothing() {
+    let home = Home::new().await;
+    for number in 0..12 {
+        let tags = [("TALB", &*format!("Livre {number}")), ("TPE1", "Anne Durand")];
+        home.add(&format!("A/{number}/1.mp3"), mp3(&tags));
+        home.add(&format!("A/{number}/2.mp3"), PLAIN);
+    }
+    home.scan().await;
+    let books = home.books().await;
+    for (_, id) in &books {
+        home.listen(*id, 5).await;
+    }
+
+    home.rename("A", "Anne Durand");
+    settle(&home.root);
+    let stop = Stop::default();
+    stop.now();
+    let stopped = job(&home.server, &scan::LIBRARY, home.library, &stop).await;
+    assert!(matches!(stopped, Err(Error::Interrupted)));
+    assert_eq!(home.books().await, books);
+
+    // As when the server stops: the work is dropped wherever it was.
+    for millis in 1..=15 {
+        let scan = home.server.app.clone();
+        let task = Task {
+            id: 0,
+            key: home.library.to_string(),
+            payload: Value::Null,
+            stop: Stop::default(),
+        };
+        let work = (scan::LIBRARY.run)(scan, task);
+        let _ = tokio::time::timeout(Duration::from_millis(millis), work).await;
+    }
+    home.scan().await;
+    let after: Vec<_> =
+        books.iter().map(|(path, id)| (path.replacen('A', "Anne Durand", 1), *id)).collect();
+    assert_eq!(home.books().await, after);
+    assert_eq!(home.positions().await.len(), 12);
+}
+
+#[tokio::test]
+async fn the_search_for_missing_books_uses_an_index() {
+    let server = Server::start().await;
+    let read = server.app.db.read(|c| {
+        let sql = format!("explain query plan {}", scan::store::PRESENT);
+        let mut statement = c.prepare(&sql)?;
+        let (mut rows, mut plan) = (statement.raw_query(), Vec::new());
+        while let Some(row) = rows.next()? {
+            plan.push(row.get::<_, String>(3)?);
+        }
+        Ok(plan)
+    });
+    let plan = read.await.unwrap();
+    assert_eq!(plan, ["SEARCH item USING INDEX item_by_path (folder_id=? AND path>?)"]);
+}
+
+#[tokio::test]
+async fn every_format_has_its_duration() {
+    let home = Home::new().await;
+    // The first frame only says how many follow.
+    let next = VBR[4..].windows(2).position(|bytes| bytes == [0xff, 0xf3]).unwrap() + 4;
+    let mut wav =
+        b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0".to_vec();
+    wav.extend([b"data", &12_000_u32.to_le_bytes()[..], &[0x80; 12_000]].concat());
+    let size = (wav.len() as u32 - 8).to_le_bytes();
+    wav[4..8].copy_from_slice(&size);
+    // The durations that ffprobe finds, or ffmpeg when it reads every sound.
+    let expected = [
+        ("cbr.mp3", PLAIN, 1071, "mp3"),
+        ("vbr with a header.mp3", VBR, 3624, "mp3"),
+        ("vbr without.mp3", &VBR[next..], 3657, "mp3"),
+        ("chapters.m4b", M4B, 2000, "aac"),
+        ("silence.flac", FLAC, 1000, "flac"),
+        ("silence.opus", OPUS, 1000, "opus"),
+        ("silence.wav", &wav, 1500, "pcm"),
+    ];
+    for (name, content, ..) in &expected {
+        home.add(name, content);
+    }
+    let outcome = home.scan().await;
+    assert_eq!((counts(&outcome)[0], problems(&home, &outcome)), (7, vec![]));
+    for (name, _, duration, codec) in expected {
+        let book = home.book(home.id(name).await).await;
+        let found = book["duration_ms"].as_i64().unwrap();
+        assert!((found - duration).abs() <= 50, "{name}: {found} instead of {duration}");
+        assert_eq!(book["format"]["codec"], codec, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn discs_and_tracks_are_in_order() {
+    let home = Home::new().await;
+    // The names alone: 2 before 10, for the discs and for the files.
+    for (disc, file) in [("CD10", "1"), ("CD 2", "10"), ("CD 2", "9"), ("cd1", "b")] {
+        home.add(&format!("Anne Durand/Le Phare/{disc}/{file}.mp3"), mp3(&[("TIT2", file)]));
+    }
+    // The tags of a flat folder, whose names are in another order.
+    for (name, disc, track) in
+        [("a", "2/2", "1"), ("b", "1/2", "2"), ("c", "1/2", "1/9"), ("d", "2/2", "2")]
+    {
+        let tags = [("TALB", "La Mer"), ("TPOS", disc), ("TRCK", track)];
+        home.add(&format!("La Mer/{name}.mp3"), mp3(&tags));
+    }
+    // Tags that contradict each other are not followed.
+    for (name, track) in [("1", "3"), ("2", "3"), ("3", "1")] {
+        home.add(&format!("Le Puits/{name}.mp3"), mp3(&[("TALB", "Le Puits"), ("TRCK", track)]));
+    }
+    home.scan().await;
+    let files = home.rows("select path, start_ms from file order by item_id, position").await;
+    let order: Vec<_> = files.iter().map(|(path, _)| path.as_str()).collect();
+    let phare =
+        ["cd1/b", "CD 2/9", "CD 2/10", "CD10/1"].map(|f| format!("Anne Durand/Le Phare/{f}.mp3"));
+    let mer = ["c", "b", "a", "d"].map(|f| format!("La Mer/{f}.mp3"));
+    let puits = ["1", "2", "3"].map(|f| format!("Le Puits/{f}.mp3"));
+    for expected in [&phare[..], &mer, &puits] {
+        assert!(
+            order.windows(expected.len()).any(|part| part == expected),
+            "{expected:?}\n{order:?}"
+        );
+    }
+    let starts: Vec<_> =
+        files.iter().filter(|(path, _)| path.starts_with("La Mer")).map(|f| f.1).collect();
+    assert_eq!(starts, [0, SECOND, 2 * SECOND, 3 * SECOND]);
+}
+
+#[tokio::test]
+async fn what_a_book_is_comes_from_the_best_place() {
+    let home = Home::new().await;
+    let json = json!({
+        "title": "Le Phare", "authors": ["Anne Durand"], "series": ["Les Étés #2"],
+        "publishedYear": "1998", "chapters": [
+            { "id": 0, "start": 0, "end": 0.5, "title": "Un" },
+            { "id": 1, "start": 0.5, "end": 1, "title": "Deux" },
+        ],
+    });
+    home.add("x/1.mp3", mp3(&[("TALB", "Faux titre"), ("TCOM", "Paul Petit")]));
+    home.add("x/metadata.json", json.to_string());
+    home.add("Anne Durand/les etes/3 - La Mer/a.mp3", PLAIN);
+    home.add("Anne Durand/Les Étés/4 - Le Puits/a.mp3", VBR);
+    home.add("Le Vent/a.m4b", M4B);
+    home.scan().await;
+
+    let book = home.book(home.id("x").await).await;
+    assert_eq!(book["title"], "Le Phare");
+    assert_eq!((&book["authors"][0]["name"], &book["year"]), (&json!("Anne Durand"), &json!(1998)));
+    assert_eq!(book["narrators"][0]["name"], "Paul Petit");
+    assert_eq!(
+        book["chapters"],
+        json!([{ "start_ms": 0, "title": "Un" }, { "start_ms": 500, "title": "Deux" }])
+    );
+
+    // One series, whoever wrote its name, and one author.
+    let series = home.rows("select name, books from series").await;
+    assert_eq!((series.len(), series[0].1), (1, 3), "{series:?}");
+    assert_eq!(
+        home.rows("select name, books from person where role = 'author' and name like 'Anne%'")
+            .await,
+        [("Anne Durand".to_owned(), 4)]
+    );
+    let mer = home.book(home.id("Anne Durand/les etes/3 - La Mer").await).await;
+    assert_eq!((&mer["title"], &mer["series"][0]["number"]), (&json!("La Mer"), &json!("3")));
+    assert_eq!(mer["series"][0]["after"]["title"], "Le Puits");
+
+    let vent = home.book(home.id("Le Vent").await).await;
+    assert_eq!((&vent["title"], &vent["year"]), (&json!("Le Vent du nord"), &json!(2015)));
+    assert_eq!(
+        vent["chapters"],
+        json!([{ "start_ms": 0, "title": "Un départ" }, { "start_ms": 700, "title": "La mer" }])
+    );
+}
+
+#[tokio::test]
+async fn several_books_may_share_a_folder() {
+    let home = Home::new().await;
+    // Three books, then three parts of one.
+    for title in ["La Clef", "Le Puits", "La Tour"] {
+        home.add(&format!("Contes/{title}.mp3"), mp3(&[("TALB", title), ("TIT2", title)]));
+    }
+    for part in 1..=3 {
+        let album = format!("Le Phare, partie {part}");
+        home.add(&format!("Le Phare/{part}.mp3"), mp3(&[("TALB", &album)]));
+    }
+    home.scan().await;
+    let paths = ["Contes/La Clef.mp3", "Contes/La Tour.mp3", "Contes/Le Puits.mp3", "Le Phare"];
+    let books = home.books().await;
+    assert_eq!(books.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), paths);
+    assert_eq!(home.book(books[0].1).await["title"], "La Clef");
+
+    // A book of one file is named after its folder, until another comes beside
+    // it. It is the same book.
+    home.add("Anne Durand/La Mer.mp3", mp3(&[("TALB", "La Mer")]));
+    home.scan().await;
+    let id = home.id("Anne Durand").await;
+    home.listen(id, 9).await;
+    home.add("Anne Durand/Le Vent.mp3", mp3(&[("TALB", "Le Vent")]));
+    assert_eq!(home.scan().await["added"], 1);
+    assert_eq!(home.id("Anne Durand/La Mer.mp3").await, id);
+    fs::remove_file(home.root.join("Anne Durand/Le Vent.mp3")).unwrap();
+    home.scan().await;
+    assert_eq!(home.id("Anne Durand").await, id);
+    assert_eq!(home.positions().await, [("Anne Durand".to_owned(), 9)]);
+}
+
+#[tokio::test]
+async fn a_broken_file_stops_nothing() {
+    let home = Home::new().await;
+    home.add("Le Phare/1.mp3", mp3(&[("TALB", "Le Phare")]));
+    home.add("Le Phare/2.mp3", [0; 3000]);
+    home.add("Coupé/a.m4b", &M4B[..M4B.len() / 2]);
+    home.add("Vide/a.mp3", "");
+    home.add("Vide/a.flac", "fLaC");
+    home.add("Autre/a.wma", "a sound that no page plays");
+    home.add("Autre/a.txt", "text");
+    home.add("Bien/a.mp3", VBR);
+    for ignored in [".trash/a.mp3", "@eaDir/a.mp3", "Bien/b.mp3.part", "Bien/._a.mp3"] {
+        home.add(ignored, PLAIN);
+    }
+    let outcome = home.scan().await;
+    assert_eq!(
+        home.books().await.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(),
+        ["Bien", "Le Phare"]
+    );
+    let expected = [
+        ("Autre/a.wma", "format_not_supported"),
+        ("Coupé/a.m4b", "file_broken"),
+        ("Le Phare/2.mp3", "file_broken"),
+        ("Vide/a.flac", "file_broken"),
+    ];
+    assert_eq!(problems(&home, &outcome), pairs(&expected));
+    assert_eq!(home.book(home.id("Le Phare").await).await["files"], 1);
+
+    // Repaired: the book appears, and nothing is wrong any more.
+    home.add("Coupé/a.m4b", M4B);
+    home.add("Le Phare/2.mp3", mp3(&[("TALB", "Le Phare"), ("TIT2", "2")]));
+    let outcome = home.scan().await;
+    assert_eq!((outcome["added"].clone(), problems(&home, &outcome).len()), (json!(1), 2));
+    assert_eq!(home.book(home.id("Le Phare").await).await["files"], 2);
+}
+
+#[tokio::test]
+async fn chapters_come_from_the_tags_or_from_the_files() {
+    let home = Home::new().await;
+    let chapter = |id: &str, start: u32, title: &str| {
+        let times = [start, start + 1, u32::MAX, u32::MAX].map(u32::to_be_bytes).concat();
+        let title = frame("TIT2", &[b"\x03", title.as_bytes()].concat());
+        frame("CHAP", &[id.as_bytes(), b"\0", &times, &title].concat())
+    };
+    let tag = [chapter("a", 0, "Un départ"), chapter("b", 600, "La mer")].concat();
+    home.add("Un/a.mp3", with_tag(&tag));
+    for (name, title) in [("1", "Début"), ("2", "Track 02"), ("3", "Fin")] {
+        home.add(&format!("Deux/{name}.mp3"), mp3(&[("TIT2", title)]));
+    }
+    home.scan().await;
+    let chapters = |book: &Value| -> Vec<(i64, String)> {
+        let chapters = book["chapters"].as_array().unwrap().iter();
+        chapters
+            .map(|c| (c["start_ms"].as_i64().unwrap(), c["title"].as_str().unwrap().to_owned()))
+            .collect()
+    };
+    let one = home.book(home.id("Un").await).await;
+    assert_eq!(chapters(&one), [(0, "Un départ".to_owned()), (600, "La mer".to_owned())]);
+    let two = home.book(home.id("Deux").await).await;
+    let expected =
+        [(0, "Début"), (SECOND, ""), (2 * SECOND, "Fin")].map(|(at, t)| (at, t.to_owned()));
+    assert_eq!(chapters(&two), expected);
+}
+
+#[tokio::test]
+async fn a_scan_leaves_what_people_corrected() {
+    let home = Home::new().await;
+    home.add("Le Phare/1.mp3", mp3(&[("TALB", "Le Phare"), ("TPE1", "Anne Durand")]));
+    home.scan().await;
+    let id = home.id("Le Phare").await;
+    let change = json!({ "title": "Le Grand Phare" });
+    assert_eq!(home.admin(Method::PATCH, &format!("/items/{id}"), change).await.0, StatusCode::OK);
+    let chapters =
+        json!([{ "start_ms": 0, "title": "À moi" }, { "start_ms": 100, "title": "Et ça" }]);
+    let uri = format!("/items/{id}/chapters");
+    assert!(home.admin(Method::PUT, &uri, chapters.clone()).await.0.is_success());
+
+    home.add("Le Phare/1.mp3", mp3(&[("TALB", "Phare"), ("TPE1", "Anne Martin")]));
+    home.add("Le Phare/2.mp3", mp3(&[("TALB", "Phare")]));
+    home.scan().await;
+    let book = home.book(id).await;
+    assert_eq!((&book["title"], &book["files"]), (&json!("Le Grand Phare"), &json!(2)));
+    assert_eq!(
+        (&book["authors"][0]["name"], &book["chapters"]),
+        (&json!("Anne Martin"), &chapters)
+    );
+}
+
+#[tokio::test]
+async fn one_book_is_read_again_when_somebody_asks() {
+    let home = Home::new().await;
+    home.add("Le Phare/1.mp3", PLAIN);
+    home.add("La Mer/1.mp3", PLAIN);
+    home.scan().await;
+    let (phare, mer) = (home.id("Le Phare").await, home.id("La Mer").await);
+    poison_all(&home.root);
+
+    let uri = format!("/items/{phare}/scan");
+    assert_eq!(home.admin(Method::POST, &uri, Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        home.admin(Method::POST, "/items/99/scan", Value::Null).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        home.rows("select kind, key + 0 from job where kind = 'scan_book'").await,
+        [("scan_book".to_owned(), phare)]
+    );
+    // It is really opened, and is not a sound any more. The other is left alone.
+    job(&home.server, &scan::BOOK, phare, &Stop::default()).await.unwrap();
+    assert_eq!(home.books().await, [("La Mer".to_owned(), mer)]);
+    let uri = format!("/libraries/{}/scan", home.library);
+    let outcome = home.admin(Method::GET, &uri, Value::Null).await.1;
+    assert_eq!(problems(&home, &outcome), pairs(&[("Le Phare/1.mp3", "file_broken")]));
+
+    home.add("Le Phare/1.mp3", VBR);
+    settle(&home.root);
+    job(&home.server, &scan::BOOK, phare, &Stop::default()).await.unwrap();
+    assert_eq!(home.id("Le Phare").await, phare);
+    let outcome = home.admin(Method::GET, &uri, Value::Null).await.1;
+    assert_eq!(problems(&home, &outcome), vec![]);
+}
+
+#[tokio::test]
+async fn a_link_never_leaves_the_library() {
+    let home = Home::new().await;
+    let outside = home.dir.path().join("outside");
+    fs::create_dir_all(outside.join("Le Phare")).unwrap();
+    for name in ["1.mp3", "cover.jpg", "metadata.json", "notes.txt"] {
+        fs::write(outside.join("Le Phare").join(name), PLAIN).unwrap();
+    }
+    // A book that was there before its folder became a link.
+    home.add("Déplacé/1.mp3", VBR);
+    home.add("La Mer/1.mp3", mp3(&[("TALB", "La Mer")]));
+    home.scan().await;
+    let moved = home.id("Déplacé").await;
+    home.listen(moved, 77).await;
+    fs::rename(home.root.join("Déplacé"), outside.join("Déplacé")).unwrap();
+
+    symlink(outside.join("Déplacé"), home.root.join("Déplacé")).unwrap();
+    symlink(outside.join("Le Phare"), home.root.join("Le Phare")).unwrap();
+    for name in ["1.mp3", "cover.jpg", "metadata.json", "notes.txt"] {
+        symlink(
+            outside.join("Le Phare").join(name),
+            home.root.join("La Mer").join(format!("{name}~")),
+        )
+        .unwrap();
+    }
+    for name in ["2.mp3", "cover.jpg", "metadata.json", "notes.txt"] {
+        let target = outside.join("Le Phare").join(name.replace('2', "1"));
+        symlink(target, home.root.join("La Mer").join(name)).unwrap();
+    }
+    symlink("nowhere", home.root.join("Cassé")).unwrap();
+    // In circles, and to what the scan finds anyway.
+    symlink("..", home.root.join("La Mer/retour")).unwrap();
+    symlink("La Mer", home.root.join("Même")).unwrap();
+    // Some programs keep the files in a hidden folder, and links beside it.
+    home.add(".store/abc/1.mp3", mp3(&[("TALB", "Le Puits")]));
+    symlink(".store/abc", home.root.join("Le Puits")).unwrap();
+
+    let outcome = home.scan().await;
+    let books = home.books().await;
+    assert_eq!(books.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["La Mer", "Le Puits"]);
+    assert_eq!(home.book(books[0].1).await["files"], 1);
+    let outside =
+        ["Déplacé", "La Mer/2.mp3", "La Mer/cover.jpg", "La Mer/metadata.json", "Le Phare"];
+    let mut expected: Vec<_> = outside.iter().map(|path| (*path, "link_outside")).collect();
+    expected.insert(0, ("Cassé", "broken_link"));
+    assert_eq!(problems(&home, &outcome), pairs(&expected));
+    // Not lost: its folder may be added to the library.
+    assert_eq!((outcome["missing"].clone(), home.positions().await.len()), (json!(1), 1));
+    let folders = json!({ "folders": [home.root, home.dir.path().join("outside")] });
+    let uri = format!("/libraries/{}", home.library);
+    assert_eq!(home.admin(Method::PATCH, &uri, folders).await.0, StatusCode::OK);
+    settle(&home.dir.path().join("outside"));
+    home.scan().await;
+    assert_eq!(home.book(moved).await["missing_at"], Value::Null);
+}
+
+fn atom(name: &[u8], content: &[&[u8]]) -> Vec<u8> {
+    let content = content.concat();
+    [&(content.len() as u32 + 8).to_be_bytes()[..], name, &content].concat()
+}
+
+fn numbers(numbers: &[u32]) -> Vec<u8> {
+    numbers.iter().flat_map(|number| number.to_be_bytes()).collect()
+}
+
+/// A real sound with one more track, which announces this many chapters. All of
+/// them have the same title, at the end of the file.
+fn many_chapters(count: u32) -> Vec<u8> {
+    let (mut at, mut atoms) = (0, Vec::new());
+    while at < M4B.len() {
+        let size = u32::from_be_bytes(M4B[at..at + 4].try_into().unwrap()) as usize;
+        atoms.push(M4B[at..at + size].to_vec());
+        at += size;
+    }
+    let movie = atoms.iter().position(|atom| &atom[4..8] == b"moov").unwrap();
+    let content = &atoms[movie][8..];
+    let find = |name: &[u8]| content.windows(4).position(|bytes| bytes == name).unwrap();
+    let start = find(b"trak") - 4;
+    let end = start + u32::from_be_bytes(content[start..start + 4].try_into().unwrap()) as usize;
+    // The track of the sound names the one of the chapters.
+    let without_reference: Vec<u8> = content[start + 8..end].to_vec();
+    let known = without_reference.windows(4).position(|bytes| bytes == b"tref").unwrap() - 4;
+    let size = u32::from_be_bytes(without_reference[known..known + 4].try_into().unwrap()) as usize;
+    let reference = atom(b"tref", &[&atom(b"chap", &[&numbers(&[77])])]);
+    let (before, after) = (&without_reference[..known], &without_reference[known + size..]);
+    let sound = atom(b"trak", &[before, &reference, after]);
+
+    let build = |offset: u32| {
+        let samples = atom(
+            b"stbl",
+            &[
+                &atom(b"stts", &[&numbers(&[0, 1, count, 1])]),
+                &atom(b"stsc", &[&numbers(&[0, 1, 1, count, 1])]),
+                &atom(b"stsz", &[&numbers(&[0, 3, count])]),
+                &atom(b"stco", &[&numbers(&[0, 1, offset])]),
+            ],
+        );
+        let chapters = atom(
+            b"trak",
+            &[
+                &atom(b"tkhd", &[&numbers(&[7, 0, 0, 77, 0, 1000]), &[0; 60]]),
+                &atom(
+                    b"mdia",
+                    &[
+                        &atom(b"mdhd", &[&numbers(&[0, 0, 0, 1000, 1000, 0])]),
+                        &atom(b"hdlr", &[&[0; 8], b"text", &[0; 13]]),
+                        &atom(b"minf", &[&samples]),
+                    ],
+                ),
+            ],
+        );
+        let movie = atom(b"moov", &[&content[..start], &sound, &content[end..], &chapters]);
+        let mut all = atoms.clone();
+        all.push(Vec::new());
+        // The sound stays where it was: only the end of the file moves.
+        all.remove(atoms.iter().position(|atom| &atom[4..8] == b"moov").unwrap());
+        all.push(movie);
+        all.concat()
+    };
+    let titles = build(0).len() as u32 + 8;
+    // The reader looks two bytes further than the last one.
+    let title = [0, 1, b'a'].repeat(count as usize + 1);
+    [build(titles), atom(b"free", &[&title])].concat()
+}
+
+#[tokio::test]
+async fn a_crafted_file_does_not_take_the_memory() {
+    let home = Home::new().await;
+    home.add("Juste/a.m4b", many_chapters(300));
+    // Read whole, they would be cut to ten thousand and shown. The short list
+    // of the same file is still good.
+    home.add("Trop/a.m4b", many_chapters(200_000));
+    // The largest picture that is read has 40 million points.
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, 8000, 5001);
+    encoder.set_color(png::ColorType::Grayscale);
+    encoder.set_depth(png::BitDepth::One);
+    encoder.write_header().unwrap().write_image_data(&vec![0; 1000 * 5001]).unwrap();
+    home.add("Trop/cover.png", &png);
+    // A picture of more than 10 MiB, in a file and in a tag.
+    home.add("Lourd/a.mp3", PLAIN);
+    let mut heavy = picture(10, 10);
+    heavy.resize(10 * 1024 * 1024 + 1, 0);
+    home.add("Lourd/cover.jpg", &heavy);
+    let tag = [
+        frame("TALB", b"\x03Un titre"),
+        frame("APIC", &[b"\0image/jpeg\0\x03\0", &heavy[..]].concat()),
+    ];
+    home.add("Tag/a.mp3", with_tag(&tag.concat()));
+
+    let outcome = home.scan().await;
+    assert_eq!(
+        problems(&home, &outcome),
+        pairs(&[("Lourd/cover.jpg", "cover_broken"), ("Tag/a.mp3", "cover_broken")])
+    );
+    let chapters = |book: Value| book["chapters"].as_array().unwrap().len();
+    assert_eq!(chapters(home.book(home.id("Juste").await).await), 300);
+    let book = home.book(home.id("Trop").await).await;
+    assert_eq!(
+        (&book["duration_ms"], &book["color"], chapters(book.clone())),
+        (&json!(2000), &json!(""), 2)
+    );
+    // The page gets the picture as it is.
+    let uri = format!("/api/v1/items/{}/cover?size=small", book["id"]);
+    let cover = home.server.send(Method::GET, &uri, &[], None).await;
+    assert_eq!(
+        (cover.headers["content-type"].to_str().unwrap(), &cover.body[..]),
+        ("image/png", &png[..])
+    );
+    let tag = home.book(home.id("Tag").await).await;
+    assert_eq!((&tag["title"], &tag["cover"]), (&json!("Un titre"), &json!(0)));
+}

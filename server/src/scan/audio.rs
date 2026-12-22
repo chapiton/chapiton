@@ -208,18 +208,19 @@ fn open_mp4(file: &File, picture: bool) -> Result<Sound> {
         ..Sound::default()
     };
 
-    let everything = ReadConfig { read_image_data: picture, ..ReadConfig::DEFAULT };
-    // Damaged chapters or a huge picture must not hide the tags.
-    let tag = mp4ameta::Tag::read_with(&mut Limited::new(file)?, &everything).or_else(|_| {
-        let tags = ReadConfig {
-            read_image_data: false,
-            read_chapter_list: false,
-            read_chapter_track: false,
-            ..everything
+    // What is damaged, or too large, must not hide the rest.
+    let read = |(track, list, image)| {
+        let options = ReadConfig {
+            read_chapter_track: track,
+            read_chapter_list: list,
+            read_image_data: image,
+            ..ReadConfig::DEFAULT
         };
-        mp4ameta::Tag::read_with(&mut Limited::new(file)?, &tags)
-    });
-    let Ok(mut tag) = tag else { return Ok(sound) };
+        Some((mp4ameta::Tag::read_with(&mut Limited::new(file).ok()?, &options).ok()?, image))
+    };
+    let less = [(true, true, picture), (false, true, picture), (false, false, picture)];
+    let tag = less.into_iter().chain([(false, false, false)]).find_map(read);
+    let Some((mut tag, picture)) = tag else { return Ok(sound) };
     // Without the silence that some encoders put before the sound.
     let real = tag.duration().as_millis() as i64;
     if (1..sound.duration_ms).contains(&real) {

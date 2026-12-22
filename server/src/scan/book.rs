@@ -30,6 +30,8 @@ pub struct Track {
     /// From the tags of the file.
     pub disc: Option<u16>,
     pub track: Option<u16>,
+    /// Its tags are among those that say what the book is.
+    pub describes: bool,
     /// Inside the file, when it has several.
     pub chapters: Vec<(i64, String)>,
 }
@@ -68,10 +70,16 @@ impl Content {
 }
 
 /// `known` are the files of this book that the database knows. They are not
-/// opened again unless their size or their date changed. The first one is,
-/// though, or the first that names an album: the tags that describe the book
-/// are kept nowhere else.
-pub fn read(root: &Path, book: &Book, mut known: Vec<Track>, stop: &Stop) -> Result<Content> {
+/// opened again unless their size or their date changed, except the one that
+/// describes the book: what its tags say is kept nowhere else. With `again`,
+/// all of them are.
+pub fn read(
+    root: &Path,
+    book: &Book,
+    mut known: Vec<Track>,
+    again: bool,
+    stop: &Stop,
+) -> Result<Content> {
     let mut content = Content {
         tracks: Vec::with_capacity(book.sounds.len()),
         metadata: None,
@@ -83,8 +91,8 @@ pub fn read(root: &Path, book: &Book, mut known: Vec<Track>, stop: &Stop) -> Res
     };
     for file in &book.sounds {
         let same = take_same(&mut known, file);
-        let named = content.metadata.as_ref().is_some_and(|tags| !tags.title.is_empty());
-        if same.is_some() && named {
+        let is_named = content.metadata.as_ref().is_some_and(|tags| !tags.title.is_empty());
+        if !again && same.as_ref().is_some_and(|track| is_named || !track.describes) {
             content.complete = false;
             content.tracks.extend(same);
             continue;
@@ -92,13 +100,14 @@ pub fn read(root: &Path, book: &Book, mut known: Vec<Track>, stop: &Stop) -> Res
         match audio::read(&root.join(&file.path), content.picture.is_none(), stop) {
             Ok(mut sound) => {
                 content.picture = content.picture.or(sound.picture.take().map(Picture::Bytes));
-                let metadata = content.metadata.get_or_insert_default();
-                if metadata.title.is_empty() {
-                    fill(metadata, sound.tags.metadata());
+                let says_more = content.metadata.is_none() || !sound.tags.album().is_empty();
+                let describes = !is_named && says_more;
+                if describes {
+                    fill(content.metadata.get_or_insert_default(), sound.tags.metadata());
                 }
                 let changed = known.iter().position(|track| track.path == file.path);
                 let id = same.or_else(|| changed.map(|at| known.remove(at))).and_then(|t| t.id);
-                content.tracks.push(track(id, file, sound));
+                content.tracks.push(Track { id, describes, ..track(file, sound) });
             }
             Err(Error::Interrupted) => return Err(Error::Interrupted),
             Err(error) => {
@@ -106,7 +115,7 @@ pub fn read(root: &Path, book: &Book, mut known: Vec<Track>, stop: &Stop) -> Res
                 content.retry |= refused;
                 let reason = if refused { Reason::FileUnreadable } else { Reason::FileBroken };
                 content.problems.push(Problem::new(root, &file.path, reason));
-                content.tracks.extend(same);
+                content.tracks.extend(same.filter(|_| refused));
             }
         }
     }
@@ -159,9 +168,9 @@ fn take_same(known: &mut Vec<Track>, file: &File) -> Option<Track> {
     Some(Track { path: file.path.clone(), ..track })
 }
 
-fn track(id: Option<i64>, file: &File, sound: Sound) -> Track {
+fn track(file: &File, sound: Sound) -> Track {
     Track {
-        id,
+        id: None,
         path: file.path.clone(),
         size: file.size,
         modified_at: file.modified_at,
@@ -172,6 +181,7 @@ fn track(id: Option<i64>, file: &File, sound: Sound) -> Track {
         title: names::clip(sound.tags.title(), names::MAX_NAME),
         disc: sound.tags.disc(),
         track: sound.tags.track(),
+        describes: false,
         chapters: sound.chapters,
     }
 }
@@ -210,6 +220,10 @@ fn describe(book: &Book, mut metadata: Metadata, tags: Metadata, title: String) 
         && series.number.is_empty()
     {
         series.number = number;
+    }
+    if metadata.title.is_empty() {
+        // Its folder is named with spaces only.
+        metadata.title = "?".to_owned();
     }
     metadata
 }

@@ -8,7 +8,7 @@ use std::{
 
 use axum::extract::FromRef;
 
-use crate::{accounts::Gate, db::Db, jobs::Jobs, services::Outside};
+use crate::{accounts::Gate, db::Db, jobs::Jobs, scan::watch::Watch, services::Outside};
 
 /// Cheap to clone.
 #[derive(Clone)]
@@ -19,6 +19,7 @@ pub struct App {
     pub jobs: Jobs,
     pub outside: Outside,
     pub(crate) gate: Arc<Gate>,
+    pub(crate) watch: Arc<Watch>,
 }
 
 impl App {
@@ -29,6 +30,7 @@ impl App {
             jobs: Jobs::default(),
             outside: Outside::default(),
             gate: Arc::default(),
+            watch: Arc::default(),
         }
     }
 }

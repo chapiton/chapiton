@@ -1,0 +1,168 @@
+//! Queues a scan when something changes in a library. It only makes the page
+//! right sooner: network shares do not say what changes, and the system may
+//! refuse to watch. So nothing depends on it.
+
+use std::{
+    collections::{HashMap, HashSet},
+    mem::replace,
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+use notify::{
+    Config, ErrorKind, Event, EventKindMask, PathOp, RecommendedWatcher, RecursiveMode,
+    WatchPathConfig, Watcher,
+};
+use tokio::runtime::Handle;
+
+use super::{QUIET, queue, walk};
+use crate::{Error, app::App, db::Db, jobs::Jobs};
+
+/// One copy makes a thousand events.
+const PAUSE: Duration = Duration::from_secs(1);
+/// When the system lost count of what changed, and where.
+const ALL: u64 = 0;
+
+/// The folders of all the libraries, as the last scan of each one found them.
+#[derive(Default)]
+pub struct Watch(Mutex<State>);
+
+#[derive(Default)]
+struct State {
+    /// `None` until the server has started.
+    watcher: Option<Box<dyn Watcher + Send>>,
+    folders: HashMap<i64, HashSet<PathBuf>>,
+    is_refused: bool,
+}
+
+impl State {
+    fn refuse(&mut self, error: &notify::Error) {
+        // Once, not at every scan.
+        if !replace(&mut self.is_refused, true) {
+            tracing::warn!(
+                %error,
+                "the system does not say what changes in the libraries: \
+                 they are only scanned every few hours"
+            );
+        }
+    }
+}
+
+impl Watch {
+    pub fn start(&self, app: &App) {
+        let config = Config::default().with_event_kinds(
+            EventKindMask::CREATE
+                | EventKindMask::REMOVE
+                | EventKindMask::MODIFY_DATA
+                | EventKindMask::MODIFY_NAME,
+        );
+        let changes = Changes {
+            // Not the whole of `app`, which holds this watcher.
+            db: app.db.clone(),
+            jobs: app.jobs.clone(),
+            runtime: Handle::current(),
+            libraries: Arc::default(),
+        };
+        let heard = move |event| changes.hear(event);
+        match RecommendedWatcher::new(heard, config) {
+            Ok(watcher) => self.state().watcher = Some(Box::new(watcher)),
+            Err(error) => self.state().refuse(&error),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Watches these folders for a library, and no other one. Tells whether
+    /// some are new: something may have changed there since they were read.
+    /// `None` if the system refuses.
+    pub fn follow(&self, library: i64, folders: HashSet<PathBuf>) -> Option<bool> {
+        let mut state = self.state();
+        if state.watcher.is_none() {
+            return (!state.is_refused).then_some(false);
+        }
+        let before = state.folders.remove(&library).unwrap_or_default();
+        let has_new = !folders.is_subset(&before);
+        let config = WatchPathConfig::new(RecursiveMode::NonRecursive)
+            .with_user_data(library.unsigned_abs());
+        let gone = before.difference(&folders).cloned().map(PathOp::Unwatch);
+        // Also those that are watched already: a folder that was removed and
+        // made again is another one for the system.
+        let there = folders.iter().cloned().map(|path| PathOp::Watch(path, config.clone()));
+        let mut remaining: Vec<_> = gone.chain(there).collect();
+        state.folders.insert(library, folders);
+        let watcher = state.watcher.as_mut()?;
+        let refusal = loop {
+            let Err(error) = watcher.update_paths(remaining) else { break None };
+            let is_gone = matches!(error.origin, Some(PathOp::Unwatch(_)))
+                || matches!(error.source.kind, ErrorKind::PathNotFound | ErrorKind::WatchNotFound);
+            if !is_gone {
+                break Some(error.source);
+            }
+            remaining = error.remaining;
+        };
+        if let Some(error) = refusal {
+            state.refuse(&error);
+            return None;
+        }
+        state.is_refused = false;
+        Some(has_new)
+    }
+
+    /// Forgets the libraries that do not exist any more.
+    pub fn keep(&self, libraries: &[i64]) {
+        let gone: Vec<_> = {
+            let state = self.state();
+            state.folders.keys().filter(|id| !libraries.contains(id)).copied().collect()
+        };
+        for library in gone {
+            self.follow(library, HashSet::new());
+            self.state().folders.remove(&library);
+        }
+    }
+}
+
+/// Runs on the thread of the watcher.
+struct Changes {
+    db: Db,
+    jobs: Jobs,
+    runtime: Handle,
+    /// Those that changed a moment ago.
+    libraries: Arc<Mutex<HashSet<u64>>>,
+}
+
+impl Changes {
+    fn hear(&self, event: notify::Result<Event>) {
+        let library = match event {
+            Ok(event) if event.need_rescan() => ALL,
+            Ok(event) => {
+                let is_ignored = |path: &PathBuf| {
+                    path.file_name().is_some_and(|name| walk::is_ignored(&name.to_string_lossy()))
+                };
+                if !event.paths.is_empty() && event.paths.iter().all(is_ignored) {
+                    return;
+                }
+                event.user_data().unwrap_or(ALL)
+            }
+            Err(_) => ALL,
+        };
+        let libraries = Arc::clone(&self.libraries);
+        if !libraries.lock().unwrap_or_else(PoisonError::into_inner).insert(library) {
+            return;
+        }
+        let (db, jobs) = (self.db.clone(), self.jobs.clone());
+        self.runtime.spawn(async move {
+            tokio::time::sleep(PAUSE).await;
+            libraries.lock().unwrap_or_else(PoisonError::into_inner).remove(&library);
+            let library = i64::try_from(library).ok().filter(|_| library != ALL);
+            match db.write(move |t| queue(t, library, QUIET)).await {
+                Ok(()) => jobs.wake(),
+                // The server stops.
+                Err(Error::Interrupted) => {}
+                Err(error) => tracing::warn!(%error, "a change in a library is forgotten"),
+            }
+        });
+    }
+}
