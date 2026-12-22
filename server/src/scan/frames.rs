@@ -341,7 +341,7 @@ mod tests {
         let real = |frames: usize| (frames * 1152 * 1000 / 44_100) as i64;
         let tag = [&b"ID3\x03\0\0\0\x12\x2f\x41"[..], &[1; 300_993]].concat();
         let joined = [&tag[..], &part].concat().repeat(PARTS);
-        let ended = [&part.repeat(PARTS)[..], &[1; 200_000]].concat();
+        let ended = [&sound(2000 * PARTS)[..], &[1; 200_000]].concat();
         for (name, content) in [("joined", joined), ("ended", ended)] {
             let found = mp3(&file(&content), &Stop::default()).unwrap().unwrap().duration_ms;
             assert_eq!(found, real(2000 * PARTS), "{name}");

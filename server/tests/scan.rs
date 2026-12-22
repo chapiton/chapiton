@@ -1417,7 +1417,7 @@ async fn a_scan_never_enters_the_data_folder() {
     // A link leads into other hidden folders, but not into this one.
     home.rename("chapiton", ".chapiton");
     home.server.app.data_dir = home.root.join(".chapiton").into();
-    symlink(".chapiton/covers", home.root.join("caché")).unwrap();
+    symlink(".chapiton", home.root.join("caché")).unwrap();
     assert_eq!(counts(&home.scan().await)[..2], [1, 0]);
 }
 
