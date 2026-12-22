@@ -38,13 +38,14 @@ impl Part {
         &self.0
     }
 
-    /// Written on the disk before it gets its name: a file with the name of a
-    /// backup is always whole.
+    /// Written on the disk before it gets its name, in the same folder: a file
+    /// with the name of a backup is always whole.
     pub fn keep(self, target: &Path) -> Result<()> {
         File::open(&self.0)?.sync_all()?;
         fs::rename(&self.0, target)?;
-        if let Some(folder) = target.parent() {
-            File::open(folder)?.sync_all()?;
+        if let Some(folder) = self.0.parent() {
+            // Some shares cannot do it. The file is there all the same.
+            let _ = File::open(folder).and_then(|folder| folder.sync_all());
         }
         Ok(())
     }
