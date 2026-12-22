@@ -251,6 +251,22 @@ fn picture(width: u16, height: u16) -> Vec<u8> {
     jpeg
 }
 
+/// Hours of silence in a few kB: one byte lasts a second.
+fn wav(seconds: usize, tags: &[(&str, &str)]) -> Vec<u8> {
+    let chunk = |name: &[u8], content: &[u8]| {
+        let end = vec![0; content.len() % 2];
+        [name, &(content.len() as u32).to_le_bytes(), content, &end].concat()
+    };
+    let tags = mp3(tags);
+    let content = [
+        b"WAVE",
+        &chunk(b"fmt ", b"\x01\0\x01\0\x01\0\0\0\x01\0\0\0\x01\0\x08\0")[..],
+        &chunk(b"data", &vec![0x80; seconds]),
+        &chunk(b"id3 ", &tags[..tags.len() - PLAIN.len()]),
+    ];
+    chunk(b"RIFF", &content.concat())
+}
+
 /// Paths below the library folder, with the reason of each.
 fn problems(home: &Home, outcome: &Value) -> Vec<(String, String)> {
     let root = home.root.to_str().unwrap();
@@ -536,6 +552,98 @@ async fn a_series_that_is_numbered_again_moves_nobody() {
     assert_eq!(home.positions().await, expected);
     assert_eq!(home.book(home.id("Saga/Tome 1").await).await["title"], "Le Tout Premier Livre");
     assert_eq!(counts(&home.scan().await), [12, 0, 0, 0, 0]);
+}
+
+/// Files beside each other are looked at again for the one that was replaced.
+#[tokio::test]
+async fn nothing_is_counted_twice() {
+    let home = Home::new().await;
+    for name in ["a", "b", "c"] {
+        home.add(&format!("{name}.mp3"), mp3(&[("TALB", name)]));
+    }
+    home.scan().await;
+    home.add("a.mp3", mp3(&[("TALB", "a"), ("TIT2", "Un")]));
+    home.add("c.mp3", mp3(&[("TALB", "c"), ("TIT2", "Un")]));
+    settle(&home.root);
+    home.add("d.mp3", mp3(&[("TALB", "d")]));
+    assert_eq!(counts(&home.scan_now().await), [3, 0, 2, 0, 1]);
+}
+
+/// A folder named "Lecture", where one book replaces the other.
+#[tokio::test]
+async fn another_book_in_the_same_folder_is_a_new_one() {
+    const HOUR: usize = 3600;
+    let home = Home::new().await;
+    let (phare, mer) = (("TALB", "Le Phare"), ("TALB", "La Mer"));
+    let asin = |code| ("TXXX", code);
+    let (first, second) = (asin("ASIN\0B000000001"), asin("ASIN\0B000000002"));
+    let isbn = [asin("ISBN\x002-07-036822-X"), asin("ISBN\x00978-2-07-036822-8")];
+    // What was there, what is there now, and whether it is another book.
+    let cases = [
+        (wav(9 * HOUR, &[phare]), wav(7 * HOUR, &[mer]), true),
+        (wav(9 * HOUR, &[phare, first]), wav(7 * HOUR, &[phare, second]), true),
+        (wav(9 * HOUR, &[phare, first]), wav(9 * HOUR, &[mer, second]), true),
+        // Another recording, other tags, or both but the same number.
+        (wav(9 * HOUR, &[phare]), wav(7 * HOUR, &[phare]), false),
+        (wav(9 * HOUR, &[phare]), wav(9 * HOUR + 60, &[mer]), false),
+        (wav(9 * HOUR, &[phare]), wav(7 * HOUR, &[("TALB", "Le Phare (version longue)")]), false),
+        (wav(9 * HOUR, &[phare, isbn[0]]), wav(7 * HOUR, &[mer, isbn[1]]), false),
+        // Two shops sell it, each with its own number.
+        (wav(9 * HOUR, &[phare, first]), wav(9 * HOUR, &[phare, second]), false),
+        // Only its folder gave it a name.
+        (wav(9 * HOUR, &[]), wav(7 * HOUR, &[mer]), false),
+    ];
+    for (index, (before, ..)) in cases.iter().enumerate() {
+        home.add(&format!("{index}/Lecture/a.wav"), before);
+    }
+    home.scan().await;
+    let books = home.books().await;
+    for (position, (_, id)) in books.iter().enumerate() {
+        home.listen(*id, position as i64).await;
+    }
+    for (index, (_, after, _)) in cases.iter().enumerate() {
+        let place = home.root.join(format!("{index}/Lecture"));
+        fs::rename(place.join("a.wav"), home.dir.path().join(format!("{index}.wav"))).unwrap();
+        home.add(&format!("{index}/Lecture/b.wav"), after);
+    }
+    let outcome = home.scan().await;
+    assert_eq!(counts(&outcome), [9, 3, 6, 3, 0], "{outcome}");
+    for (index, (path, id)) in books.iter().enumerate() {
+        assert_eq!(home.id(path).await != *id, cases[index].2, "{path}");
+        // Nobody loses a position, whichever book it is.
+        assert_eq!(home.book(*id).await["missing_at"].is_i64(), cases[index].2, "{path}");
+    }
+    assert_eq!(home.positions().await.len(), 9);
+
+    // It comes back somewhere else, and is the book that people know.
+    fs::create_dir(home.root.join("Le Phare")).unwrap();
+    fs::rename(home.dir.path().join("0.wav"), home.root.join("Le Phare/a.wav")).unwrap();
+    home.scan().await;
+    assert_eq!(home.id("Le Phare").await, books[0].1);
+}
+
+/// Until all of them can be read, nobody knows which book it is.
+#[tokio::test]
+async fn new_files_that_are_refused_replace_nothing() {
+    let home = Home::new().await;
+    home.add("Lecture/1.wav", wav(9000, &[("TALB", "Le Phare")]));
+    home.scan().await;
+    let id = home.id("Lecture").await;
+    let before = home.book(id).await;
+    fs::remove_file(home.root.join("Lecture/1.wav")).unwrap();
+    home.add("Lecture/a.wav", wav(3000, &[("TALB", "La Mer")]));
+    home.add("Lecture/b.wav", wav(3000, &[("TALB", "La Mer")]));
+    settle(&home.root);
+    let file = home.root.join("Lecture/b.wav");
+    if !refuse(&file) {
+        return;
+    }
+    let outcome = home.scan_now().await;
+    assert_eq!(problems(&home, &outcome), pairs(&[("Lecture/b.wav", "file_unreadable")]));
+    assert_eq!(home.book(id).await, before);
+    allow(&file);
+    assert_eq!(counts(&home.scan_now().await), [1, 1, 0, 1, 0]);
+    assert_ne!(home.id("Lecture").await, id);
 }
 
 #[tokio::test]

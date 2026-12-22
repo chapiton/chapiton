@@ -13,7 +13,14 @@ use super::{
     names,
     walk::{Book, File},
 };
-use crate::{Error, Result, catalog::mime, jobs::Stop, metadata::Metadata, text::key};
+use crate::{
+    Error, Result,
+    catalog::mime,
+    import::matching::{isbn, same_duration},
+    jobs::Stop,
+    metadata::Metadata,
+    text::key,
+};
 
 /// One audio file, as the database keeps it.
 #[derive(Default)]
@@ -72,6 +79,31 @@ pub struct Content {
 impl Content {
     pub fn duration_ms(&self) -> i64 {
         self.tracks.iter().map(|track| track.duration_ms).sum()
+    }
+
+    /// Whether these are clearly not the files of the book that was in this
+    /// place. A better copy of it is still the same book.
+    pub fn is_another(&self, book: &Book, before: &Metadata, duration_ms: i64) -> bool {
+        let Some(now) = &self.metadata else { return false };
+        let is_as_long = same_duration(duration_ms, self.duration_ms());
+        // "Le Phare" may be written "Les Étés 2 - Le Phare" elsewhere. The name
+        // of the folder says nothing: it did not change.
+        let named = format!(" {} ", key(&named(book).0.title));
+        let titles = [&before.title, &now.title].map(|title| format!(" {} ", key(title)));
+        let has_same_title = titles[0].contains(&titles[1])
+            || titles[1].contains(&titles[0])
+            || titles.contains(&named);
+        let code = |code: &Option<String>| code.as_deref().unwrap_or_default().to_uppercase();
+        let codes = [
+            [&before.asin, &now.asin].map(code),
+            [&before.isbn, &now.isbn].map(|number| isbn(&code(number))),
+        ];
+        let mut codes = codes.iter().filter(|[a, b]| !a.is_empty() && !b.is_empty()).peekable();
+        if codes.peek().is_none() {
+            return !has_same_title && !is_as_long;
+        }
+        // Each shop gives its own number to the same recording.
+        codes.all(|[a, b]| a != b) && !(has_same_title && is_as_long)
     }
 
     /// Why a file was not read. What the system refused is read again by the
@@ -272,16 +304,21 @@ fn order(tracks: &mut [Track], files: &[File]) {
     }
 }
 
-/// The best source first: the file beside the book, its tags, then its folders.
-fn describe(book: &Book, mut metadata: Metadata, tags: Metadata, title: String) -> Metadata {
-    fill(&mut metadata, tags);
-    fill(&mut metadata, Metadata { title, ..Metadata::default() });
+/// What its folder says about a book, and the number of the volume.
+fn named(book: &Book) -> (Metadata, String) {
     // The only file of the book gives it its name, without ".m4b".
     let path = match mime(&book.path).and_then(|_| book.path.rsplit_once('.')) {
         Some((path, _)) if book.sounds.iter().any(|file| file.path == book.path) => path,
         _ => &book.path,
     };
-    let (mut named, number) = names::read(path);
+    names::read(path)
+}
+
+/// The best source first: the file beside the book, its tags, then its folders.
+fn describe(book: &Book, mut metadata: Metadata, tags: Metadata, title: String) -> Metadata {
+    fill(&mut metadata, tags);
+    fill(&mut metadata, Metadata { title, ..Metadata::default() });
+    let (mut named, number) = named(book);
     // "Genre/Author/Title" is not a series named after its author.
     named.series.retain(|series| !metadata.authors.iter().any(|a| key(a) == key(&series.name)));
     fill(&mut metadata, named);

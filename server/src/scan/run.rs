@@ -28,7 +28,8 @@ use crate::{
     Result,
     app::{App, now_ms},
     jobs::{self, Stop, Task},
-    metadata, settings, text,
+    metadata::{self, Metadata},
+    settings, text,
 };
 
 /// Many more than what an administrator sees: when they repair the first ones,
@@ -327,6 +328,7 @@ impl<'a> Scan<'a> {
         }
         self.shelves.extend(walk.shelves);
         self.leaves.extend(walk.leaves);
+        let waiting = self.outcome.waiting;
         for folder in self.later.take().unwrap_or_default() {
             self.stop.check()?;
             let Some(one) = self.open(&folder).await? else { return Ok(()) };
@@ -335,6 +337,10 @@ impl<'a> Scan<'a> {
             if let Some(found) = found {
                 self.visit(found).await?;
             }
+        }
+        if waiting > 0 {
+            // Those beside them were counted already.
+            self.outcome.waiting = waiting;
         }
         self.find_missing(&walk.unreadable).await
     }
@@ -564,13 +570,10 @@ impl<'a> Scan<'a> {
             book.sounds.iter().any(|file| tracks.iter().any(|track| track.is(file)))
         });
         let moved = if is_same { None } else { self.moved(&book).await? };
+        let is_replaced = known.is_some() && !is_same && moved.is_none();
         // The book that was here may be in a folder that comes later, with the
         // positions of people.
-        if known.is_some()
-            && !is_same
-            && moved.is_none()
-            && let Some(later) = &mut self.later
-        {
+        if is_replaced && let Some(later) = &mut self.later {
             let folder = book.folder().to_owned();
             if later.last() != Some(&folder) {
                 later.push(folder);
@@ -578,16 +581,20 @@ impl<'a> Scan<'a> {
             return Ok(());
         }
         let (known, tracks) = moved.or(known).unzip();
+        let mut found = Found { known, tracks: tracks.unwrap_or_default(), replaced: None };
+        if let Some(id) = found.known.as_ref().filter(|_| is_replaced).map(|known| known.id) {
+            found.replaced = Some(self.app.db.read(move |c| metadata::read(c, id)).await?);
+        }
+        self.read(book, found).await
+    }
 
-        let (root, stop) = (self.root.clone(), self.stop.clone());
-        let data_dir = self.app.data_dir.clone();
-        let again = known.as_ref().is_some_and(|known| known.fingerprint.is_none());
-        let wants_cover = known.as_ref().is_none_or(|known| !known.has_own_cover);
-        let (book, mut content, cover) = on_a_thread(self.stop, move || {
-            let mut content = book::read(&root, &book, tracks.unwrap_or_default(), again, &stop)?;
-            let cover =
-                if wants_cover { store_cover(&data_dir, &mut content, &root) } else { None };
-            Ok((book, content, cover))
+    async fn read(&mut self, book: Book, found: Found) -> Result<()> {
+        let known = found.known.as_ref().map(|known| known.id);
+        let (root, data_dir) = (self.root.clone(), self.app.data_dir.clone());
+        let stop = self.stop.clone();
+        let (book, mut content, is_another, cover) = on_a_thread(self.stop, move || {
+            let (content, is_another, cover) = read_files(&root, &data_dir, &book, found, &stop)?;
+            Ok((book, content, is_another, cover))
         })
         .await?;
         for problem in content.problems.drain(..) {
@@ -597,23 +604,24 @@ impl<'a> Scan<'a> {
             // Without any sound that can be read there is no book. If only the
             // system refused, what is known stays.
             if content.retry {
-                self.seen.extend(known.map(|known| known.id));
+                self.seen.extend(known);
             } else {
                 self.remember_broken(&book);
             }
             return Ok(());
         }
 
-        let is_new = known.is_none();
+        let known = known.filter(|_| !is_another);
+        let fingerprint = book.fingerprint();
         let place = Place { library: self.library, folder: self.folder, path: book.path };
-        let known = known.map(|known| known.id);
         let written = self
             .app
             .db
             .write(move |t| store::write(t, &place, known, &fingerprint, &content, cover));
         // The books beside one that waited are looked at twice.
         if self.seen.insert(written.await?) {
-            let count = if is_new { &mut self.outcome.added } else { &mut self.outcome.changed };
+            let count =
+                if known.is_none() { &mut self.outcome.added } else { &mut self.outcome.changed };
             *count += 1;
         }
         Ok(())
@@ -706,6 +714,42 @@ impl<'a> Scan<'a> {
             }
         }
     }
+}
+
+/// What the database knows about the files of a book.
+struct Found {
+    known: Option<Known>,
+    tracks: Vec<Track>,
+    /// What the known book is, when none of its files is there any more. The new
+    /// ones may be a better copy, or another book.
+    replaced: Option<Metadata>,
+}
+
+/// Tells also whether another book took the place of the known one, and gives
+/// the cover to write.
+fn read_files(
+    root: &Path,
+    data_dir: &Path,
+    book: &Book,
+    found: Found,
+    stop: &Stop,
+) -> Result<(Content, bool, Option<Cover>)> {
+    let again = found.known.as_ref().is_some_and(|known| known.fingerprint.is_none());
+    let has_own_cover = found.known.is_some_and(|known| known.has_own_cover);
+    let duration_ms = found.tracks.iter().map(|track| track.duration_ms).sum();
+    let mut content = book::read(root, book, found.tracks, again, stop)?;
+    let is_another = match found.replaced {
+        // Nobody can tell yet which book it is: what is known stays.
+        Some(_) if content.retry => {
+            content.tracks.clear();
+            false
+        }
+        Some(before) => content.is_another(book, &before, duration_ms),
+        None => false,
+    };
+    let wants_cover = !content.tracks.is_empty() && (is_another || !has_own_cover);
+    let cover = if wants_cover { store_cover(data_dir, &mut content, root) } else { None };
+    Ok((content, is_another, cover))
 }
 
 /// Enough to know that nothing changed: neither the files, nor the server,
