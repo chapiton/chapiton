@@ -1,0 +1,867 @@
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI64, Ordering::SeqCst},
+        mpsc,
+    },
+    time::Duration,
+};
+
+use axum::{
+    body::{Body, Bytes},
+    http::{Method, Request, StatusCode},
+};
+use chapiton::{
+    Error,
+    backup::{self, DAILY},
+    db::{self, Db},
+    http,
+    jobs::{self, Kind, Rules, Stop, Task},
+    metadata::{self, Metadata, Volume},
+};
+use common::{Answer, Server};
+use futures_util::StreamExt;
+use rusqlite::{Connection, types::FromSql, types::Value as Cell};
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+use tower::ServiceExt;
+
+/// A name that the server could give, for a file that comes from elsewhere.
+const BROUGHT: &str = "chapiton-20260102-030405.db";
+
+/// A library with three books, one of each thing that hangs on them.
+async fn library() -> Server {
+    let server = Server::start().await;
+    let filled = server.app.db.write(|t| {
+        t.execute_batch(
+            "insert into library (id, name, created_at) values (1, 'Livres', 0);
+             insert into library_folder (id, library_id, path) values (1, 1, '/books');",
+        )?;
+        for (id, title) in [(1, "Le Phare"), (2, "La Dune"), (3, "Le Givre")] {
+            t.execute(
+                "insert into item (id, library_id, folder_id, path, title, sort_title, added_at)
+                 values (?1, 1, 1, 'Zoé Dupont/' || ?1, '', '', 0)",
+                [id],
+            )?;
+            let book = Metadata {
+                title: title.to_owned(),
+                authors: vec!["Zoé Dupont".to_owned()],
+                series: vec![Volume { name: "Saisons".to_owned(), number: id.to_string() }],
+                ..Metadata::default()
+            };
+            metadata::write(t, id, &book)?;
+        }
+        t.execute_batch(
+            "insert into file (item_id, position, path, size, modified_at, start_ms, duration_ms, mime)
+                 select id, 0, path || '/1.mp3', 5, 0, 0, 1000, 'audio/mpeg' from item;
+             insert into chapter select id, 0, 'Un' from item;
+             insert into bookmark (user_id, item_id, position_ms, created_at) values (2, 1, 5, 0);
+             insert into progress values (2, 1, 5, 1, 1, null, 0);",
+        )?;
+        Ok(())
+    });
+    filled.await.unwrap();
+    server
+}
+
+async fn change(server: &Server, sql: &'static str) {
+    server.app.db.write(move |t| Ok(t.execute_batch(sql)?)).await.unwrap();
+}
+
+async fn one<T: FromSql + Send + 'static>(server: &Server, sql: &'static str) -> T {
+    server.app.db.read(move |c| Ok(c.query_row(sql, [], |row| row.get(0))?)).await.unwrap()
+}
+
+async fn admin(server: &Server, method: Method, uri: &str) -> (StatusCode, Value) {
+    server.call(&server.admin, method, uri, None).await
+}
+
+async fn back_up(server: &Server) -> String {
+    let (status, backup) = admin(server, Method::POST, "/api/v1/backups").await;
+    assert_eq!(status, StatusCode::CREATED, "{backup}");
+    backup["name"].as_str().unwrap().to_owned()
+}
+
+async fn restore(server: &Server, name: &str) -> (StatusCode, Value) {
+    admin(server, Method::POST, &format!("/api/v1/backups/{name}/restore")).await
+}
+
+/// Sends a file, as the administrator.
+async fn put(server: &Server, name: &str, body: impl Into<Body>) -> (StatusCode, Value) {
+    let request = Request::put(format!("/api/v1/backups/{name}"))
+        .header("authorization", format!("Bearer {}", server.admin))
+        .body(body.into())
+        .unwrap();
+    let answer = send(server, request).await;
+    (answer.status, answer.json())
+}
+
+async fn send(server: &Server, request: Request<Body>) -> Answer {
+    let router = http::router(server.app.clone(), Vec::new());
+    let (parts, body) = router.oneshot(request).await.unwrap().into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    Answer { status: parts.status, headers: parts.headers, body }
+}
+
+async fn daily(server: &Server) -> chapiton::Result<()> {
+    let task = Task { id: 0, key: String::new(), payload: Value::Null, stop: Stop::default() };
+    (DAILY.run)(server.app.clone(), task).await
+}
+
+fn folder(server: &Server) -> PathBuf {
+    server.dir.path().join("backups")
+}
+
+/// The names of the files in the folder of the backups.
+fn files(server: &Server) -> Vec<String> {
+    let entries = fs::read_dir(folder(server)).unwrap();
+    let mut names: Vec<_> =
+        entries.map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    names
+}
+
+/// Every row, except what a backup leaves out.
+fn content(database: &Connection) -> Vec<String> {
+    let sql = "select name from pragma_table_list where schema = 'main'
+                   and type in ('table', 'shadow') and name not glob 'sqlite_*'
+                   and name not in ('session', 'job') order by name";
+    let mut tables = database.prepare(sql).unwrap();
+    let tables = tables.query_map([], |row| row.get::<_, String>(0)).unwrap();
+    let mut content = Vec::new();
+    for table in tables {
+        let table = table.unwrap();
+        let mut statement = database.prepare(&format!("select * from [{table}]")).unwrap();
+        let count = statement.column_count();
+        let rows = statement.query_map([], |row| {
+            let cells = (0..count).map(|index| row.get::<_, Cell>(index));
+            Ok(format!("{table} {:?}", cells.collect::<rusqlite::Result<Vec<_>>>()?))
+        });
+        content.extend(rows.unwrap().map(Result::unwrap));
+    }
+    content
+}
+
+async fn content_of(server: &Server) -> Vec<String> {
+    server.app.db.read(|connection| Ok(content(connection))).await.unwrap()
+}
+
+/// Changes a copy of this backup, and returns its bytes.
+fn forged(server: &Server, name: &str, sql: &str) -> Vec<u8> {
+    let path = server.dir.path().join("forged.db");
+    fs::copy(folder(server).join(name), &path).unwrap();
+    let database = Connection::open(&path).unwrap();
+    database.execute_batch(sql).unwrap();
+    database.close().unwrap();
+    fs::read(&path).unwrap()
+}
+
+fn open(path: &Path) -> Connection {
+    Connection::open(path).unwrap()
+}
+
+/// A body that never ends, after it tells that somebody reads it.
+fn endless(read: &'static Notify) -> Body {
+    let start = futures_util::stream::once(async {
+        read.notify_one();
+        Ok::<_, std::io::Error>(Bytes::from_static(b"{"))
+    });
+    Body::from_stream(start.chain(futures_util::stream::pending()))
+}
+
+/// Anyone can send a sign-in, one byte at a time.
+#[tokio::test]
+async fn a_client_that_sends_slowly_does_not_hold_a_restore() {
+    static SIGN_IN: Notify = Notify::const_new();
+    static UPLOAD: Notify = Notify::const_new();
+    let server = library().await;
+    let name = back_up(&server).await;
+    let sign_in = Request::post("/api/v1/session")
+        .header("content-type", "application/json")
+        .body(endless(&SIGN_IN))
+        .unwrap();
+    let upload = put(&server, BROUGHT, endless(&UPLOAD));
+    let waiting = async {
+        tokio::join!(SIGN_IN.notified(), UPLOAD.notified());
+        let restored = tokio::time::timeout(Duration::from_secs(2), restore(&server, &name)).await;
+        let (status, answer) = restored.expect("the restore waits for a client");
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    };
+    tokio::select! {
+        (answer, ()) = async { tokio::join!(send(&server, sign_in), waiting) } => {
+            assert_eq!(answer.status, StatusCode::CONFLICT);
+        }
+        _ = upload => panic!("the upload ended by itself"),
+    }
+}
+
+/// SQLite runs the text of a row of its schema, whatever the row says it is.
+#[tokio::test]
+async fn nothing_that_runs_comes_in_with_a_backup() {
+    const PROMOTE: &str = "create trigger extra after insert on session
+                               begin update user set role = ''admin''; end";
+    let row = |row: &str| {
+        format!(
+            "pragma writable_schema = on;
+             insert into sqlite_schema (type, name, tbl_name, rootpage, sql) values ({row});"
+        )
+    };
+    let extra = "select count(*) from sqlite_schema where name = 'extra'";
+    for (sql, status) in [
+        // Rows that lie.
+        (row(&format!("'index', 'extra', 'item', 0, '{PROMOTE}'")), StatusCode::BAD_REQUEST),
+        (
+            row("'table', 'extra', 'extra', 0, 'create view extra as select 1'"),
+            StatusCode::BAD_REQUEST,
+        ),
+        // A table of ours that is not one.
+        (
+            "alter table bookmark rename to hidden;
+             create view bookmark as select * from hidden"
+                .to_owned(),
+            StatusCode::BAD_REQUEST,
+        ),
+        // Rows that say what they are, and are left behind.
+        (row(&format!("'trigger', 'extra', 'session', 0, '{PROMOTE}'")), StatusCode::CREATED),
+        ("create view extra as select * from user".to_owned(), StatusCode::CREATED),
+    ] {
+        let server = library().await;
+        let name = back_up(&server).await;
+        let (before, forged) = (content_of(&server).await, forged(&server, &name, &sql));
+        let (found, answer) = put(&server, BROUGHT, forged.clone()).await;
+        assert_eq!(found, status, "{sql}: {answer}");
+        if status == StatusCode::CREATED {
+            let stored = open(&folder(&server).join(BROUGHT));
+            assert_eq!(stored.query_row(extra, [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+        }
+
+        // The same file, put there by hand.
+        fs::write(folder(&server).join(BROUGHT), forged).unwrap();
+        let (found, answer) = restore(&server, BROUGHT).await;
+        assert_eq!(found.is_success(), status.is_success(), "{sql}: {answer}");
+        assert_eq!(one::<i64>(&server, extra).await, 0, "{sql}");
+        change(&server, "insert into session values (9, x'00', 2, '', 0, 0, 0)").await;
+        assert_eq!(content_of(&server).await, before, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn a_backup_with_a_path_out_of_its_folder_is_refused() {
+    let server = library().await;
+    let name = back_up(&server).await;
+    for table in ["item", "file"] {
+        for path in ["/etc/passwd", "..", "../other", "a/../../b", "a/.."] {
+            let sql = format!("update {table} set path = '{path}' where id = 2");
+            let forged = forged(&server, &name, &sql);
+            let (status, answer) = put(&server, BROUGHT, forged.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{table} {path}: {answer}");
+            fs::write(folder(&server).join(BROUGHT), forged).unwrap();
+            let (status, answer) = restore(&server, BROUGHT).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{table} {path}: {answer}");
+            fs::remove_file(folder(&server).join(BROUGHT)).unwrap();
+        }
+    }
+    // Dots are common in a name.
+    let sql = "update file set path = 'a..b/..c/1...mp3' where id = 2";
+    let (status, answer) = put(&server, BROUGHT, forged(&server, &name, sql)).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+}
+
+#[tokio::test]
+async fn a_copy_is_whole_while_the_server_writes_and_has_no_device() {
+    let server = library().await;
+    change(
+        &server,
+        "insert into setting values ('written', '1');
+         with recursive n (i) as (select 1 union all select i + 1 from n where i < 500)
+         insert into session select 10 + i, randomblob(32), 2, 'tablette du salon ' || i, 0, 0, 9e15
+             from n;",
+    )
+    .await;
+    let running = Arc::new(AtomicBool::new(true));
+    let writer = tokio::spawn({
+        let (db, running) = (server.app.db.clone(), Arc::clone(&running));
+        async move {
+            while running.load(SeqCst) {
+                db.write(|t| {
+                    t.execute("insert into library (name, created_at) values ('', 0)", [])?;
+                    Ok(t.execute("update setting set value = value + 1 where key = 'written'", [])?)
+                })
+                .await
+                .unwrap();
+            }
+        }
+    });
+    // Two at the same moment have two names.
+    let names = tokio::join!(back_up(&server), back_up(&server), back_up(&server));
+    running.store(false, SeqCst);
+    writer.await.unwrap();
+
+    let hashes: Vec<Vec<u8>> = server
+        .app
+        .db
+        .read(|c| {
+            let mut statement = c.prepare("select token_hash from session")?;
+            let rows = statement.query_map([], |row| row.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+        .unwrap();
+    let contains = |bytes: &[u8], text: &[u8]| bytes.windows(text.len()).any(|part| part == text);
+    let mut live = fs::read(server.dir.path().join("test.db")).unwrap();
+    live.extend(fs::read(server.dir.path().join("test.db-wal")).unwrap());
+    assert!(contains(&live, b"tablette du salon") && contains(&live, &hashes[0]));
+
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&folder(&server)), 0o700);
+    assert_eq!(files(&server).len(), 3);
+    for name in [names.0, names.1, names.2] {
+        let path = folder(&server).join(&name);
+        assert_eq!(mode(&path), 0o600);
+        let bytes = fs::read(&path).unwrap();
+        assert!(!contains(&bytes, b"tablette du salon"), "{name}");
+        // One of each page would be enough.
+        assert!(hashes.iter().step_by(25).all(|hash| !contains(&bytes, hash)), "{name}");
+        let same = "select count(*) = (select value from setting where key = 'written')
+                    from library";
+        let copy = open(&path);
+        assert!(copy.query_row(same, [], |row| row.get::<_, bool>(0)).unwrap(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn only_the_last_daily_copies_stay() {
+    let server = library().await;
+    let manual = back_up(&server).await;
+    let file = folder(&server).join(&manual);
+    let old = ["20240229-235959", "20250101-000000", "20250102-000000"];
+    for name in old {
+        fs::copy(&file, folder(&server).join(format!("chapiton-{name}-daily.db"))).unwrap();
+    }
+    fs::copy(&file, folder(&server).join("chapiton-20200101-000000.db")).unwrap();
+    fs::write(folder(&server).join("notes.txt"), "of a person").unwrap();
+    daily(&server).await.unwrap();
+    assert_eq!(files(&server).len(), 7, "seven daily ones are kept by default");
+
+    let keep = |keep: Value| {
+        let body = Some(json!({ "keep": keep }));
+        let (server, admin) = (&server, &server.admin);
+        async move { server.call(admin, Method::PATCH, "/api/v1/backups", body).await.0 }
+    };
+    for wrong in [json!(0), json!(101), json!(-1), json!("2")] {
+        assert!(keep(wrong).await.is_client_error());
+    }
+    assert_eq!(keep(json!(2)).await, StatusCode::NO_CONTENT);
+    daily(&server).await.unwrap();
+    let left = files(&server);
+    let left_daily = left.iter().filter(|name| name.ends_with("-daily.db"));
+    assert!(left_daily.clone().count() == 2 && !left.iter().any(|name| name.contains("2025")));
+    assert_eq!(left.len(), 5, "{left:?}");
+
+    let (status, page) = admin(&server, Method::GET, "/api/v1/backups?limit=3").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!((&page["keep"], &page["schema"]), (&json!(2), &json!(db::VERSION)));
+    let next = page["next"].as_str().unwrap();
+    let (_, end) = admin(&server, Method::GET, &format!("/api/v1/backups?after={next}")).await;
+    let size = fs::metadata(&file).unwrap().len();
+    let oldest = json!({
+        "name": "chapiton-20200101-000000.db", "size": size, "created_at": 1_577_836_800_000_i64,
+        "schema": db::VERSION, "daily": false,
+    });
+    assert_eq!(end, json!({ "backups": [oldest], "next": null, "keep": 2, "schema": db::VERSION }));
+    assert_eq!(page["backups"].as_array().unwrap().len(), 3);
+    let (status, _) = admin(&server, Method::GET, "/api/v1/backups?after=x").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// The good copies are the only thing left when the database breaks.
+#[tokio::test]
+async fn a_damaged_database_never_replaces_a_good_copy() {
+    let server = library().await;
+    let name = back_up(&server).await;
+    let good = folder(&server).join("chapiton-20240101-000000-daily.db");
+    fs::rename(folder(&server).join(name), good).unwrap();
+    server
+        .app
+        .db
+        .write(|t| {
+            t.execute("insert into setting values ('backups_kept', '1')", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    damage(&server.dir.path().join("test.db"));
+    let error = daily(&server).await.unwrap_err().to_string();
+    assert!(
+        error.contains("the database is damaged") && error.contains("chapiton restore"),
+        "{error}"
+    );
+    let (status, answer) = admin(&server, Method::POST, "/api/v1/backups").await;
+    assert_eq!((status, answer["error"].as_str()), (StatusCode::CONFLICT, Some(error.as_str())));
+    assert_eq!(files(&server), ["chapiton-20240101-000000-daily.db"]);
+}
+
+/// Writes nonsense over the bookmarks. The rest can still be read.
+fn damage(path: &Path) {
+    let database = open(path);
+    database.query_row("pragma wal_checkpoint(truncate)", [], |_| Ok(())).unwrap();
+    let page = "select rootpage from sqlite_schema where name = 'bookmark'";
+    let page = database.query_row(page, [], |row| row.get::<_, u32>(0)).unwrap() as usize;
+    drop(database);
+    let mut bytes = fs::read(path).unwrap();
+    bytes[4096 * (page - 1)..4096 * page].fill(0xaa);
+    fs::write(path, bytes).unwrap();
+}
+
+#[tokio::test]
+async fn only_names_that_the_server_gives_are_accepted() {
+    let server = library().await;
+    back_up(&server).await;
+    let database = server.dir.path().join("test.db");
+    fs::write(folder(&server).join("other.db"), "x").unwrap();
+    for name in [
+        "..%2Ftest.db",
+        "%2E%2E%2Ftest.db",
+        "other.db",
+        "chapiton-20260230-000000.db",
+        "chapiton-20261301-000000.db",
+        "chapiton-20260101-240000.db",
+        "chapiton-20260101-006000.db",
+        "chapiton-+0260101-000000.db",
+        "chapiton-120260101-000000.db",
+        "chapiton-20260101-0.db",
+        "chapiton-20260101-000000.db%00",
+        "chapiton-20260101-000000-daily-daily.db",
+        "Chapiton-20260101-000000.db",
+    ] {
+        let uri = format!("/api/v1/backups/{name}");
+        for method in [Method::GET, Method::DELETE] {
+            let (status, _) = admin(&server, method.clone(), &uri).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {name}");
+        }
+        assert_eq!(restore(&server, name).await.0, StatusCode::NOT_FOUND, "{name}");
+        assert_eq!(put(&server, name, "x").await.0, StatusCode::BAD_REQUEST, "{name}");
+    }
+    assert!(database.exists() && files(&server).len() == 2);
+}
+
+#[tokio::test]
+async fn a_backup_goes_to_another_server_and_comes_back() {
+    let server = library().await;
+    // Larger than the 2 MB that a request may have elsewhere.
+    change(&server, "update item_detail set description = hex(randomblob(800000))").await;
+    let name = back_up(&server).await;
+    let uri = format!("/api/v1/backups/{name}");
+    let bearer = format!("Bearer {}", server.admin);
+    let answer = server.send(Method::GET, &uri, &[("authorization", &bearer)], None).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(answer.headers["cache-control"], "no-store");
+    let file = format!("attachment; filename=\"{name}\"");
+    assert_eq!(answer.headers["content-disposition"], file);
+    assert_eq!(answer.body, fs::read(folder(&server).join(&name)).unwrap());
+
+    let other = Server::start().await;
+    // It is not one of the daily ones there, which are deleted after a while.
+    let parts =
+        answer.body.chunks(100_000).map(|part| Ok::<_, Error>(Bytes::copy_from_slice(part)));
+    let body = Body::from_stream(futures_util::stream::iter(parts.collect::<Vec<_>>()));
+    let (status, brought) = put(&other, "chapiton-20260102-030405-daily.db", body).await;
+    assert_eq!(status, StatusCode::CREATED, "{brought}");
+    assert_eq!((&brought["name"], &brought["daily"]), (&json!(BROUGHT), &json!(false)));
+    assert_eq!(content(&open(&folder(&other).join(BROUGHT))), content_of(&server).await);
+    let mode = fs::metadata(folder(&other).join(BROUGHT)).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    // The same name is never written over, even by two at once.
+    assert_eq!(put(&other, BROUGHT, answer.body.clone()).await.0, StatusCode::CONFLICT);
+    let new = "chapiton-20260102-030406.db";
+    let both = [put(&other, new, answer.body.clone()), put(&other, new, answer.body.clone())];
+    let mut both = futures_util::future::join_all(both).await;
+    both.sort_by_key(|(status, _)| *status);
+    assert_eq!((both[0].0, both[1].0), (StatusCode::CREATED, StatusCode::CONFLICT));
+
+    let (status, _) = admin(&other, Method::DELETE, &format!("/api/v1/backups/{new}")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(files(&other), [BROUGHT]);
+}
+
+/// Files that are not a backup, by what is wrong with them.
+fn wrong_files(server: &Server, name: &str) -> Vec<(&'static str, Vec<u8>)> {
+    let good = fs::read(folder(server).join(name)).unwrap();
+    let mut damaged = good.clone();
+    damaged[4096 * 8..].fill(0xaa);
+    let other = server.dir.path().join("other.db");
+    open(&other).execute_batch("create table note (text text); pragma user_version = 3;").unwrap();
+    let changed = |sql| forged(server, name, sql);
+    vec![
+        ("empty", Vec::new()),
+        ("a picture", vec![0xff; 10_000]),
+        ("cut", good[..good.len() / 2].to_vec()),
+        ("damaged", damaged),
+        ("another program", fs::read(other).unwrap()),
+        ("no version", changed("pragma user_version = 0")),
+        ("newer", changed("pragma user_version = 99")),
+        ("a table is missing", changed("drop table bookmark")),
+        ("a column is missing", changed("alter table person drop column photo")),
+        (
+            "a role that does not exist",
+            changed("pragma ignore_check_constraints = on; update user set role = 'king'"),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_a_backup_changes_nothing() {
+    let server = library().await;
+    let name = back_up(&server).await;
+    let before = content_of(&server).await;
+    for (what, file) in wrong_files(&server, &name) {
+        let (status, answer) = put(&server, BROUGHT, file.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {answer}");
+        assert_eq!(files(&server), [name.as_str()], "{what}");
+        // It may also have been damaged since it was made.
+        fs::write(folder(&server).join(BROUGHT), file).unwrap();
+        let (status, page) = admin(&server, Method::GET, "/api/v1/backups").await;
+        assert_eq!((status, page["backups"].as_array().unwrap().len()), (StatusCode::OK, 2));
+        let (status, answer) = restore(&server, BROUGHT).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {answer}");
+        fs::remove_file(folder(&server).join(BROUGHT)).unwrap();
+        assert_eq!(files(&server), [name.as_str()], "{what}");
+    }
+    // The connection broke.
+    let broken = [Ok(Bytes::from_static(b"SQLite")), Err(std::io::Error::other("broken"))];
+    let body = Body::from_stream(futures_util::stream::iter(broken));
+    assert_eq!(put(&server, BROUGHT, body).await.0, StatusCode::BAD_REQUEST);
+    // Nobody could sign in any more.
+    let alone = forged(&server, &name, "update user set disabled = 1");
+    assert_eq!(put(&server, BROUGHT, alone).await.0, StatusCode::CREATED);
+    let (status, answer) = restore(&server, BROUGHT).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(answer["error"].as_str().unwrap().contains("no administrator"));
+
+    // The administrator is still signed in.
+    assert_eq!(files(&server).len(), 2);
+    assert_eq!(content_of(&server).await, before);
+}
+
+#[tokio::test]
+async fn a_restore_replaces_everything_and_can_be_undone() {
+    let server = library().await;
+    backup::start(&server.app).await.unwrap();
+    jobs::start(&server.app);
+    let old = content_of(&server).await;
+    let name = back_up(&server).await;
+    change(
+        &server,
+        "delete from item where id = 1; update item set title = 'Autre';
+         insert into item_search (rowid, title) values (50, 'nouveau');
+         insert into setting values ('new', '1');",
+    )
+    .await;
+    let new = content_of(&server).await;
+    assert_ne!(old, new);
+
+    let (status, answer) = restore(&server, &name).await;
+    assert_eq!((status, &answer["signed_out"]), (StatusCode::OK, &json!(true)));
+    let saved = answer["saved_as"].as_str().unwrap();
+    assert_ne!(saved, name);
+    assert_eq!(content_of(&server).await, old);
+    assert_eq!(content(&open(&folder(&server).join(saved))), new);
+    assert_eq!(files(&server).len(), 2);
+    // Every device signs in again.
+    assert_eq!(server.get("/api/v1/me").await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(restore(&server, saved).await.0, StatusCode::UNAUTHORIZED);
+    // The next daily backup still comes, and only once.
+    let planned = "select count(*) || kind || state || (run_at > created_at) from job";
+    assert_eq!(one::<String>(&server, planned).await, "1backupqueued1");
+
+    // The search, which keeps things in memory, reads and writes the new content.
+    let found = "select group_concat(rowid) from item_search where item_search match ?1";
+    let search = |word: &'static str| {
+        let row = move |c: &Connection| Ok(c.query_row(found, [word], |row| row.get(0))?);
+        server.app.db.read(row)
+    };
+    let phare: Option<String> = search("phare").await.unwrap();
+    let nouveau: Option<String> = search("nouveau").await.unwrap();
+    assert_eq!((phare.as_deref(), nouveau), (Some("1"), None));
+    change(&server, "delete from item where id = 1").await;
+    let phare: Option<String> = search("phare").await.unwrap();
+    assert_eq!(phare, None);
+    change(&server, "insert into item_search (item_search) values ('integrity-check')").await;
+
+    let admin = server.app.db.write(|t| chapiton::accounts::create_session(t, 1, ""));
+    let admin = admin.await.unwrap();
+    let uri = format!("/api/v1/backups/{saved}/restore");
+    let (status, answer) = server.call(&admin, Method::POST, &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(content_of(&server).await, new);
+}
+
+#[tokio::test]
+async fn a_backup_of_an_older_version_is_brought_up_to_date() {
+    let server = library().await;
+    back_up(&server).await;
+    for (version, status) in [(2, StatusCode::BAD_REQUEST), (3, StatusCode::OK)] {
+        let path = folder(&server).join(BROUGHT);
+        let mut old = open(&path);
+        db::migrate(&mut old, version).unwrap();
+        old.execute_batch(
+            "insert into library values (7, 'Ancienne', 0);
+             insert into item (id, library_id, title, sort_title, added_at)
+                 values (70, 7, 'Vieux', 'vieux', 0);",
+        )
+        .unwrap();
+        if version == 3 {
+            let user = "insert into user values (1, 'admin', 'admin', '', 'admin', 0, 0)";
+            old.execute(user, []).unwrap();
+        }
+        // Left in a second file, as by somebody who copied a database in use.
+        old.pragma_update(None, "journal_mode", "wal").unwrap();
+        old.execute("update item set author = 'Zoé'", []).unwrap();
+        let wal = fs::read(folder(&server).join(format!("{BROUGHT}-wal"))).unwrap();
+        assert!(!wal.is_empty());
+        let (found, answer) = restore(&server, BROUGHT).await;
+        assert_eq!(found, status, "{version}: {answer}");
+        drop(old);
+        fs::remove_file(path).unwrap();
+    }
+    let row =
+        "select id || title || author || cover || (select user_version from pragma_user_version)
+               from item";
+    let expected = format!("70VieuxZoé0{}", db::VERSION);
+    assert_eq!(one::<String>(&server, row).await, expected);
+}
+
+/// What a request or a job learnt before the restore is never written after it.
+#[tokio::test]
+async fn nothing_crosses_a_restore() {
+    static OLD: AtomicBool = AtomicBool::new(false);
+    static KIND: Kind = Kind {
+        name: "count",
+        heavy: true,
+        timeout: Duration::from_secs(60),
+        attempts: 3,
+        run: |app, _| {
+            Box::pin(async move {
+                loop {
+                    let content = "select value from setting where key = 'content'";
+                    let seen: String =
+                        app.db.read(move |c| Ok(c.query_row(content, [], |r| r.get(0))?)).await?;
+                    tokio::task::yield_now().await;
+                    let sql = "insert or replace into setting values ('job saw ' || ?1, '1')";
+                    app.db.write(move |t| Ok(t.execute(sql, [seen])?)).await?;
+                }
+            })
+        },
+    };
+    let server = Arc::new(library().await);
+    change(&server, "insert into setting values ('content', 'old')").await;
+    let old = content_of(&server).await;
+    let name = back_up(&server).await;
+    change(&server, "update setting set value = 'new'; delete from item where id = 3").await;
+    let grace = Duration::from_millis(10);
+    let rules = Rules { kinds: vec![&KIND].leak(), grace, ..Rules::default() };
+    jobs::start_with(&server.app, rules);
+    jobs::add(&server.app, &KIND, String::new(), Value::Null).await.unwrap();
+
+    static POSITION: AtomicI64 = AtomicI64::new(100);
+    let writers = (0..8).map(|_| {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            loop {
+                let position = POSITION.fetch_add(1, SeqCst);
+                let body = Some(json!({ "position_ms": position }));
+                let uri = "/api/v1/items/1/bookmarks";
+                match server.call(&server.listener, Method::POST, uri, body).await.0 {
+                    StatusCode::CREATED | StatusCode::CONFLICT => {}
+                    StatusCode::UNAUTHORIZED => return,
+                    status => panic!("{status}"),
+                }
+            }
+        })
+    });
+    let readers = (0..3).map(|_| {
+        let db = server.app.db.clone();
+        tokio::spawn(async move {
+            while !OLD.load(SeqCst) {
+                let sql = "select value || (select count(*) from item) from setting
+                           where key = 'content'";
+                let seen: String =
+                    db.read(move |c| Ok(c.query_row(sql, [], |row| row.get(0))?)).await.unwrap();
+                assert!(["old3", "new2"].contains(&seen.as_str()), "{seen}");
+            }
+        })
+    });
+    let traffic: Vec<_> = writers.chain(readers).collect();
+    while POSITION.load(SeqCst) < 150 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    // The second one waits for the first, or comes too late to be signed in.
+    let (first, second) = tokio::join!(restore(&server, &name), restore(&server, &name));
+    OLD.store(true, SeqCst);
+    for status in [first.0, second.0] {
+        assert!([StatusCode::OK, StatusCode::UNAUTHORIZED].contains(&status), "{status}");
+    }
+    for task in traffic {
+        task.await.unwrap();
+    }
+    assert_eq!(content_of(&server).await, old);
+    assert_eq!(one::<String>(&server, "select group_concat(kind) from job").await, "backup");
+    // What came before is whole in the backup that the first of them made.
+    let saved = [first.1, second.1].into_iter().filter_map(|answer| {
+        let copy = open(&folder(&server).join(answer["saved_as"].as_str()?));
+        let count = "select count(*) from bookmark";
+        Some(copy.query_row(count, [], |row| row.get::<_, i64>(0)).unwrap())
+    });
+    assert!(saved.max().unwrap() > 40);
+}
+
+/// A thread that goes on could write in the new content.
+#[tokio::test]
+async fn a_job_that_does_not_stop_prevents_a_restore() {
+    static THREADS: Mutex<Vec<mpsc::Sender<()>>> = Mutex::new(Vec::new());
+    static KIND: Kind = Kind {
+        name: "deaf",
+        heavy: true,
+        timeout: Duration::from_secs(60),
+        attempts: 3,
+        run: |_, task| {
+            Box::pin(async move {
+                let (release, released) = mpsc::channel();
+                THREADS.lock().unwrap().push(release);
+                let work = tokio::task::spawn_blocking(move || {
+                    let _stop = task.stop;
+                    let _ = released.recv_timeout(Duration::from_secs(10));
+                });
+                work.await.map_err(|_| Error::Interrupted)
+            })
+        },
+    };
+    let server = library().await;
+    let name = back_up(&server).await;
+    change(&server, "delete from item where id = 1").await;
+    let before = content_of(&server).await;
+    let rules = Rules {
+        kinds: vec![&KIND].leak(),
+        pause: Duration::ZERO,
+        grace: Duration::from_millis(10),
+    };
+    jobs::start_with(&server.app, rules);
+    jobs::add(&server.app, &KIND, String::new(), Value::Null).await.unwrap();
+    while THREADS.lock().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let (status, answer) = restore(&server, &name).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    // Nothing changed, not even who is signed in, and requests come in again.
+    assert_eq!(content_of(&server).await, before);
+    assert_eq!(server.get("/api/v1/me").await.0, StatusCode::OK);
+    assert_eq!(files(&server), [name.as_str()]);
+    change(&server, "delete from job").await;
+    THREADS.lock().unwrap().clear();
+    assert_eq!(restore(&server, &name).await.0, StatusCode::OK);
+}
+
+/// The disk may be full in the middle of it.
+#[tokio::test]
+async fn a_restore_that_breaks_half_way_changes_nothing() {
+    let server = library().await;
+    change(&server, "update item_detail set description = hex(randomblob(2000000))").await;
+    let source = folder(&server).join(back_up(&server).await);
+    let path = server.dir.path().join("live.db");
+    let mut live = Db::connect(&path).unwrap();
+    live.execute("insert into library (name, created_at) values ('Celle-ci', 0)", []).unwrap();
+    let before = content(&live);
+    let reader = open(&path);
+
+    // Far more than what stays in memory.
+    live.pragma_update(None, "max_page_count", 2000).unwrap();
+    let error = db::replace_content(&mut live, &source).unwrap_err();
+    assert!(error.to_string().contains("full"), "{error}");
+    assert!(fs::metadata(server.dir.path().join("live.db-wal")).unwrap().len() > 1_000_000);
+    assert_eq!((content(&live), content(&reader)), (before.clone(), before.clone()));
+    live.execute("update library set name = 'Encore'", []).unwrap();
+    drop((live, reader));
+    let mut live = Db::connect(&path).unwrap();
+    assert_eq!(content(&live)[0], before[0].replace("Celle-ci", "Encore"));
+
+    // Somebody who is reading keeps the content that they began with.
+    live.busy_timeout(Duration::ZERO).unwrap();
+    let reader = open(&path);
+    reader.execute_batch("begin").unwrap();
+    let seen = content(&reader);
+    db::replace_content(&mut live, &source).unwrap();
+    assert_eq!(content(&reader), seen);
+    reader.execute_batch("commit").unwrap();
+    assert_eq!(content(&reader), content_of(&server).await);
+}
+
+/// The real program, in this data folder.
+fn command(data: &Path, file: &Path) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_chapiton"));
+    command.arg("restore").arg(file).env("CHAPITON_DATA", data).output().unwrap()
+}
+
+#[tokio::test]
+async fn the_command_line_restores_a_server_that_lost_its_database() {
+    let server = library().await;
+    let good = folder(&server).join(back_up(&server).await);
+    let expected = content_of(&server).await;
+    let data = server.dir.path().join("another place");
+    let database = data.join("chapiton.db");
+    let restored = |output: &Output| {
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}{}", String::from_utf8_lossy(&output.stderr));
+        let live = Db::connect(&database).unwrap();
+        assert_eq!(content(&live), expected);
+        let sessions = "select count(*) from session";
+        assert_eq!(live.query_row(sessions, [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+        text.lines().nth(1).map(|line| line.rsplit(" is in ").next().unwrap().to_owned())
+    };
+    // A new machine, then one where only the log of the lost database remains.
+    assert_eq!(restored(&command(&data, &good)), None);
+    fs::remove_file(&database).unwrap();
+    fs::copy(&good, data.join("chapiton.db-wal")).unwrap();
+    assert_eq!(restored(&command(&data, &good)), None);
+
+    // With a database that works, which is kept.
+    let live = Db::connect(&database).unwrap();
+    live.execute("delete from bookmark", []).unwrap();
+    let before = content(&live);
+    drop(live);
+    let kept = restored(&command(&data, &good)).unwrap();
+    assert_eq!(content(&open(Path::new(&kept))), before);
+
+    // With one that is damaged.
+    damage(&database);
+    let nonsense = fs::read(&database).unwrap();
+    let kept = restored(&command(&data, &good)).unwrap();
+    assert!(kept.contains("chapiton.db.damaged-"), "{kept}");
+    assert_eq!(fs::read(&kept).unwrap(), nonsense);
+
+    // Refused, and nothing moves.
+    let live = fs::read(&database).unwrap();
+    let refused = |file: &Path, reason: &str| {
+        let output = command(&data, file);
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        assert!(text.contains(reason), "{text}");
+        assert_eq!(fs::read(&database).unwrap(), live);
+    };
+    let bad = server.dir.path().join("bad.db");
+    fs::write(&bad, &nonsense).unwrap();
+    refused(&bad, "not a whole backup");
+    refused(&server.dir.path().join("nowhere.db"), "No such file");
+    let lock = fs::File::open(data.join("chapiton.lock")).unwrap();
+    lock.lock().unwrap();
+    refused(&good, "stop it first");
+}

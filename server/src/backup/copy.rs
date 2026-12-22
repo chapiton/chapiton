@@ -1,7 +1,6 @@
 //! The files of the backups. Everything here blocks a thread.
 
 use std::{
-    collections::BTreeSet,
     ffi::OsString,
     fs::{self, DirBuilder, File, Permissions},
     io::{self, Read},
@@ -10,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, config::DbConfig, ffi};
 
 use super::{DAILY, Name, plan};
 use crate::{Error, Result, db, jobs::Stop};
@@ -113,13 +112,15 @@ pub fn save(database: &Path, folder: &Path, daily: bool, stop: &Stop) -> Result<
     Ok(name)
 }
 
-/// Opens a copy, never the database itself.
-pub fn open(path: &Path) -> Result<Connection> {
+/// Opens a copy that this server made, never the database itself.
+fn open(path: &Path) -> Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let connection = Connection::open_with_flags(path, flags)?;
     connection.pragma_update(None, "cache_size", -CACHE_KIB)?;
-    // Writes zeros over what is deleted.
+    // Writes zeros over what is deleted. Only a table that is emptied at once
+    // leaves nothing at all, and foreign keys would do it row by row.
     connection.pragma_update(None, "secure_delete", true)?;
+    connection.pragma_update(None, "foreign_keys", false)?;
     Ok(connection)
 }
 
@@ -153,53 +154,109 @@ fn quick_check(connection: &Connection) -> Result<()> {
     Err(rusqlite::Error::SqliteFailure(error, Some(found)).into())
 }
 
-/// Refuses a file that is not a whole database of Chapiton, or that is newer
-/// than this server.
-pub fn check(connection: &mut Connection) -> Result<()> {
-    match check_all(connection) {
-        Err(error) if is_broken(&error) => Err(BROKEN),
-        Err(Error::NewerDatabase { .. }) => {
-            Err(Error::BadRequest("this backup comes from a newer version of Chapiton"))
+/// Reads a database that may come from anywhere, and writes its rows in new
+/// tables of this version. The rest of it, such as a trigger, is left behind, and
+/// nothing in it can run.
+pub fn rebuild(source: &Path, folder: &Path) -> Result<Part> {
+    let part = Part::new(folder)?;
+    copy_rows(source, part.path()).map_err(|error| match error {
+        Error::NewerDatabase { .. } => {
+            Error::BadRequest("this backup comes from a newer version of Chapiton")
         }
+        Error::Database(cause) if !is_our_disk(&cause) => BROKEN,
         other => other,
-    }
+    })?;
+    Ok(part)
 }
 
-fn check_all(connection: &mut Connection) -> Result<()> {
-    // The whole content in one file, even if it comes from a database in use.
-    connection.pragma_update(None, "journal_mode", "delete")?;
-    let number = |name| connection.pragma_query_value(None, name, |row| row.get::<_, u32>(0));
-    let (version, page_size) = (number("user_version")?, number("page_size")?);
+fn is_our_disk(error: &rusqlite::Error) -> bool {
+    use ErrorCode::{CannotOpen, DiskFull, SystemIoFailure};
+    matches!(error.sqlite_error_code(), Some(CannotOpen | DiskFull | SystemIoFailure))
+}
+
+fn copy_rows(source: &Path, target: &Path) -> Result<()> {
+    use DbConfig::{
+        SQLITE_DBCONFIG_DEFENSIVE as DEFENSIVE, SQLITE_DBCONFIG_ENABLE_TRIGGER as TRIGGERS,
+        SQLITE_DBCONFIG_ENABLE_VIEW as VIEWS, SQLITE_DBCONFIG_TRUSTED_SCHEMA as TRUSTED,
+    };
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let source = Connection::open_with_flags(source, flags)?;
+    for (config, on) in [(DEFENSIVE, true), (TRUSTED, false), (TRIGGERS, false), (VIEWS, false)] {
+        source.set_db_config(config, on)?;
+    }
+    source.pragma_update(None, "cache_size", -CACHE_KIB)?;
+    let version = source.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version > db::VERSION {
         return Err(Error::NewerDatabase { found: version, known: db::VERSION });
     }
-    let mut model = Connection::open_in_memory()?;
-    db::migrate(&mut model, version)?;
-    let expected: u32 = model.pragma_query_value(None, "page_size", |row| row.get(0))?;
-    if version == 0 || page_size != expected {
+    if version == 0 {
         return Err(BROKEN);
     }
-    quick_check(connection)?;
-    let (expected, found) = (shape(&model)?, shape(connection)?);
-    // An index that an administrator added does no harm. A trigger runs code.
-    let foreign = |part: &&String| part.starts_with("trigger") || part.starts_with("view");
-    if !expected.is_subset(&found) || found.difference(&expected).any(|part| foreign(&part)) {
-        return Err(BROKEN);
+    quick_check(&source)?;
+
+    let mut target = open(target)?;
+    // This file is thrown away if anything fails.
+    target.pragma_update(None, "journal_mode", "off")?;
+    target.pragma_update(None, "synchronous", "off")?;
+    db::migrate(&mut target, version)?;
+    // What they count is copied too.
+    target.set_db_config(TRIGGERS, false)?;
+    let t = target.transaction()?;
+    for table in names(
+        &t,
+        "select name from pragma_table_list where schema = 'main' and type in ('table', 'shadow')
+             and name not glob 'sqlite_*' and name <> 'session'",
+    )? {
+        copy_table(&source, &t, &table)?;
+    }
+    t.commit()?;
+    target.set_db_config(TRIGGERS, true)?;
+    target.pragma_update(None, "foreign_keys", true)?;
+    db::migrate(&mut target, db::VERSION)?;
+    check_paths(&target)?;
+    quick_check(&target)
+}
+
+/// The names of the table and of its columns are ours, never those of the source.
+fn copy_table(source: &Connection, t: &Transaction, table: &str) -> Result<()> {
+    let columns = names(t, &format!("select name from pragma_table_info('{table}')"))?;
+    let places = vec!["?"; columns.len()].join(", ");
+    let columns = columns.iter().map(|name| format!("[{name}]")).collect::<Vec<_>>().join(", ");
+    // The search starts with a few rows of its own.
+    t.execute(&format!("delete from [{table}]"), [])?;
+    let mut write = t.prepare(&format!("insert into [{table}] ({columns}) values ({places})"))?;
+    let mut read = source.prepare(&format!("select {columns} from main.[{table}]"))?;
+    let count = read.column_count();
+    let mut rows = read.query([])?;
+    while let Some(row) = rows.next()? {
+        for index in 0..count {
+            write.raw_bind_parameter(index + 1, row.get_ref(index)?)?;
+        }
+        write.raw_execute()?;
     }
     Ok(())
 }
 
-/// Tables by their columns, because each version of SQLite may write the text
-/// of a changed table in its own way. The rest by its code.
-fn shape(connection: &Connection) -> Result<BTreeSet<String>> {
-    let mut statement = connection.prepare(
-        "select 'column ' || t.name || ' ' || c.name || ' ' || c.type
-             from sqlite_schema t join pragma_table_info(t.name) c where t.type = 'table'
-         union all select type || ' ' || sql from sqlite_schema
-             where type <> 'table' and sql is not null",
-    )?;
+fn names(connection: &Connection, sql: &str) -> Result<Vec<String>> {
+    let mut statement = connection.prepare(sql)?;
     let rows = statement.query_map([], |row| row.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The server sends these files to its users: they stay in the folders that the
+/// administrator chose.
+fn check_paths(connection: &Connection) -> Result<()> {
+    let outside: bool = connection.query_row(
+        "select exists (
+             select 1 from (select path from item union all select path from file)
+             where path like '/%' or '/' || path || '/' like '%/../%')",
+        [],
+        |row| row.get(0),
+    )?;
+    if outside {
+        return Err(Error::BadRequest("a file of this backup is not in the folder of its library"));
+    }
+    Ok(())
 }
 
 /// The content is wrong, as opposed to a full disk or a file that is not there.
@@ -207,6 +264,12 @@ pub fn is_broken(error: &Error) -> bool {
     let Error::Database(error) = error else { return false };
     let code = error.sqlite_error_code();
     matches!(code, Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt))
+}
+
+/// A disk that loses its data says so in this way.
+fn is_unreadable(error: &Error) -> bool {
+    let Error::Database(error) = error else { return false };
+    error.sqlite_error_code() == Some(ErrorCode::SystemIoFailure)
 }
 
 /// The version of the tables, read at its place in the file: opening each
@@ -223,24 +286,24 @@ pub fn schema(path: &Path) -> Result<Option<u32>> {
 
 /// Makes a copy of a backup that can take the place of the database at once.
 pub fn prepare(backup: &Path, folder: &Path) -> Result<Part> {
-    let part = Part::new(folder)?;
-    for (from, to) in with_logs(backup).iter().zip(with_logs(part.path())).take(2) {
+    // SQLite writes beside the file that it opens, so it opens a copy.
+    let source = Part::new(folder)?;
+    for (from, to) in with_logs(backup).iter().zip(with_logs(source.path())).take(2) {
         // A database copied by hand while it was used has its last changes in
         // the second file.
-        if to == part.path() || from.exists() {
+        if to == source.path() || from.exists() {
             let mut to = File::options().write(true).create(true).truncate(true).open(to)?;
             io::copy(&mut File::open(from)?, &mut to)?;
         }
     }
+    let part = rebuild(source.path(), folder)?;
+    drop(source);
     let mut copy = open(part.path())?;
-    check(&mut copy)?;
-    db::migrate(&mut copy, db::VERSION)?;
     let t = copy.transaction()?;
     let sql = "select 1 from user where role = 'admin' and disabled = 0";
     if !t.prepare(sql)?.exists([])? {
         return Err(Error::BadRequest("this backup has no administrator: nobody could sign in"));
     }
-    forget_devices(&t)?;
     forget_backups(&t)?;
     plan(&t)?;
     t.commit()?;
@@ -255,7 +318,7 @@ pub fn restore_file(database: &Path, file: &Path) -> Result<Option<PathBuf>> {
     let before = if database.exists() {
         match save(database, &folder, false, &Stop::default()) {
             Ok(name) => Some(folder.join(name.to_string())),
-            Err(error) if is_broken(&error) => Some(set_aside(database)?),
+            Err(error) if is_broken(&error) || is_unreadable(&error) => Some(set_aside(database)?),
             Err(error) => return Err(error),
         }
     } else {

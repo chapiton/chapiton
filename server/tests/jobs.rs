@@ -334,6 +334,29 @@ async fn a_stop_gives_the_attempt_back() {
     assert_eq!(one::<i64>(&server, "select count(*) from job where state = 'queued'").await, 1);
 }
 
+/// The server stops, or a backup is restored, whatever the runner is doing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_runner_always_gives_way() {
+    static KIND: Kind = kind("quick", false, |_, _| Box::pin(async { Ok(()) }));
+    let server = Server::start().await;
+    change(
+        &server,
+        "with recursive n (i) as (select 1 union all select i + 1 from n where i < 5000)
+         insert into job (kind, key, run_at, created_at) select 'quick', i, 0, 0 from n",
+    )
+    .await;
+    start(&server, &[&KIND]);
+    for turn in 0..200 {
+        let halt = tokio::time::timeout(Duration::from_secs(2), server.app.jobs.halt()).await;
+        assert!(halt.unwrap_or_else(|_| panic!("the runner did not stop, turn {turn}")).ended);
+        assert_eq!(
+            one::<i64>(&server, "select count(*) from job where state = 'running'").await,
+            0
+        );
+    }
+    assert!(one::<bool>(&server, "select count(*) > 0 from job where state = 'done'").await);
+}
+
 #[tokio::test]
 async fn after_a_crash_nothing_is_lost_and_nothing_loops() {
     static KIND: Kind = kind("work", true, |_, _| Box::pin(async { Ok(()) }));
@@ -402,7 +425,11 @@ async fn old_jobs_are_forgotten() {
             insert(days, state).await.unwrap();
         }
         add(&server, &KIND, key).await;
-        until(&server, "select count(*) = 3 from job where state in ('done', 'failed')").await;
+        until(
+            &server,
+            "select count(*) = 3 and max(key) >= 'a' from job where state in ('done', 'failed')",
+        )
+        .await;
         assert_eq!(one::<String>(&server, kept).await, format!("done6 done{key} failed29"));
         change(&server, "delete from job").await;
     }

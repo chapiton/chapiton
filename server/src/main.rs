@@ -20,7 +20,7 @@ type Outcome = Result<(), Box<dyn std::error::Error>>;
 const DATABASE: &str = "chapiton.db";
 /// Docker kills a container 10 seconds after it asked it to stop. All that the
 /// server waits for, one after the other, stays below.
-const CONNECTIONS: Duration = Duration::from_secs(5);
+const CONNECTIONS_AND_JOBS: Duration = Duration::from_secs(5);
 const LAST_WRITES: Duration = Duration::from_secs(3);
 const THREADS: Duration = Duration::from_secs(1);
 
@@ -90,6 +90,8 @@ fn lock(data_dir: &Path) -> Result<File, Box<dyn std::error::Error>> {
 }
 
 async fn run(config: Config) -> Outcome {
+    // First, so that a stop is not lost while the database is upgraded.
+    let mut terminate = signal(SignalKind::terminate())?;
     let (db, _) = Db::open(&config.data_dir.join(DATABASE))?;
     let app = App::new(db, &config.data_dir);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
@@ -97,7 +99,6 @@ async fn run(config: Config) -> Outcome {
     if let Some(code) = accounts::prepare_setup(&app).await? {
         tracing::info!("no account yet: open the page and enter this code: {code}");
     }
-    let mut terminate = signal(SignalKind::terminate())?;
     backup::start(&app).await?;
     jobs::start(&app);
 
@@ -114,11 +115,12 @@ async fn run(config: Config) -> Outcome {
 
     // A client that keeps its connection open, or a job that does not stop,
     // must not hold the server.
-    let (jobs, server) = tokio::join!(app.jobs.halt(), timeout(CONNECTIONS, server));
+    let limit = CONNECTIONS_AND_JOBS;
+    let (jobs, server) = tokio::join!(timeout(limit, app.jobs.halt()), timeout(limit, server));
     if server.is_err() {
         tracing::warn!("closing the connections that are still open");
     }
-    if !jobs.ended {
+    if !jobs.as_ref().is_ok_and(|halt| halt.ended) {
         tracing::warn!("leaving a job that does not stop: it is back in the queue");
     }
     let closed = timeout(LAST_WRITES, app.db.close()).await;

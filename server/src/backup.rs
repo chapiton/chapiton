@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
     io::AsyncWriteExt,
-    sync::{Mutex, RwLock},
+    sync::{Mutex, Notify, RwLock},
 };
 use tower_http::services::ServeFile;
 
@@ -59,8 +59,6 @@ const KEEP_DEFAULT: usize = 7;
 const KEEP_MAX: usize = 100;
 /// Far above any library. What a client sends has to end somewhere.
 const MAX_SIZE: u64 = 4 * 1024 * 1024 * 1024;
-/// For the requests that run when a restore starts.
-const PATIENCE: Duration = Duration::from_secs(10);
 
 const TAKEN: Error = Error::Conflict("this backup is already here");
 const DAMAGED: Error = Error::Conflict(
@@ -75,12 +73,21 @@ pub(crate) struct Turns {
     /// Every request holds it to read, and a restore to write: what a request
     /// learnt from the old content is never written in the new one.
     requests: RwLock<()>,
+    /// Tells the requests to give up. A client may send its request as slowly as
+    /// it wants, so a restore never waits for one.
+    leave: Notify,
 }
 
-/// Lets a request in, once no restore is running.
+/// Lets a request in, once no restore is running, and stops it when one starts.
+/// It then ends as if its client had left.
 pub(crate) async fn enter(State(app): State<App>, request: Request, next: Next) -> Response {
+    // From now on: a restore may start just after the next line.
+    let leave = app.backups.leave.notified();
     let _inside = app.backups.requests.read().await;
-    next.run(request).await
+    tokio::select! {
+        response = next.run(request) => response,
+        () = leave => Error::Conflict("a backup is being restored: try again").into_response(),
+    }
 }
 
 pub fn admin_routes() -> Router<App> {
@@ -93,7 +100,9 @@ pub fn admin_routes() -> Router<App> {
 /// Called when the server starts.
 pub async fn start(app: &App) -> Result<()> {
     let folder = folder(&app.data_dir);
-    blocking(move || copy::clean(&folder)).await?;
+    if let Err(error) = blocking(move || copy::clean(&folder)).await {
+        tracing::warn!(%error, "cannot clean the folder of the backups");
+    }
     app.db.write(plan).await?;
     app.jobs.wake();
     Ok(())
@@ -169,7 +178,7 @@ impl Name {
     fn parse(text: &str) -> Option<Self> {
         let rest = text.strip_prefix("chapiton-")?.strip_suffix(".db")?;
         let (rest, daily) = rest.strip_suffix("-daily").map_or((rest, false), |rest| (rest, true));
-        let (day, time) = rest.split_once('-')?;
+        let (day, time) = rest.split_once('-').filter(|(day, _)| day.len() == 8)?;
         let (day, time) = (day.parse::<u32>().ok()?, time.parse::<u32>().ok()?);
         let (day, time) = (i64::from(day), i64::from(time));
         let days = days(day / 10_000, day / 100 % 100, day % 100);
@@ -350,12 +359,12 @@ async fn bring(
     let turn = Arc::clone(&app.backups.copy).lock_owned().await;
     let backup = blocking(move || {
         let _turn = turn;
-        copy::check(&mut copy::open(part.path())?)?;
+        let whole = copy::rebuild(part.path(), &folder)?;
         // Another request may have brought the same one meanwhile.
         if target.exists() {
             return Err(TAKEN);
         }
-        part.keep(&target)?;
+        whole.keep(&target)?;
         Backup::read(&folder, name)
     })
     .await?;
@@ -398,8 +407,12 @@ async fn restore(State(app): State<App>, Address(name): Address<String>) -> Resu
 async fn put_back(app: &App, path: PathBuf) -> Result<Restored> {
     let folder = folder(&app.data_dir);
     let ready = blocking(move || copy::prepare(&path, &folder)).await?;
-    let requests = tokio::time::timeout(PATIENCE, app.backups.requests.write()).await;
-    let _requests = requests.map_err(|_| Error::Conflict("the server is busy: try again"))?;
+    // In this order: no request comes in after those that were told to leave.
+    let (_requests, ()) = tokio::join!(
+        biased;
+        app.backups.requests.write(),
+        async { app.backups.leave.notify_waiters() },
+    );
     // The jobs go back to the queue, and are saved there with the rest.
     let jobs = app.jobs.halt().await;
     if !jobs.ended {

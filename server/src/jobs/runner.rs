@@ -25,6 +25,9 @@ use crate::{
 /// Beside the heavy one.
 const LIGHT: usize = 2;
 const LONGEST_PAUSE: Duration = Duration::from_secs(6 * 60 * 60);
+/// The clock of a small machine may be corrected after the start, and a job
+/// that seemed far away is then already late.
+const LONGEST_SLEEP: Duration = LONGEST_PAUSE;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const KEEP_DONE_MS: i64 = 7 * DAY_MS;
 const KEEP_FAILED_MS: i64 = 30 * DAY_MS;
@@ -85,8 +88,13 @@ impl Jobs {
 
     /// Stops every job. They go back to the queue without losing an attempt.
     pub async fn halt(&self) -> Halt {
-        self.0.give_way.notify_one();
-        let turn = Arc::clone(&self.0.turn).lock_owned().await;
+        // Waits for its turn before it asks for it: the runner takes the next one
+        // as soon as it gave this one back.
+        let (turn, ()) = tokio::join!(
+            biased;
+            Arc::clone(&self.0.turn).lock_owned(),
+            async { self.0.give_way.notify_one() },
+        );
         self.0.active.send_modify(|active| active.values_mut().for_each(Active::stop));
         // The time to write in the database comes on top.
         let limit = self.rules().grace + Duration::from_secs(1);
@@ -163,40 +171,36 @@ async fn run(app: App) {
         // A restore may have replaced the queue meanwhile.
         let mut recovered = false;
         loop {
-            let next = match start_due(&app, &mut recovered).await {
-                Ok(next) => next,
+            let delay = match start_one(&app, &mut recovered).await {
+                Ok(delay) => delay,
                 Err(error) => {
                     tracing::error!(%error, "cannot read the queue of jobs");
-                    Some(app.jobs.rules().pause)
-                }
-            };
-            let due = async {
-                match next {
-                    Some(delay) => sleep(delay).await,
-                    None => std::future::pending().await,
+                    app.jobs.rules().pause
                 }
             };
             tokio::select! {
-                () = due => {}
-                () = jobs.wake.notified() => {}
+                biased;
                 () = jobs.give_way.notified() => break,
+                () = jobs.wake.notified() => {}
+                () = sleep(delay) => {}
             }
         }
         drop(turn);
     }
 }
 
-/// Starts all that may start now. Returns when the next job is due.
-async fn start_due(app: &App, recovered: &mut bool) -> Result<Option<Duration>> {
+/// Starts one job if one may start now. Returns how long to wait for the next.
+async fn start_one(app: &App, recovered: &mut bool) -> Result<Duration> {
     if !*recovered {
         recover(app).await?;
         *recovered = true;
     }
-    loop {
-        match claim(app).await? {
-            Next::Start { id, kind, key, payload } => launch(app, id, kind, key, &payload),
-            Next::Wait(delay) => return Ok(delay),
+    match claim(app).await? {
+        Next::Start { id, kind, key, payload } => {
+            launch(app, id, kind, key, &payload);
+            Ok(Duration::ZERO)
         }
+        Next::Wait(delay) => Ok(delay.min(LONGEST_SLEEP)),
     }
 }
 
@@ -230,7 +234,7 @@ async fn recover(app: &App) -> Result<()> {
 
 enum Next {
     Start { id: i64, kind: &'static Kind, key: String, payload: String },
-    Wait(Option<Duration>),
+    Wait(Duration),
 }
 
 /// Marks the oldest job that may start as running. The attempt is counted
@@ -259,7 +263,8 @@ async fn claim(app: &App) -> Result<Next> {
                      where state = 'queued' and run_at > ?1",
                 )?
                 .query_row([now], |row| row.get(0))?;
-            Ok(Next::Wait(next.map(|at| Duration::from_millis(at.abs_diff(now)))))
+            let delay = next.map(|at| Duration::from_millis(at.abs_diff(now)));
+            Ok(Next::Wait(delay.unwrap_or(LONGEST_SLEEP)))
         })
         .await
 }
