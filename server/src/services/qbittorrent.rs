@@ -1,8 +1,6 @@
 //! qBittorrent downloads torrents, and may hold many others that are not ours.
 //! What Chapiton adds has a category of its own. Nothing else is ever changed.
 
-use std::collections::HashSet;
-
 use reqwest::{
     Method, RequestBuilder, StatusCode,
     header::{AUTHORIZATION, COOKIE, HeaderName, HeaderValue, SET_COOKIE},
@@ -25,6 +23,8 @@ const OLDEST: (u32, u32) = (2, 8);
 /// Each one may take several kilobytes: it repeats all its trackers.
 const ROWS_IN_A_CALL: usize = 200;
 const MAX_CALLS: usize = 500;
+/// How many times to start a list again.
+const MAX_MOVES: usize = 20;
 /// "Nobody knows", in seconds.
 const NEVER: i64 = 8_640_000;
 /// How many times to look for a torrent that was just added.
@@ -194,34 +194,41 @@ fn hashes_of(id: &str) -> Vec<String> {
     hashes.filter(|hashes| hashes.len() <= 2).unwrap_or_default()
 }
 
-/// Every torrent, or those of a category.
-async fn list(app: &App, category: Option<&str>) -> Result<Vec<Row>> {
-    let (mut all, mut known) = (Vec::<Row>::new(), HashSet::new());
+/// Every torrent, or those of a category. One that is there from the start to
+/// the end is never missing. `None` if torrents always come or go meanwhile.
+async fn list(app: &App, category: Option<&str>) -> Result<Option<Vec<Row>>> {
+    let (mut all, mut moves) = (Vec::<Row>::new(), 0);
     for _ in 0..MAX_CALLS {
+        // Without a sort, a new torrent may change the place of all the others.
+        // With it they only shift, and the last one that we know tells it: each
+        // page starts with the end of the one before.
+        let last = all.pop();
         let (limit, offset) = (ROWS_IN_A_CALL.to_string(), all.len().to_string());
-        let mut query = vec![("limit", limit.as_str()), ("offset", offset.as_str())];
+        let mut query = vec![("sort", "hash"), ("limit", &limit), ("offset", &offset)];
         query.extend(category.map(|category| ("category", category)));
-        let mut rows: Vec<Row> = read(app, "torrents/info", &query).await?;
-        let is_full = rows.len() >= ROWS_IN_A_CALL;
-        // Asked for what comes after the last one, qBittorrent before 5.2 starts
-        // again from the first one. And when one is added between two calls, the
-        // others move: some of them come twice.
-        rows.retain(|row| known.insert(row.hash.clone()));
-        let is_last = !is_full || rows.is_empty();
+        let rows: Vec<Row> = read(app, "torrents/info", &query).await?;
+        if last.is_some_and(|last| rows.first().is_none_or(|row| row.hash != last.hash)) {
+            moves += 1;
+            if moves == MAX_MOVES {
+                break;
+            }
+            all.clear();
+            continue;
+        }
+        let is_last = rows.len() < ROWS_IN_A_CALL;
         all.extend(rows);
         if is_last {
-            // We send it back later on, and "all" is every torrent.
-            all.retain(|row| check_hash(&row.hash).is_some());
-            return Ok(all);
+            return Ok(Some(all));
         }
     }
-    Err(problem(Problem::Failed))
+    Ok(None)
 }
 
 async fn ours(app: &App) -> Result<Vec<Row>> {
-    let mut rows = list(app, Some(CATEGORY)).await?;
-    // It must not matter whether the program understood the question.
-    rows.retain(|row| row.category == CATEGORY);
+    let mut rows = list(app, Some(CATEGORY)).await?.ok_or(problem(Problem::Failed))?;
+    // It must not matter whether the program understood the question. We send the
+    // hash back later on, and "all" is every torrent.
+    rows.retain(|row| row.category == CATEGORY && check_hash(&row.hash).is_some());
     Ok(rows)
 }
 
@@ -264,7 +271,7 @@ fn state(name: &str) -> State {
 
 pub(super) async fn add(app: &App, torrent: &Torrent) -> Result<String> {
     let id = torrent.hashes().join("-");
-    let all = list(app, None).await?;
+    let all = list(app, None).await?.ok_or(problem(Problem::Failed))?;
     let mut same = all.iter().filter(|row| row.is_one_of(torrent.hashes())).peekable();
     if same.peek().is_some() {
         // With another category it belongs to somebody: adding it again would
@@ -365,7 +372,7 @@ pub(super) async fn remove(app: &App, id: &str, with_files: bool) -> Result<bool
 }
 
 /// Whether the files of a torrent of ours serve nobody else. Somebody may have
-/// moved it since, or gives the same files to another site.
+/// moved it since, or gives the same files to another site. In doubt they do.
 async fn is_alone(app: &App, row: &Row, hashes: &[String]) -> Result<bool> {
     // Some systems do not tell "A" from "a", nor "/" from "\".
     let path = |folder: &str| {
@@ -374,12 +381,10 @@ async fn is_alone(app: &App, row: &Row, hashes: &[String]) -> Result<bool> {
     let folder = path(&row.save_path);
     let is_inside =
         |other: &Row| other.hash != row.hash && path(&other.save_path).starts_with(&folder);
-    let is_alone =
-        is_own_folder(&row.save_path, hashes) && !list(app, None).await?.iter().any(is_inside);
+    let is_alone = is_own_folder(&row.save_path, hashes)
+        && list(app, None).await?.is_some_and(|all| !all.iter().any(is_inside));
     if !is_alone {
-        tracing::warn!(
-            "the files of a removed torrent stay: they are not in a folder of their own"
-        );
+        tracing::warn!("the files of a removed torrent stay: something else may need them");
     }
     Ok(is_alone)
 }

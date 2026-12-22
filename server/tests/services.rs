@@ -6,7 +6,9 @@ mod common;
 
 use std::{
     collections::HashMap,
-    fs, io,
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    io,
     net::SocketAddr,
     path::Path,
     sync::{Arc, Mutex},
@@ -894,14 +896,16 @@ struct Qbittorrent {
     late: usize,
     /// It does not understand the filters, and gives everything.
     simple: bool,
-    /// Another torrent comes after each list, before all the others.
-    grows: bool,
+    /// What happens to its torrents between two pages of a list, the last one
+    /// first.
+    between: Vec<Change>,
     files: Value,
     /// Its usual folder, that everybody shares.
     folder: String,
 }
 
 type Shared<T> = Arc<Mutex<T>>;
+type Change = fn(&mut Vec<Value>);
 
 /// One of ours is in a folder of its own.
 fn row(hash: &str, category: &str) -> Value {
@@ -926,7 +930,7 @@ fn hash(letter: char) -> String {
 }
 
 fn qbittorrent(state: &Shared<Qbittorrent>, seen: &Seen) -> Response {
-    let mut state = state.lock().unwrap();
+    let state = &mut *state.lock().unwrap();
     let path = seen.path.strip_prefix("/api/v2/").unwrap();
     if path == "auth/login" {
         state.logins += 1;
@@ -946,20 +950,30 @@ fn qbittorrent(state: &Shared<Qbittorrent>, seen: &Seen) -> Response {
         "app/defaultSavePath" => state.folder.clone().into_response(),
         "torrents/info" => {
             let (category, all) = (seen.query("category"), state.simple);
-            let mut rows = state.rows.clone();
+            let mut rows: Vec<_> = state.rows.iter().collect();
             rows.retain(|row| all || category.is_empty() || row["category"] == category);
-            let number = |name| seen.query(name).parse::<usize>().unwrap();
-            // As from 4.3.3 to 5.1.4: from the end on, it starts again.
-            let offset = Some(number("offset")).filter(|at| *at < rows.len()).unwrap_or(0);
-            let mut rows: Vec<_> = rows.into_iter().skip(offset).take(number("limit")).collect();
-            if state.grows {
-                let new = row(&format!("{:040x}", 1_000_000 + state.rows.len()), "chapiton");
-                state.rows.insert(0, new);
-            }
             if state.late > 0 && !category.is_empty() && rows.pop().is_some() {
                 state.late -= 1;
             }
-            answer(json!(rows))
+            // Without a sort it is the order of a hash table: all of it changes
+            // when the table grows.
+            let (is_sorted, table) = (seen.query("sort") == "hash", rows.len().next_power_of_two());
+            rows.sort_by_cached_key(|row| {
+                let hash = row["hash"].as_str().unwrap();
+                let mut place = DefaultHasher::new();
+                (table, hash).hash(&mut place);
+                (if is_sorted { 0 } else { place.finish() }, hash)
+            });
+            let number = |name| seen.query(name).parse::<usize>().unwrap();
+            let limit = number("limit");
+            // As from 4.3.3 to 5.1.4: from the end on, it starts again.
+            let offset = Some(number("offset")).filter(|at| *at < rows.len()).unwrap_or(0);
+            let page: Vec<_> = rows.into_iter().skip(offset).take(limit).collect();
+            let (is_full, page) = (page.len() == limit, answer(json!(page)));
+            if is_full && let Some(change) = state.between.pop() {
+                change(&mut state.rows);
+            }
+            page
         }
         "torrents/files" => answer(state.files.clone()),
         "torrents/add" => {
@@ -1197,29 +1211,81 @@ async fn a_torrent_that_changes_its_number_is_not_lost() {
     assert_eq!(fake.count("/api/v2/torrents/delete"), 1);
 }
 
+/// One comes, or the first one goes: all the others move.
+const COMES: Change = |rows| rows.push(row(&format!("{:040x}", rows.len()), "chapiton"));
+const GOES: Change = |rows| drop(rows.remove(0));
+
+fn many(count: usize) -> Vec<String> {
+    (0..count).map(|at| format!("{:040x}", 10_000 + at)).collect()
+}
+
 #[tokio::test]
 async fn a_long_list_is_read_to_its_end() {
     // How many there are, and how many calls that takes.
-    for (count, calls) in [(199, 1), (200, 2), (499, 3), (500, 3), (501, 3), (1000, 6)] {
-        let ids: Vec<_> = (0..=count).map(|at| format!("{at:040x}")).collect();
-        let rows = ids[..count].iter().map(|id| row(id, "chapiton")).collect();
+    for (count, calls) in [(199, 1), (200, 2), (256, 2), (499, 3), (500, 3), (501, 3), (1000, 6)] {
+        let mut ids = many(count);
+        let rows = ids.iter().map(|id| row(id, "chapiton")).collect();
+        // Those around the ends of the pages: to look for all of them is slow.
+        let mut at = 0..count;
+        ids.retain(|_| at.next().unwrap() % 199 < 8);
         let (tested, fake, state) = with_qbittorrent(rows).await;
         let app = &tested.server.app;
-        let here = async || {
+        let missing = async || {
             let states = DOWNLOAD.states(app, &ids).await.unwrap();
-            let here = states.iter().take_while(|download| download.state == State::Running);
-            (here.count(), states.last().unwrap().state)
+            states.iter().filter(|download| download.state == State::Gone).count()
         };
-        assert_eq!(here().await, (count, State::Gone));
+        assert_eq!(missing().await, 0);
         assert_eq!(fake.count("/api/v2/torrents/info"), calls, "for {count}");
-        // One that comes between two pages moves the others, and hides none.
-        state.lock().unwrap().grows = true;
-        assert_eq!(here().await, (count, State::Gone));
-        state.lock().unwrap().grows = false;
+        // The last one of these is the first to happen.
+        for (between, gone) in [(vec![COMES], 0), (vec![COMES, COMES], 0), (vec![COMES, GOES], 1)] {
+            state.lock().unwrap().between = between;
+            // The one that goes may have been read before.
+            assert!(missing().await <= gone, "of {count}");
+        }
 
         let id = DOWNLOAD.add(app, &magnet(HASH), NO).await.unwrap();
         assert!(DOWNLOAD.remove(app, &id, true).await.unwrap(), "with {count} others");
     }
+}
+
+/// Another torrent uses our files, and goes from one page to the other while
+/// they are read.
+#[tokio::test]
+async fn files_stay_if_a_torrent_that_needs_them_may_be_hidden() {
+    let (tested, fake, state) = with_qbittorrent(vec![]).await;
+    let app = &tested.server.app;
+    // With this many, the next one makes the table of qBittorrent grow.
+    let rows = |user: Option<usize>| {
+        let mut rows: Vec<_> = many(255).iter().map(|id| row(id, "films")).collect();
+        rows.push(row(&hash('a'), "chapiton"));
+        if let Some(user) = user {
+            rows[user]["save_path"] = rows[255]["save_path"].clone();
+        }
+        rows
+    };
+    let deletes = async |rows: Vec<Value>, between: Vec<Change>| {
+        let changes = between.len();
+        (state.lock().unwrap().rows, state.lock().unwrap().between) = (rows, between);
+        assert!(DOWNLOAD.remove(app, &hash('a'), true).await.unwrap());
+        assert!(state.lock().unwrap().between.len() < changes.max(1), "nothing moved");
+        fake.seen().pop().unwrap().form()["deleteFiles"] == "true"
+    };
+    for user in [3, 99, 183, 199, 200, 201, 222, 250] {
+        for (name, change) in [("comes", COMES), ("goes", GOES)] {
+            assert!(
+                !deletes(rows(Some(user)), vec![change]).await,
+                "one {name}, {user} needs them"
+            );
+        }
+    }
+    // Nobody else needs them, and the second reading is sure of it.
+    assert!(deletes(rows(None), vec![GOES]).await);
+    // No reading is sure of it.
+    assert!(!deletes(rows(None), vec![GOES; 50]).await);
+    // It has a number that we cannot read.
+    let mut strange = rows(Some(3));
+    strange[3]["hash"] = json!("all");
+    assert!(!deletes(strange, vec![]).await);
 }
 
 #[tokio::test]
