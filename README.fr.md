@@ -34,6 +34,7 @@ docker run -p 127.0.0.1:7733:7733 -v veillee:/data veillee
 |---|---|---|
 | `VEILLEE_LISTEN` | `127.0.0.1:7733` | Adresse et port. L'image écoute sur toutes les adresses de son conteneur |
 | `VEILLEE_DATA` | `data` | Dossier de la base. Gardez-le sur un disque local, pas sur un partage réseau |
+| `VEILLEE_HOSTS` | | Noms de domaine du serveur, séparés par des virgules. À remplir derrière un proxy : les autres noms sont refusés |
 | `VEILLEE_LOG` | `info` | Niveau du journal : `warn`, `debug`… |
 
 L'organisation du dépôt et les commandes de développement sont dans le [README anglais](README.md#work-on-it).

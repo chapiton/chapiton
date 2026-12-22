@@ -34,6 +34,7 @@ docker run -p 127.0.0.1:7733:7733 -v veillee:/data veillee
 |---|---|---|
 | `VEILLEE_LISTEN` | `127.0.0.1:7733` | Address and port. The image listens on every address of its container |
 | `VEILLEE_DATA` | `data` | Folder of the database. Keep it on a local disk, not on a network share |
+| `VEILLEE_HOSTS` | | Domain names of the server, separated by commas. Needed behind a reverse proxy: other names are refused |
 | `VEILLEE_LOG` | `info` | Level of the log: `warn`, `debug`… |
 
 ## Work on it

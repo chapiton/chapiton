@@ -33,8 +33,13 @@ async fn seed(db: &Db) {
 }
 
 async fn get(db: &Db, uri: &str) -> (StatusCode, Value) {
-    let request = Request::get(uri).body(Body::empty()).unwrap();
-    let response = http::router(db.clone()).oneshot(request).await.unwrap();
+    get_from(db, "127.0.0.1:7733", uri).await
+}
+
+async fn get_from(db: &Db, host: &str, uri: &str) -> (StatusCode, Value) {
+    let request = Request::get(uri).header("host", host).body(Body::empty()).unwrap();
+    let router = http::router(db.clone(), vec!["books.example.org".to_owned()]);
+    let response = router.oneshot(request).await.unwrap();
     let status = response.status();
     let body = response.into_body().collect().await.unwrap().to_bytes();
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
@@ -91,9 +96,26 @@ async fn api_answers_and_refuses_as_documented() {
     assert_eq!(get(&db, "/api/v1/libraries/1/items?after=nope").await.0, StatusCode::BAD_REQUEST);
     assert_eq!(get(&db, "/api/v1/libraries/9/items").await.0, StatusCode::NOT_FOUND);
     // Neither a wrong API path nor a missing file may answer with the web page.
-    assert_eq!(get(&db, "/api/v1/nothing").await.0, StatusCode::NOT_FOUND);
+    for path in ["/api", "/api/", "/api/v1/nothing"] {
+        assert_eq!(get(&db, path).await.0, StatusCode::NOT_FOUND, "{path}");
+    }
     assert_eq!(get(&db, "/_app/immutable/gone.js").await.0, StatusCode::NOT_FOUND);
     assert_eq!(get(&db, "/missing.png").await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn only_declared_names_reach_the_data() {
+    let dir = TempDir::new().unwrap();
+    let db = open(&dir);
+    let api = "/api/v1/libraries";
+    for host in ["localhost:7733", "192.0.2.7", "[::1]:7733", "Books.Example.org"] {
+        assert_eq!(get_from(&db, host, api).await.0, StatusCode::OK, "{host}");
+    }
+    for host in ["evil.example:7733", "books.example.org.evil.example", "127.0.0.1.evil.example"] {
+        assert_eq!(get_from(&db, host, api).await.0, StatusCode::FORBIDDEN, "{host}");
+        assert_eq!(get_from(&db, host, "/").await.0, StatusCode::FORBIDDEN, "{host}");
+    }
+    assert_eq!(get_from(&db, "veillee:7733", "/healthcheck").await.0, StatusCode::OK);
 }
 
 /// A list that reads or sorts the whole table is slow in any language.

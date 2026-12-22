@@ -18,6 +18,7 @@ library, and that a small home machine does not notice.
 
 - **One writer.** Every write goes through one thread, in a transaction. There is no "database is locked".
 - **A panic fails one request, not the server.** Panics unwind, the write is rolled back, the reader returns to its pool.
+- **Unknown domain names are refused**, so that another site cannot read the API through the browser of a user.
 - **No HTTP answer hides an error.** An unknown API path is a 404 in JSON, never the web page.
 
 ## Rules for what comes next
@@ -35,7 +36,7 @@ library, and that a small home machine does not notice.
 ## Why Rust and Svelte
 
 The same small server was written in five languages, on the same database. Highest memory under load: Rust 22 MB, Bun 49,
-Go 50, C# 126, Elixir 317 (measured before the query above was corrected). Only Rust and Go had been tuned for it. Rust
-also has maintained libraries for the two parts that would be long to write, Socket.IO and audio tags.
+Go 50, C# 126, Elixir 317. Only Rust and Go had been tuned for it, and Elixir ran before the query above was corrected.
+Rust also has maintained libraries for the two parts that would be long to write, Socket.IO and audio tags.
 
 The page is built to static files that the binary embeds, already compressed: nothing runs for it on the server.

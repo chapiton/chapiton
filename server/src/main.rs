@@ -61,14 +61,15 @@ async fn run(config: Config) -> Result<std::thread::JoinHandle<()>, Box<dyn std:
 
     let (stopping, stopped) = tokio::sync::oneshot::channel();
     let mut terminate = signal(SignalKind::terminate())?;
-    let server = axum::serve(listener, http::router(db)).with_graceful_shutdown(async move {
-        tokio::select! {
-            _ = terminate.recv() => {}
-            _ = tokio::signal::ctrl_c() => {}
-        }
-        tracing::info!("stopping");
-        let _ = stopping.send(());
-    });
+    let server =
+        axum::serve(listener, http::router(db, config.hosts)).with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            tracing::info!("stopping");
+            let _ = stopping.send(());
+        });
     // A client that keeps its connection open must not hold the shutdown.
     let deadline = async {
         if stopped.await.is_ok() {

@@ -1,7 +1,12 @@
+use std::{net::IpAddr, sync::Arc};
+
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
-    routing::get,
+    extract::{Path, Query, Request, State},
+    http::{header, uri::Authority},
+    middleware::{self, Next},
+    response::Response,
+    routing::{any, get},
 };
 use serde::Deserialize;
 
@@ -12,15 +17,45 @@ use crate::{
     web,
 };
 
-pub fn router(db: Db) -> Router {
+/// `hosts` are the domain names that the server is reached by, if any.
+pub fn router(db: Db, hosts: Vec<String>) -> Router {
+    let not_found = || any(async || Error::NotFound);
     Router::new()
-        .route("/healthcheck", get(healthcheck))
         .route("/api/v1/libraries", get(libraries))
         .route("/api/v1/libraries/{id}/items", get(items))
         // An unknown API path is an error, never the web page.
-        .route("/api/{*path}", axum::routing::any(async || Error::NotFound))
+        .route("/api", not_found())
+        .route("/api/", not_found())
+        .route("/api/{*path}", not_found())
         .fallback_service(get(web::serve))
+        .layer(middleware::from_fn_with_state(Arc::from(hosts), check_host))
+        // Outside of the check: monitoring tools call it by a container name,
+        // and it reveals nothing.
+        .route("/healthcheck", get(healthcheck))
         .with_state(db)
+}
+
+/// Refuses the domain names that nobody declared.
+///
+/// Any site can point its own name at this server's address, and its pages may
+/// then read the answers (DNS rebinding). That needs a name: an address or
+/// `localhost` in the request proves that the browser came here directly.
+async fn check_host(
+    State(hosts): State<Arc<[String]>>,
+    request: Request,
+    next: Next,
+) -> Result<Response> {
+    if let Some(value) = request.headers().get(header::HOST) {
+        let authority = Authority::try_from(value.as_bytes()).map_err(|_| Error::UnknownHost)?;
+        let host = authority.host().trim_matches(['[', ']']);
+        let known = host.parse::<IpAddr>().is_ok()
+            || host.eq_ignore_ascii_case("localhost")
+            || hosts.iter().any(|name| host.eq_ignore_ascii_case(name));
+        if !known {
+            return Err(Error::UnknownHost);
+        }
+    }
+    Ok(next.run(request).await)
 }
 
 /// Healthy means that the database answers, not only that the port is open.
