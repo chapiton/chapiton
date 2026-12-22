@@ -1,40 +1,74 @@
 <script lang="ts">
+	import Book from '#lib/Book.svelte';
 	import { text } from '#lib/messages.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
 </script>
 
-<h1>{text.libraries}</h1>
+<h1>{text.home}</h1>
 
-{#if data.libraries.length === 0}
-	<p>{text.noLibrary}</p>
+{#each data.shelves as { library, items } (library.id)}
+	<section aria-labelledby="shelf-{library.id}">
+		<header>
+			<h2 id="shelf-{library.id}">
+				{data.shelves.length > 1 ? text.recentlyAddedTo(library.name) : text.recentlyAdded}
+			</h2>
+			<a href="/library/{library.id}?sort=added" aria-describedby="shelf-{library.id}">
+				{text.seeAll}
+			</a>
+		</header>
+		<ul>
+			{#each items as item (item.id)}
+				<li><Book {item} /></li>
+			{/each}
+		</ul>
+	</section>
 {:else}
-	<ul>
-		{#each data.libraries as library (library.id)}
-			<li>
-				<a href="/library/{library.id}">{library.name}</a>
-				<span>{text.books(library.items)}</span>
-			</li>
-		{/each}
-	</ul>
-{/if}
+	<p>{text.noBook}</p>
+{/each}
 
 <style>
-	ul {
-		list-style: none;
-		padding: 0;
+	section {
+		margin-block-start: 1.625rem;
 	}
 
-	li {
+	header {
 		display: flex;
+		align-items: baseline;
 		justify-content: space-between;
 		gap: 1rem;
-		padding-block: 0.75rem;
-		border-block-end: 1px solid var(--line);
+		margin-block-end: 0.75rem;
 	}
 
-	span {
+	a {
+		flex: none;
+		padding-block: 0.75rem;
+		font-size: 0.9375rem;
+		font-weight: 600;
+		color: var(--quiet);
+		text-decoration: none;
+	}
+
+	a:hover {
+		color: var(--ink);
+	}
+
+	/* The books go on to the edge of the screen: it shows that there are more. */
+	ul {
+		display: grid;
+		grid-auto-flow: column;
+		grid-auto-columns: clamp(8.625rem, 13vw, 11rem);
+		gap: 1.125rem;
+		margin: 0 calc(-1 * var(--gutter));
+		padding: 0 var(--gutter);
+		list-style: none;
+		overflow-x: auto;
+		scrollbar-width: none;
+	}
+
+	p {
+		margin-block-start: 1rem;
 		color: var(--quiet);
 	}
 </style>

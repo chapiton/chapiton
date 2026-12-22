@@ -1,4 +1,4 @@
-//! Veillée: an audiobook server and request manager in one small binary.
+//! Chapiton: an audiobook server and request manager in one small binary.
 
 pub mod catalog;
 pub mod config;

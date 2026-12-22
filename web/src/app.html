@@ -2,12 +2,60 @@
 <html lang="fr">
 	<head>
 		<meta charset="utf-8" />
-		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 		<meta name="color-scheme" content="light dark" />
+		<meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff" />
+		<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111418" />
 		<link rel="icon" href="%sveltekit.assets%/favicon.svg" />
+		<!-- Drawn before anything else is loaded, so it repeats a few colours of
+		     app.css. src/lib/splash.ts hides it and shows it again. -->
+		<style>
+			#splash {
+				--ground: light-dark(#ffffff, #111418);
+				--ink: light-dark(#14181f, #f3f5f7);
+				--flame: light-dark(#d0402a, #ff7a5c);
+				position: fixed;
+				inset: 0;
+				z-index: 10;
+				display: grid;
+				place-items: center;
+				background: var(--ground);
+				transition:
+					opacity 0.25s,
+					visibility 0.25s;
+			}
+			#splash[data-state='loading'] {
+				background: color-mix(in srgb, var(--ground) 80%, transparent);
+				pointer-events: none;
+			}
+			#splash[data-state='off'] {
+				opacity: 0;
+				visibility: hidden;
+			}
+			#splash[data-state='off'] * {
+				animation: none;
+			}
+			.python {
+				inline-size: min(11rem, 45vw);
+			}
+			.python{overflow:visible;animation:python-show 2.4s linear infinite}
+			.python .tail,.python .head path{fill:var(--ink)}
+			.python .body{fill:none;stroke:var(--ink);stroke-width:11;stroke-linejoin:round;stroke-dasharray:1 1;animation:python-body 2.4s infinite}
+			.python .head{offset-path:path("M30 29.2C24 28.3 19 28.7 14 29.8Q8 31.2 8 37.5V69.5Q8 76.2 14.5 75.3C28 73.5 41 75 50 82C59 75 72 73.5 85.5 75.3Q92 76.2 92 69.5V37Q92 30.8 86 29.3C77 27 69 26.5 61 27.6");offset-distance:100%;offset-rotate:auto;animation:python-head 2.4s infinite}
+			.python .head circle{fill:var(--ground)}
+			.python .tongue{fill:var(--flame);animation:python-tongue 2.4s infinite}
+			@keyframes python-show{0%,97%,100%{opacity:0}3%,90%{opacity:1}}
+			@keyframes python-body{0%{stroke-dashoffset:1;animation-timing-function:cubic-bezier(.55,0,.25,1)}40%,100%{stroke-dashoffset:0}}
+			@keyframes python-head{0%{offset-distance:0%;animation-timing-function:cubic-bezier(.55,0,.25,1)}40%,100%{offset-distance:100%}}
+			@keyframes python-tongue{0%,39%{transform:translateY(-37px);animation-timing-function:cubic-bezier(.3,0,.3,1)}48%{transform:translateY(0);animation-timing-function:ease-out}51%{transform:translateY(-3.5px);animation-timing-function:ease-in}54%,100%{transform:translateY(0)}}
+			@media (prefers-reduced-motion:reduce){.python,.python *{animation:none!important}}
+		</style>
 		%sveltekit.head%
 	</head>
 	<body>
+		<div id="splash" aria-hidden="true">
+			<svg class="python" viewBox="0 0 100 100"><path class="tail" d="M27 23.4L30.7 23.75C36.5 24.7 39.5 29.5 41 37C37.5 35 34 34.9 29.3 34.65L27 34.4Z" /><path class="body" pathLength="1" d="M30 29.2C24 28.3 19 28.7 14 29.8Q8 31.2 8 37.5V69.5Q8 76.2 14.5 75.3C28 73.5 41 75 50 82C59 75 72 73.5 85.5 75.3Q92 76.2 92 69.5V37Q92 30.8 86 29.3C77 27 69 26.5 61 27.6" /><svg x="44.5" y="29" width="12.5" height="37"><path class="tongue" d="M0 0H12.5V37L6.25 29L0 37Z" /></svg><g class="head"><path d="M-14 4.2C-9 6.5 -7.5 10.8 1.5 10.8C11 10.8 17.5 6.5 17.5 .5C17.5 -5 12 -9 4 -9.2C-3.5 -9.4 -8.5 -6.5 -14 -4.2Q-16 0 -14 4.2Z" /><circle cx="7" cy="3" r="2.8" /></g></svg>
+		</div>
 		<div style="display: contents">%sveltekit.body%</div>
 	</body>
 </html>

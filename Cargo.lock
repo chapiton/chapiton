@@ -121,6 +121,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "chapiton"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "http-body-util",
+ "libc",
+ "rusqlite",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "chapiton-bench"
+version = "0.1.0"
+dependencies = [
+ "chapiton",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "ureq",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -964,37 +995,6 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
-
-[[package]]
-name = "veillee"
-version = "0.1.0"
-dependencies = [
- "axum",
- "http-body-util",
- "libc",
- "rusqlite",
- "rust-embed",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tower",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "veillee-bench"
-version = "0.1.0"
-dependencies = [
- "rusqlite",
- "serde_json",
- "tempfile",
- "tokio",
- "ureq",
- "veillee",
-]
 
 [[package]]
 name = "walkdir"

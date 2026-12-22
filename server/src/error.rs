@@ -13,7 +13,7 @@ pub enum Error {
     NotFound,
     #[error("{0}")]
     BadRequest(&'static str),
-    #[error("unknown host name: declare it in VEILLEE_HOSTS")]
+    #[error("unknown host name: declare it in CHAPITON_HOSTS")]
     UnknownHost,
     #[error("database: {0}")]
     Database(#[from] rusqlite::Error),

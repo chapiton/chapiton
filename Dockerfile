@@ -15,10 +15,10 @@ COPY --from=web /src/web/build web/build
 RUN cargo build --release --locked --workspace && mkdir /data
 
 FROM gcr.io/distroless/cc-debian13:nonroot
-COPY --from=server /src/target/release/veillee /veillee
+COPY --from=server /src/target/release/chapiton /chapiton
 COPY --from=server --chown=nonroot:nonroot /data /data
-ENV VEILLEE_DATA=/data VEILLEE_LISTEN=0.0.0.0:7733
+ENV CHAPITON_DATA=/data CHAPITON_LISTEN=0.0.0.0:7733
 EXPOSE 7733
 VOLUME /data
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --start-interval=1s CMD ["/veillee", "healthcheck"]
-ENTRYPOINT ["/veillee"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --start-interval=1s CMD ["/chapiton", "healthcheck"]
+ENTRYPOINT ["/chapiton"]

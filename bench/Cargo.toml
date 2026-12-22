@@ -1,5 +1,5 @@
 [package]
-name = "veillee-bench"
+name = "chapiton-bench"
 description = "Checks the memory budget of the real server binary"
 version.workspace = true
 edition.workspace = true
@@ -13,7 +13,7 @@ serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 ureq = { version = "3", default-features = false }
-veillee = { path = "../server" }
+chapiton = { path = "../server" }
 
 [lints]
 workspace = true

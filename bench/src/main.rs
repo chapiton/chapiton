@@ -11,9 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use chapiton::db::Db;
 use rusqlite::params;
 use serde_json::Value;
-use veillee::db::Db;
 
 const BOOKS: i64 = 10_000;
 const CLIENTS: usize = 16;
@@ -33,15 +33,15 @@ impl Drop for Server {
 }
 
 fn main() -> Outcome<()> {
-    let binary = std::env::args().nth(1).unwrap_or_else(|| "target/release/veillee".to_owned());
+    let binary = std::env::args().nth(1).unwrap_or_else(|| "target/release/chapiton".to_owned());
     let data = tempfile::tempdir()?;
     seed(data.path())?;
 
     let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     let child = Command::new(&binary)
-        .env("VEILLEE_LISTEN", address.to_string())
-        .env("VEILLEE_DATA", data.path())
-        .env("VEILLEE_LOG", "warn")
+        .env("CHAPITON_LISTEN", address.to_string())
+        .env("CHAPITON_DATA", data.path())
+        .env("CHAPITON_LOG", "warn")
         .spawn()
         .map_err(|error| format!("{binary}: {error}"))?;
     let server = Server(child);
@@ -79,7 +79,7 @@ fn main() -> Outcome<()> {
 }
 
 fn seed(data: &std::path::Path) -> Outcome<()> {
-    let (db, writer) = Db::open(&data.join("veillee.db"))?;
+    let (db, writer) = Db::open(&data.join("chapiton.db"))?;
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     runtime.block_on(db.write(|t| {
         t.execute("insert into library values (1, 'Bench', 0)", [])?;

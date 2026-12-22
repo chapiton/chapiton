@@ -1,5 +1,5 @@
 [package]
-name = "veillee"
+name = "chapiton"
 description = "Audiobook server and request manager in one small binary"
 version.workspace = true
 edition.workspace = true

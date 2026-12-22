@@ -1,20 +1,66 @@
 //! Libraries and the items they hold.
 
-use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use rusqlite::{
+    Connection, OptionalExtension, params,
+    types::{Value, ValueRef},
+};
+use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
 
 /// The longest page a client may ask for. Nothing returns a whole library.
 pub const MAX_PAGE: u32 = 200;
 
-/// Continues after the last row already seen instead of counting rows to skip,
-/// so the last page costs the same as the first one.
-pub const PAGE_SQL: &str = "select id, title, sort_title, author, duration_ms, size
-     from item
-     where library_id = ?1 and (sort_title, id) > (?2, ?3)
-     order by sort_title, id
-     limit ?4";
+/// The order of a list. Each one needs its own index.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sort {
+    #[default]
+    Title,
+    /// The last added first.
+    Added,
+}
+
+impl Sort {
+    /// Continues after the last row already seen instead of counting rows to
+    /// skip, so the last page costs the same as the first one.
+    pub const fn sql(self) -> &'static str {
+        match self {
+            Self::Title => {
+                "select id, title, sort_title, author, duration_ms, size
+                 from item
+                 where library_id = ?1 and (sort_title, id) > (?2, ?3)
+                 order by sort_title, id
+                 limit ?4"
+            }
+            Self::Added => {
+                "select id, title, added_at, author, duration_ms, size
+                 from item
+                 where library_id = ?1 and (added_at, id) < (?2, ?3)
+                 order by added_at desc, id desc
+                 limit ?4"
+            }
+        }
+    }
+
+    /// Where a list starts: before every row.
+    const fn start(self) -> (Value, i64) {
+        match self {
+            Self::Title => (Value::Text(String::new()), i64::MIN),
+            Self::Added => (Value::Integer(i64::MAX), i64::MAX),
+        }
+    }
+
+    /// Reads back the `id:key` that ended the page before.
+    fn parse(self, cursor: &str) -> Option<(Value, i64)> {
+        let (id, key) = cursor.split_once(':')?;
+        let key = match self {
+            Self::Title => Value::Text(key.to_owned()),
+            Self::Added => Value::Integer(key.parse().ok()?),
+        };
+        Some((key, id.parse().ok()?))
+    }
+}
 
 #[derive(Debug, Serialize)]
 pub struct Library {
@@ -53,6 +99,7 @@ pub fn libraries(connection: &Connection) -> Result<Vec<Library>> {
 pub fn page(
     connection: &Connection,
     library: i64,
+    sort: Sort,
     after: Option<&str>,
     limit: u32,
 ) -> Result<Page> {
@@ -62,25 +109,27 @@ pub fn page(
         .optional()?;
     known.ok_or(Error::NotFound)?;
 
-    let (after_id, after_title) = match after {
-        Some(cursor) => parse_cursor(cursor).ok_or(Error::BadRequest("invalid cursor"))?,
-        None => (i64::MIN, ""),
+    let (key, id) = match after {
+        Some(cursor) => sort.parse(cursor).ok_or(Error::BadRequest("invalid cursor"))?,
+        None => sort.start(),
     };
     let limit = limit.clamp(1, MAX_PAGE) as usize;
 
     let mut items = Vec::with_capacity(limit);
     let mut last = None;
-    let mut statement = connection.prepare_cached(PAGE_SQL)?;
+    let mut statement = connection.prepare_cached(sort.sql())?;
     // One more row than asked for tells whether there is a next page.
-    let mut rows = statement.query(params![library, after_title, after_id, limit as i64 + 1])?;
+    let mut rows = statement.query(params![library, key, id, limit as i64 + 1])?;
     while let Some(row) = rows.next()? {
         if items.len() == limit {
             return Ok(Page { items, next: last });
         }
         let id = row.get(0)?;
         if items.len() + 1 == limit {
-            last =
-                Some(format!("{id}:{}", row.get_ref(2)?.as_str().map_err(rusqlite::Error::from)?));
+            last = Some(match row.get_ref(2)? {
+                ValueRef::Integer(key) => format!("{id}:{key}"),
+                key => format!("{id}:{}", key.as_str().map_err(rusqlite::Error::from)?),
+            });
         }
         items.push(Item {
             id,
@@ -91,9 +140,4 @@ pub fn page(
         });
     }
     Ok(Page { items, next: None })
-}
-
-fn parse_cursor(cursor: &str) -> Option<(i64, &str)> {
-    let (id, title) = cursor.split_once(':')?;
-    Some((id.parse().ok()?, title))
 }

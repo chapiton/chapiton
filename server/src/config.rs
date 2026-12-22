@@ -8,18 +8,18 @@ pub struct Config {
 }
 
 impl Config {
-    /// Reads `VEILLEE_LISTEN`, `VEILLEE_DATA` and `VEILLEE_HOSTS`.
+    /// Reads `CHAPITON_LISTEN`, `CHAPITON_DATA` and `CHAPITON_HOSTS`.
     ///
     /// The default address is local only: there are no user accounts yet, so
     /// nothing may be reachable from the network unless it is asked for.
     pub fn from_env() -> Result<Self, String> {
-        let listen = env::var("VEILLEE_LISTEN").unwrap_or_else(|_| "127.0.0.1:7733".to_owned());
+        let listen = env::var("CHAPITON_LISTEN").unwrap_or_else(|_| "127.0.0.1:7733".to_owned());
         Ok(Self {
             listen: listen
                 .parse()
-                .map_err(|_| format!("VEILLEE_LISTEN is not an address and a port: {listen}"))?,
-            data_dir: env::var_os("VEILLEE_DATA").map_or_else(|| "data".into(), PathBuf::from),
-            hosts: env::var("VEILLEE_HOSTS")
+                .map_err(|_| format!("CHAPITON_LISTEN is not an address and a port: {listen}"))?,
+            data_dir: env::var_os("CHAPITON_DATA").map_or_else(|| "data".into(), PathBuf::from),
+            hosts: env::var("CHAPITON_HOSTS")
                 .unwrap_or_default()
                 .split(',')
                 .map(|name| name.trim().to_owned())

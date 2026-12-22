@@ -1,24 +1,50 @@
 :root {
 	color-scheme: light dark;
-	--ground: light-dark(#faf7f2, #16141f);
-	--ink: light-dark(#231f30, #ece8f4);
-	--quiet: light-dark(#625c72, #a9a2bb);
-	--line: light-dark(#e2dbd0, #2e2a3d);
-	--ember: light-dark(#a34f00, #f4a340);
-	font: 1rem/1.5 system-ui, sans-serif;
+	--ground: light-dark(#ffffff, #111418);
+	--side: light-dark(#f1f3f5, #0b0e11);
+	--raised: light-dark(#eef1f4, #1c2229);
+	--line: light-dark(#d9dfe5, #2b333c);
+	--ink: light-dark(#14181f, #f3f5f7);
+	--quiet: light-dark(#54606c, #a9b3bd);
+	--accent: light-dark(#17679b, #8cc4ea);
+	--error: light-dark(#b8321f, #ff9582);
+	--flame: light-dark(#d0402a, #ff7a5c);
+	--gutter: clamp(1rem, 2.6vw, 2.25rem);
+	font: 1rem/1.4 'Figtree Variable', system-ui, sans-serif;
 	background: var(--ground);
 	color: var(--ink);
 }
 
 body {
 	margin: 0;
+	overflow-wrap: break-word;
+}
+
+h1,
+h2 {
+	margin: 0;
+	line-height: 1.2;
+	font-weight: 700;
+	text-wrap: balance;
+}
+
+h1 {
+	font-size: 1.75rem;
+}
+
+h2 {
+	font-size: 1.3125rem;
+}
+
+p {
+	margin: 0;
 }
 
 a {
-	color: var(--ember);
+	color: var(--accent);
 }
 
 :focus-visible {
-	outline: 2px solid var(--ember);
+	outline: 3px solid var(--accent);
 	outline-offset: 2px;
 }

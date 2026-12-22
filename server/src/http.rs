@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::{
     Error, Result,
-    catalog::{self, Library, Page},
+    catalog::{self, Library, Page, Sort},
     db::Db,
     web,
 };
@@ -69,6 +69,8 @@ async fn libraries(State(db): State<Db>) -> Result<Json<Vec<Library>>> {
 
 #[derive(Deserialize)]
 struct PageQuery {
+    #[serde(default)]
+    sort: Sort,
     after: Option<String>,
     limit: Option<u32>,
 }
@@ -79,7 +81,8 @@ async fn items(
     Query(query): Query<PageQuery>,
 ) -> Result<Json<Page>> {
     db.read(move |connection| {
-        catalog::page(connection, library, query.after.as_deref(), query.limit.unwrap_or(50))
+        let limit = query.limit.unwrap_or(50);
+        catalog::page(connection, library, query.sort, query.after.as_deref(), limit)
     })
     .await
     .map(Json)

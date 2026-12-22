@@ -6,12 +6,17 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
+use chapiton::{
+    Error,
+    catalog::{self, Sort},
+    db::Db,
+    http,
+};
 use http_body_util::BodyExt;
 use rusqlite::{Connection, params};
 use serde_json::Value;
 use tempfile::TempDir;
 use tower::ServiceExt;
-use veillee::{Error, catalog, db::Db, http};
 
 fn open(dir: &TempDir) -> Db {
     Db::open(&dir.path().join("test.db")).unwrap().0
@@ -21,7 +26,7 @@ fn open(dir: &TempDir) -> Db {
 async fn seed(db: &Db) {
     db.write(|t| {
         t.execute_batch("insert into library values (1, 'Livres', 0), (2, 'Autres', 0)")?;
-        let mut insert = t.prepare("insert into item (id, library_id, title, sort_title, added_at) values (?1, ?2, ?3, ?3, 0)")?;
+        let mut insert = t.prepare("insert into item (id, library_id, title, sort_title, added_at) values (?1, ?2, ?3, ?3, ?1 % 4)")?;
         for id in 1..=95 {
             insert.execute(params![id, 1, format!("tome : {}", id % 7)])?;
         }
@@ -51,16 +56,20 @@ async fn paging_returns_every_item_once_and_in_order() {
     let db = open(&dir);
     seed(&db).await;
     // 19 divides 95: the last page is full and must still say it is the last.
-    for limit in [1, 10, 19, 95, 200] {
-        let (mut seen, mut titles, mut after) = (HashSet::new(), Vec::new(), None::<String>);
+    for (sort, limit) in
+        [Sort::Title, Sort::Added].into_iter().flat_map(|s| [1, 10, 19, 95, 200].map(|l| (s, l)))
+    {
+        let (mut seen, mut items, mut after) = (HashSet::new(), Vec::new(), None::<String>);
         loop {
             let cursor = after.take();
-            let page =
-                db.read(move |c| catalog::page(c, 1, cursor.as_deref(), limit)).await.unwrap();
-            assert!(!page.items.is_empty(), "empty page with limit {limit}");
+            let page = db
+                .read(move |c| catalog::page(c, 1, sort, cursor.as_deref(), limit))
+                .await
+                .unwrap();
+            assert!(!page.items.is_empty(), "empty page, {sort:?} by {limit}");
             for item in page.items {
                 assert!(seen.insert(item.id), "item {} came twice", item.id);
-                titles.push(item.title);
+                items.push(item);
             }
             match page.next {
                 Some(next) => after = Some(next),
@@ -68,7 +77,11 @@ async fn paging_returns_every_item_once_and_in_order() {
             }
         }
         assert_eq!(seen.len(), 95);
-        assert!(titles.is_sorted());
+        match sort {
+            Sort::Title => assert!(items.is_sorted_by_key(|item| (item.title.clone(), item.id))),
+            // The seed gives the date `id % 4`.
+            Sort::Added => assert!(items.is_sorted_by(|a, b| (a.id % 4, a.id) > (b.id % 4, b.id))),
+        }
     }
 }
 
@@ -95,6 +108,14 @@ async fn api_answers_and_refuses_as_documented() {
     assert_eq!(get(&db, "/healthcheck").await.0, StatusCode::OK);
     assert_eq!(get(&db, "/api/v1/libraries/1/items?after=nope").await.0, StatusCode::BAD_REQUEST);
     assert_eq!(get(&db, "/api/v1/libraries/9/items").await.0, StatusCode::NOT_FOUND);
+
+    let (_, added) = get(&db, "/api/v1/libraries/1/items?sort=added&limit=1").await;
+    assert_eq!(added["items"][0]["id"], 95);
+    // A cursor by title does not fit a list by date.
+    for query in ["sort=added&after=1:tome", "sort=size"] {
+        let uri = format!("/api/v1/libraries/1/items?{query}");
+        assert_eq!(get(&db, &uri).await.0, StatusCode::BAD_REQUEST, "{query}");
+    }
     // Neither a wrong API path nor a missing file may answer with the web page.
     for path in ["/api", "/api/", "/api/v1/nothing"] {
         assert_eq!(get(&db, path).await.0, StatusCode::NOT_FOUND, "{path}");
@@ -115,7 +136,7 @@ async fn only_declared_names_reach_the_data() {
         assert_eq!(get_from(&db, host, api).await.0, StatusCode::FORBIDDEN, "{host}");
         assert_eq!(get_from(&db, host, "/").await.0, StatusCode::FORBIDDEN, "{host}");
     }
-    assert_eq!(get_from(&db, "veillee:7733", "/healthcheck").await.0, StatusCode::OK);
+    assert_eq!(get_from(&db, "chapiton:7733", "/healthcheck").await.0, StatusCode::OK);
 }
 
 /// A list that reads or sorts the whole table is slow in any language.
@@ -124,16 +145,18 @@ async fn listing_a_library_only_walks_its_index() {
     let dir = TempDir::new().unwrap();
     let db = open(&dir);
     seed(&db).await;
-    let plan: Vec<String> = db
-        .read(|c| {
-            let mut statement = c.prepare(&format!("explain query plan {}", catalog::PAGE_SQL))?;
-            let rows = statement.query_map(params![1, "", 0, 50], |row| row.get(3))?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })
-        .await
-        .unwrap();
-    assert_eq!(plan.len(), 1, "{plan:?}");
-    assert!(plan[0].starts_with("SEARCH item USING INDEX item_by_title"), "{plan:?}");
+    for (sort, index) in [(Sort::Title, "item_by_title"), (Sort::Added, "item_by_added")] {
+        let plan: Vec<String> = db
+            .read(move |c| {
+                let mut statement = c.prepare(&format!("explain query plan {}", sort.sql()))?;
+                let rows = statement.query_map(params![1, 0, 0, 50], |row| row.get(3))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(plan[0].starts_with(&format!("SEARCH item USING INDEX {index} ")), "{plan:?}");
+    }
 }
 
 #[tokio::test]

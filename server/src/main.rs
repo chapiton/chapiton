@@ -5,9 +5,9 @@ use std::{
     time::Duration,
 };
 
+use chapiton::{config::Config, db::Db, http};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
-use veillee::{config::Config, db::Db, http};
 
 type Outcome = Result<(), Box<dyn std::error::Error>>;
 
@@ -17,22 +17,22 @@ fn main() -> ExitCode {
         None => serve(),
         Some("healthcheck") => healthcheck(),
         Some("--version") => {
-            println!("veillee {}", env!("CARGO_PKG_VERSION"));
+            println!("chapiton {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Some(_) => Err("usage: veillee [healthcheck | --version]".into()),
+        Some(_) => Err("usage: chapiton [healthcheck | --version]".into()),
     };
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("veillee: {error}");
+            eprintln!("chapiton: {error}");
             ExitCode::FAILURE
         }
     }
 }
 
 fn serve() -> Outcome {
-    let filter = EnvFilter::try_from_env("VEILLEE_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = EnvFilter::try_from_env("CHAPITON_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_ansi(std::io::stdout().is_terminal())
@@ -55,7 +55,7 @@ fn serve() -> Outcome {
 }
 
 async fn run(config: Config) -> Result<std::thread::JoinHandle<()>, Box<dyn std::error::Error>> {
-    let (db, writer) = Db::open(&config.data_dir.join("veillee.db"))?;
+    let (db, writer) = Db::open(&config.data_dir.join("chapiton.db"))?;
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(address = %listener.local_addr()?, "listening");
 

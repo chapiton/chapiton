@@ -1,13 +1,15 @@
-# Veillée
+<img src="web/static/favicon.svg" alt="" width="96">
 
-An audiobook server and request manager in one small binary.
+# Chapiton
+
+A self-hosted audiobook server and request manager, in one small binary.
 
 *English | [Français](README.fr.md)*
 
-A *veillée* is an evening spent together listening to stories told aloud. This project aims to do the work of
+*Chapitre* (French for chapter) plus python: its tongue marks the page. This project aims to do the work of
 [Audiobookshelf](https://github.com/advplyr/audiobookshelf) (library, streaming, progress) and of
 [ReadMeABook](https://github.com/kikootwo/ReadMeABook) (requests, search, downloads) with one program and one
-database, while using as little memory as possible.
+database, while using as little memory as possible. It is written in Rust, not in Python.
 
 > [!WARNING]
 > This is the very beginning. The server lists libraries and books, and nothing can add any yet. There are **no user
@@ -20,22 +22,22 @@ embeds it.
 
 ```bash
 cd web && pnpm install && pnpm build && cd ..
-cargo run --release -p veillee
+cargo run --release -p chapiton
 ```
 
 Then open <http://127.0.0.1:7733>. With Docker instead:
 
 ```bash
-docker build -t veillee .
-docker run -p 127.0.0.1:7733:7733 -v veillee:/data veillee
+docker build -t chapiton .
+docker run -p 127.0.0.1:7733:7733 -v chapiton:/data chapiton
 ```
 
 | Variable | Default | |
 |---|---|---|
-| `VEILLEE_LISTEN` | `127.0.0.1:7733` | Address and port. The image listens on every address of its container |
-| `VEILLEE_DATA` | `data` | Folder of the database. Keep it on a local disk, not on a network share |
-| `VEILLEE_HOSTS` | | Domain names of the server, separated by commas. Needed behind a reverse proxy: other names are refused |
-| `VEILLEE_LOG` | `info` | Level of the log: `warn`, `debug`… |
+| `CHAPITON_LISTEN` | `127.0.0.1:7733` | Address and port. The image listens on every address of its container |
+| `CHAPITON_DATA` | `data` | Folder of the database. Keep it on a local disk, not on a network share |
+| `CHAPITON_HOSTS` | | Domain names of the server, separated by commas. Needed behind a reverse proxy: other names are refused |
+| `CHAPITON_LOG` | `info` | Level of the log: `warn`, `debug`… |
 
 ## Work on it
 
@@ -44,13 +46,13 @@ docker run -p 127.0.0.1:7733:7733 -v veillee:/data veillee
 | [`server/`](server) | The server, in Rust: axum and SQLite |
 | [`web/`](web) | The page, in Svelte 5, built to static files |
 | [`bench/`](bench) | Starts the real server on 10,000 books and fails if it uses too much memory |
-| [`docs/`](docs) | [Design rules](docs/architecture.md) and the [problems to avoid](docs/lessons.md) |
+| [`docs/`](docs) | [Roadmap](docs/roadmap.md), [design rules](docs/architecture.md) and [problems to avoid](docs/lessons.md) |
 
 ```bash
 cargo test                                    # server
 cargo clippy --all-targets -- -D warnings
 cd web && pnpm check                          # page
-cargo build --release && cargo run --release -p veillee-bench   # memory budget
+cargo build --release && cargo run --release -p chapiton-bench   # memory budget
 ```
 
 To work on the page, run the server, then `pnpm dev` in `web/`: it forwards the API calls to the server.
