@@ -6,6 +6,7 @@ use std::{
     collections::HashSet,
     fs::{self, File},
     io::{self, BufReader, Read, Seek, Write},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
     time::Duration,
@@ -24,6 +25,10 @@ const SMALL: usize = 400;
 const QUALITY: u8 = 82;
 /// What decoding one picture may take. Beyond it, the page gets the original.
 const MAX_MEMORY: usize = 14 * 1024 * 1024;
+/// A file of a few kB may hold a picture of any size, or one that is drawn
+/// again and again.
+const MAX_PIXELS: usize = 40_000_000;
+const MAX_SCANS: usize = 100;
 /// A file that no book names may be the one that a request is adding.
 const UNUSED: Duration = Duration::from_secs(60 * 60);
 
@@ -102,11 +107,12 @@ pub fn keep(data_dir: &Path, temporary: &Temporary) -> Result<Cover> {
     let reduced = {
         let _turn = DECODING.lock().unwrap_or_else(PoisonError::into_inner);
         // A picture that cannot be decoded is still shown, as it is.
-        let pixels = match kind {
+        let read = AssertUnwindSafe(|| match kind {
             "image/jpeg" => read_jpeg(file),
             "image/png" => read_png(file),
             _ => None,
-        };
+        });
+        let pixels = catch_unwind(read).unwrap_or_default();
         pixels.and_then(|pixels| Some((pixels.encode()?, pixels.color())))
     };
     let color = match reduced {
@@ -231,7 +237,11 @@ impl Shrink {
     }
 }
 
-fn read_jpeg(file: File) -> Option<Pixels> {
+fn read_jpeg(mut file: File) -> Option<Pixels> {
+    if scans(&file).ok()? > MAX_SCANS {
+        return None;
+    }
+    file.rewind().ok()?;
     let mut decoder = jpeg_decoder::Decoder::new(BufReader::new(file));
     decoder.read_info().ok()?;
     let info = decoder.info()?;
@@ -240,6 +250,9 @@ fn read_jpeg(file: File) -> Option<Pixels> {
         PixelFormat::RGB24 => 3,
         _ => return None,
     };
+    if usize::from(info.width) * usize::from(info.height) > MAX_PIXELS {
+        return None;
+    }
     // It only decodes the detail that this size needs.
     let (width, height) = decoder.scale(SMALL as u16, SMALL as u16).ok()?;
     let (width, height) = (usize::from(width), usize::from(height));
@@ -265,15 +278,29 @@ fn read_jpeg(file: File) -> Option<Pixels> {
     shrink.finish()
 }
 
+/// How many times a JPEG picture goes over its points.
+fn scans(file: &File) -> io::Result<usize> {
+    let (mut scans, mut last) = (0, 0);
+    for byte in BufReader::new(file).bytes() {
+        let byte = byte?;
+        scans += usize::from((last, byte) == (0xff, 0xda));
+        last = byte;
+    }
+    Ok(scans)
+}
+
 fn read_png(file: File) -> Option<Pixels> {
     let limits = png::Limits { bytes: MAX_MEMORY };
     let mut decoder = png::Decoder::new_with_limits(BufReader::new(file), limits);
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
     decoder.set_transformations(Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().ok()?;
     let info = reader.info();
     let (width, height) = (info.width as usize, info.height as usize);
-    // Those do not come row after row.
-    if info.interlaced || width.checked_mul(8)? > MAX_MEMORY / 2 {
+    // Interlaced ones do not come row after row.
+    let is_large = width.checked_mul(height)? > MAX_PIXELS || width > MAX_MEMORY / 16;
+    if info.interlaced || is_large {
         return None;
     }
     let depth = reader.output_color_type().0.samples();

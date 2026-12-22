@@ -11,6 +11,7 @@ pub mod audio;
 pub mod book;
 pub mod cover;
 mod frames;
+mod id3;
 mod json;
 mod names;
 pub mod run;
@@ -35,6 +36,8 @@ pub enum Reason {
     FolderUnreadable,
     FormatNotSupported,
     JsonBroken,
+    /// Its target could be a folder of the library, too.
+    LinkOutside,
     NameNotUtf8,
 }
 

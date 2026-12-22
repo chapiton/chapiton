@@ -2,29 +2,24 @@
 
 use std::{
     fs::File,
-    io::{self, BufReader, ErrorKind, Seek},
-    mem::take,
+    io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom},
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
 };
 
 use lofty::{
-    aac::AacFile,
     config::ParseOptions,
     file::{AudioFile, FileType},
     flac::FlacFile,
-    id3::v2::{Frame, Id3v2Tag},
     iff::{aiff::AiffFile, wav::WavFile},
     mp4::{Mp4Codec, Mp4File},
-    mpeg::MpegFile,
     ogg::{OggPictureStorage, OpusFile, VorbisFile, tag::VorbisComments},
-    picture::PictureType,
     probe::Probe,
     properties::FileProperties,
 };
 use mp4ameta::{DataIdent, ReadConfig};
 
-use super::{frames, tags::Tags};
+use super::{cover, frames, id3, names, tags::Tags};
 use crate::{Error, Result, jobs::Stop};
 
 /// The files that make a book, and what a browser calls them.
@@ -47,6 +42,10 @@ const OTHERS: [&str; 8] = ["aax", "aaxc", "wma", "ape", "mka", "wv", "amr", "ra"
 
 /// Tags may hold anything.
 const MAX_CHAPTERS: usize = 10_000;
+/// What reading the tags of one file may take: a picture as text, and the rest.
+const MAX_READ: usize = cover::MAX_SIZE as usize / 3 * 4 + 4 * 1024 * 1024;
+/// Three for a chapter of an MP4 file, which is the most demanding.
+const MAX_READS: usize = 100_000;
 
 #[derive(Default)]
 pub struct Sound {
@@ -84,7 +83,6 @@ pub fn read(path: &Path, picture: bool, stop: &Stop) -> Result<Sound> {
     if sound.duration_ms <= 0 {
         return Err(BROKEN);
     }
-    sound.chapters.truncate(MAX_CHAPTERS);
     if sound.chapters.len() < 2 {
         // One chapter for the whole file is its title.
         let title = sound.chapters.pop().map(|(_, title)| title).unwrap_or_default();
@@ -112,64 +110,88 @@ fn broken(error: impl std::error::Error + 'static) -> Error {
 fn open(path: &Path, picture: bool, stop: &Stop) -> Result<Sound> {
     let file = File::open(path)?;
     match extension(&path.to_string_lossy()).as_str() {
-        "mp3" => open_mp3(&file, picture, stop),
+        "mp3" => open_frames(&file, "mp3", frames::mp3(&file, stop)?, picture),
+        "aac" => open_frames(&file, "aac", frames::aac(&file, stop)?, picture),
         "m4b" | "m4a" | "mp4" => open_mp4(&file, picture),
-        "aac" => open_aac(&file, picture, stop),
         _ => open_other(&file, picture),
     }
 }
 
-fn options(picture: bool) -> ParseOptions {
-    ParseOptions::new().read_cover_art(picture)
+/// Stops a reader that follows a crafted file: without it, a hundred bytes in
+/// the right place announce billions of chapters.
+struct Limited<'a> {
+    reader: BufReader<&'a File>,
+    bytes: usize,
+    reads: usize,
 }
 
-fn open_mp3(file: &File, picture: bool, stop: &Stop) -> Result<Sound> {
-    let frames = frames::mp3(file, stop)?.ok_or(BROKEN)?;
-    let mut sound = Sound {
-        duration_ms: frames.duration_ms,
-        codec: "mp3",
-        channels: frames.channels,
-        sample_rate: frames.sample_rate,
-        ..Sound::default()
-    };
-    let mut reader = BufReader::new(file);
-    reader.rewind()?;
-    // Sound that can be played stays, even if its tags are damaged.
-    let options = options(picture).read_properties(false);
-    if let Ok(mut mp3) = MpegFile::read_from(&mut reader, options) {
-        sound.add_id3(mp3.id3v2_mut().map(take));
-        if let Some(old) = mp3.id3v1().filter(|_| sound.tags.is_empty()) {
-            for (name, value) in
-                [("TITLE", &old.title), ("ALBUM", &old.album), ("ARTIST", &old.artist)]
-            {
-                sound.tags.add(name, value.as_deref().unwrap_or_default());
+impl<'a> Limited<'a> {
+    fn new(file: &'a File) -> io::Result<Self> {
+        let mut reader = BufReader::new(file);
+        reader.rewind()?;
+        Ok(Self { reader, bytes: MAX_READ, reads: MAX_READS })
+    }
+
+    fn count(&mut self) -> io::Result<()> {
+        self.reads = self.reads.checked_sub(1).ok_or(ErrorKind::InvalidData)?;
+        Ok(())
+    }
+}
+
+impl Read for Limited<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.count()?;
+        if self.bytes == 0 {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let length = buffer.len().min(self.bytes);
+        let read = self.reader.read(&mut buffer[..length])?;
+        self.bytes -= read;
+        Ok(read)
+    }
+}
+
+impl Seek for Limited<'_> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.count()?;
+        // Without it, each move would empty the buffer and read it again.
+        match to {
+            SeekFrom::Current(offset) => {
+                self.reader.seek_relative(offset)?;
+                self.reader.stream_position()
             }
+            to => self.reader.seek(to),
         }
     }
-    Ok(sound)
 }
 
-fn open_aac(file: &File, picture: bool, stop: &Stop) -> Result<Sound> {
-    let frames = frames::aac(file, stop)?.ok_or(BROKEN)?;
+/// These two formats only have ID3 tags.
+fn open_frames(
+    file: &File,
+    codec: &'static str,
+    frames: Option<frames::Sound>,
+    picture: bool,
+) -> Result<Sound> {
+    let frames = frames.ok_or(BROKEN)?;
     let mut sound = Sound {
         duration_ms: frames.duration_ms,
-        codec: "aac",
+        codec,
         channels: frames.channels,
         sample_rate: frames.sample_rate,
         ..Sound::default()
     };
     let mut reader = BufReader::new(file);
     reader.rewind()?;
-    let options = options(picture).read_properties(false);
-    if let Ok(mut aac) = AacFile::read_from(&mut reader, options) {
-        sound.add_id3(aac.id3v2_mut().map(take));
+    id3::read(&mut reader, picture, &mut sound);
+    if sound.tags.is_empty() {
+        id3::read_old(&mut reader, &mut sound)?;
     }
     Ok(sound)
 }
 
 fn open_mp4(file: &File, picture: bool) -> Result<Sound> {
-    let mut reader = BufReader::new(file);
-    let mp4 = Mp4File::read_from(&mut reader, ParseOptions::new().read_tags(false));
+    let options = ParseOptions::new().read_tags(false);
+    let mp4 = Mp4File::read_from(&mut Limited::new(file)?, options);
     let mp4 = mp4.map_err(broken)?;
     let properties = mp4.properties();
     let mut sound = Sound {
@@ -186,13 +208,16 @@ fn open_mp4(file: &File, picture: bool) -> Result<Sound> {
         ..Sound::default()
     };
 
-    reader.rewind()?;
     let everything = ReadConfig { read_image_data: picture, ..ReadConfig::DEFAULT };
-    // A damaged list of chapters must not hide the tags.
-    let tag = mp4ameta::Tag::read_with(&mut reader, &everything).or_else(|_| {
-        reader.rewind()?;
-        let tags = ReadConfig { read_chapter_list: false, read_chapter_track: false, ..everything };
-        mp4ameta::Tag::read_with(&mut reader, &tags)
+    // Damaged chapters or a huge picture must not hide the tags.
+    let tag = mp4ameta::Tag::read_with(&mut Limited::new(file)?, &everything).or_else(|_| {
+        let tags = ReadConfig {
+            read_image_data: false,
+            read_chapter_list: false,
+            read_chapter_track: false,
+            ..everything
+        };
+        mp4ameta::Tag::read_with(&mut Limited::new(file)?, &tags)
     });
     let Ok(mut tag) = tag else { return Ok(sound) };
     // Without the silence that some encoders put before the sound.
@@ -203,7 +228,9 @@ fn open_mp4(file: &File, picture: bool) -> Result<Sound> {
     // The list may be cut at 255 chapters: the one that says more is right.
     let (track, list) = (tag.take_chapter_track(), tag.take_chapter_list());
     let chapters = if track.len() >= list.len() { track } else { list };
-    sound.chapters = chapters.into_iter().map(|c| (c.start.as_millis() as i64, c.title)).collect();
+    for chapter in chapters {
+        sound.add_chapter(chapter.start.as_millis() as i64, chapter.title);
+    }
     if picture {
         sound.picture = tag.take_artwork().map(|image| image.data);
     }
@@ -223,11 +250,20 @@ fn open_mp4(file: &File, picture: bool) -> Result<Sound> {
 }
 
 fn open_other(file: &File, picture: bool) -> Result<Sound> {
-    let mut reader = BufReader::new(file);
-    let probe = Probe::new(&mut reader).guess_file_type().map_err(broken)?;
+    let probe = Probe::new(Limited::new(file)?).guess_file_type().map_err(broken)?;
     let kind = probe.file_type().ok_or(BROKEN)?;
-    reader.rewind()?;
-    let options = options(picture);
+    // Sound that can be played stays, even if its tags are damaged or huge.
+    let options = ParseOptions::new;
+    for options in [options().read_cover_art(picture), options().read_cover_art(false)] {
+        if let Ok(sound) = read_other(file, kind, options, picture) {
+            return Ok(sound);
+        }
+    }
+    read_other(file, kind, options().read_tags(false), picture)
+}
+
+fn read_other(file: &File, kind: FileType, options: ParseOptions, picture: bool) -> Result<Sound> {
+    let mut reader = Limited::new(file)?;
     let mut sound = Sound::default();
     match kind {
         FileType::Flac => {
@@ -247,14 +283,14 @@ fn open_other(file: &File, picture: bool) -> Result<Sound> {
             sound.add_comments(Some(vorbis.vorbis_comments_mut()));
         }
         FileType::Wav => {
-            let mut wav = WavFile::read_from(&mut reader, options).map_err(broken)?;
-            sound.set("pcm", (*wav.properties()).into());
-            sound.add_id3(wav.id3v2_mut().map(take));
+            let wav = WavFile::read_from(&mut reader, { options }.read_tags(false));
+            sound.set("pcm", (*wav.map_err(broken)?.properties()).into());
+            sound.add_chunk(file, picture)?;
         }
         FileType::Aiff => {
-            let mut aiff = AiffFile::read_from(&mut reader, options).map_err(broken)?;
-            sound.set("pcm", aiff.properties().clone().into());
-            sound.add_id3(aiff.id3v2_mut().map(take));
+            let aiff = AiffFile::read_from(&mut reader, { options }.read_tags(false));
+            sound.set("pcm", aiff.map_err(broken)?.properties().clone().into());
+            sound.add_chunk(file, picture)?;
         }
         _ => return Err(BROKEN),
     }
@@ -282,32 +318,19 @@ impl Sound {
         self.picture = self.picture.take().or_else(|| first_picture(comments));
     }
 
-    fn add_id3(&mut self, tag: Option<Id3v2Tag>) {
-        for frame in tag.into_iter().flatten() {
-            let id = frame.id_str().to_owned();
-            match frame {
-                // Several values are separated by a zero.
-                Frame::Text(text) => {
-                    text.value.split('\0').for_each(|value| self.tags.add(&id, value));
-                }
-                Frame::UserText(text) => self.tags.add(&text.description, &text.content),
-                // Those with a description are notes from one program to itself.
-                Frame::Comment(text) if text.description.is_empty() => {
-                    self.tags.add("COMMENT", &text.content);
-                }
-                Frame::Timestamp(date) => self.tags.add(&id, &date.timestamp.to_string()),
-                Frame::Chapter(chapter) => {
-                    let title = chapter.title().unwrap_or_default().to_owned();
-                    self.chapters.push((chapter.times.start.into(), title));
-                }
-                Frame::Picture(frame) => {
-                    let front = frame.picture.pic_type() == PictureType::CoverFront;
-                    if front || self.picture.is_none() {
-                        self.picture = Some(frame.picture.into_owned().into_data());
-                    }
-                }
-                _ => {}
-            }
+    fn add_chunk(&mut self, file: &File, picture: bool) -> Result<()> {
+        let mut reader = BufReader::new(file);
+        reader.rewind()?;
+        if id3::find(&mut reader)? {
+            id3::read(&mut reader, picture, self);
+        }
+        Ok(())
+    }
+
+    /// Where a chapter starts, and its title.
+    pub fn add_chapter(&mut self, start: i64, title: String) {
+        if self.chapters.len() < MAX_CHAPTERS {
+            self.chapters.push((start, names::clip(&title, names::MAX_NAME)));
         }
     }
 }

@@ -102,6 +102,8 @@ pub struct Walk {
     root: PathBuf,
     /// The root without any link in its path.
     real: PathBuf,
+    /// The folder where the server keeps its own files, without any link.
+    data_dir: PathBuf,
     /// Folders that remain, the next one last.
     pending: Vec<String>,
     /// Where the links that were followed lead.
@@ -135,20 +137,29 @@ impl Iterator for Walk {
 }
 
 impl Walk {
-    pub fn new(root: &Path, start: &str) -> io::Result<Self> {
+    /// `start` is the first folder to read, empty for all of them.
+    pub fn new(root: &Path, start: &str, data_dir: &Path) -> io::Result<Self> {
         let real = fs::canonicalize(root)?;
         let is_empty = !fs::read_dir(&real)?.any(|entry| {
             entry.is_ok_and(|entry| !is_ignored(&entry.file_name().to_string_lossy()))
         });
-        Ok(Self {
+        let mut walk = Self {
             root: root.to_owned(),
             real,
-            pending: vec![start.to_owned()],
+            data_dir: fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_owned()),
+            pending: Vec::new(),
             followed: HashSet::new(),
             problems: Vec::new(),
             unreadable: Vec::new(),
             is_empty,
-        })
+        };
+        match fs::canonicalize(root.join(start)) {
+            Ok(first) if first.starts_with(&walk.real) => walk.pending.push(start.to_owned()),
+            Ok(_) => walk.problem(start, Reason::LinkOutside),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        Ok(walk)
     }
 
     /// How many folders of the first level remain.
@@ -178,7 +189,7 @@ impl Walk {
                 continue;
             }
             let path = if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") };
-            let Some(is_folder) = self.is_folder(&entry, &path) else { continue };
+            let Some(is_folder) = self.is_folder(&entry, name, &path) else { continue };
             if is_folder {
                 match names::disc(name).filter(|_| !folder.is_empty()) {
                     Some(number) => self.read(&path, disc.or(Some(number)), book, best)?,
@@ -222,23 +233,40 @@ impl Walk {
         Ok(())
     }
 
-    fn is_folder(&mut self, entry: &DirEntry, path: &str) -> Option<bool> {
+    /// `None` for what must be left alone.
+    fn is_folder(&mut self, entry: &DirEntry, name: &str, path: &str) -> Option<bool> {
         let kind = entry.file_type().ok()?;
         if !kind.is_symlink() {
-            return Some(kind.is_dir());
+            return (!kind.is_dir() || !self.is_ours(entry, name)).then(|| kind.is_dir());
         }
         let Ok(target) = fs::canonicalize(entry.path()) else {
             self.problem(path, Reason::BrokenLink);
             return None;
         };
-        if !target.is_dir() {
+        let is_folder = target.is_dir();
+        let Ok(inside) = target.strip_prefix(&self.real) else {
+            // Files are only sent from below the folders of the library.
+            if is_folder || is_wanted(name) {
+                self.problem(path, Reason::LinkOutside);
+            }
+            return None;
+        };
+        if !is_folder {
             return Some(false);
         }
-        // What is inside the library is found without the link. A link to a
-        // folder above it would go round in circles, and so would two links
-        // that lead to each other.
-        let inside = target.starts_with(&self.real) || self.real.starts_with(&target);
-        (!inside && self.followed.insert(target)).then_some(true)
+        // What is in the library is found without the link, unless it is in a
+        // folder that nobody looks into. Once: links may go round in circles.
+        let is_hidden = inside.iter().any(|name| is_ignored(&name.to_string_lossy()));
+        let is_known = self.followed.iter().any(|known| target.starts_with(known));
+        let is_ours = target.starts_with(&self.data_dir);
+        (is_hidden && !is_known && !is_ours && self.followed.insert(target)).then_some(true)
+    }
+
+    /// The covers and the backups of the server are not books.
+    fn is_ours(&self, entry: &DirEntry, name: &str) -> bool {
+        // Only a folder that has the right name is worth asking the disk.
+        self.data_dir.file_name().is_some_and(|ours| ours.eq_ignore_ascii_case(name))
+            && fs::canonicalize(entry.path()).is_ok_and(|real| real == self.data_dir)
     }
 
     fn problem(&mut self, path: &str, reason: Reason) {
@@ -257,6 +285,10 @@ pub fn is_ignored(name: &str) -> bool {
     lower.starts_with('.')
         || IGNORED.contains(&lower.as_str())
         || UNFINISHED.iter().any(|end| lower.ends_with(end))
+}
+
+fn is_wanted(name: &str) -> bool {
+    name == "metadata.json" || audio::mime(name).is_some() || picture_rank(name).is_some()
 }
 
 fn picture_rank(name: &str) -> Option<usize> {

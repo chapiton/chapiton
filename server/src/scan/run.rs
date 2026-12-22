@@ -117,11 +117,11 @@ pub async fn one_book(app: &App, task: &Task, item: i64) -> Result<bool> {
     let mut scan = Scan::new(app, &task.stop, library).await?;
     scan.enter(folder, &root);
     let root = scan.root.clone();
-    let start = path.clone();
+    let (start, data_dir) = (path.clone(), app.data_dir.clone());
     let (mut walk, found) = blocking(move || {
         let is_file = root.join(&start).is_file();
         let folder = if is_file { start.rsplit_once('/').map_or("", |(f, _)| f) } else { &start };
-        let mut walk = Walk::new(&root, folder)?;
+        let mut walk = Walk::new(&root, folder, &data_dir)?;
         let found = walk.next();
         Ok((walk, found))
     })
@@ -268,8 +268,8 @@ impl<'a> Scan<'a> {
     /// `None` if the folder cannot be read, or lost everything at once: a disk
     /// that is not mounted must not empty the library.
     async fn open(&mut self) -> Result<Option<Walk>> {
-        let root = self.root.clone();
-        let Ok(walk) = blocking(move || Ok(Walk::new(&root, "")?)).await else {
+        let (root, data_dir) = (self.root.clone(), self.app.data_dir.clone());
+        let Ok(walk) = blocking(move || Ok(Walk::new(&root, "", &data_dir)?)).await else {
             self.problem("", Reason::FolderUnreadable);
             return Ok(None);
         };
