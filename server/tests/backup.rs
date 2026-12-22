@@ -20,7 +20,8 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use chapiton::{
-    Error, accounts,
+    Error,
+    accounts::{self, Role},
     backup::{self, DAILY},
     db::{self, Db},
     http,
@@ -475,6 +476,45 @@ async fn an_empty_server_does_not_push_the_good_copies_out() {
     }
     daily(&empty).await.unwrap();
     assert_eq!(files(&empty), kept);
+}
+
+/// The page asks for a first administrator, and says nothing of the copies.
+#[tokio::test]
+async fn a_new_administrator_does_not_push_the_good_copies_out() {
+    let server = library().await;
+    let good = folder(&server).join(back_up(&server).await);
+    let new = Server::empty();
+    backup::clean(&new.app).await;
+    assert!(!folder(&new).exists(), "the first start of all changes nothing");
+
+    fs::create_dir(folder(&new)).unwrap();
+    for day in 1..=7 {
+        let name = format!("chapiton-2025010{day}-000000-daily.db");
+        fs::copy(&good, folder(&new).join(name)).unwrap();
+    }
+    // Two names are taken, by a copy of a person and as after a crash.
+    for name in ["chapiton-20250103-000000.db", "chapiton-20250103-000001.db"] {
+        fs::write(folder(&new).join(name), "of a person").unwrap();
+    }
+    backup::clean(&new.app).await;
+    let kept = files(&new);
+    assert!(kept.len() == 9 && !kept.iter().any(|name| name.contains("daily")), "{kept:?}");
+    let good = fs::read(good).unwrap();
+    let same = |name: &&String| fs::read(folder(&new).join(name)).unwrap() == good;
+    assert_eq!(kept.iter().filter(same).count(), 7);
+    backup::clean(&new.app).await;
+    assert_eq!(files(&new), kept);
+
+    let sign_up = |t: &rusqlite::Transaction| accounts::create_user(t, "new", "", Role::Admin);
+    new.app.db.write(sign_up).await.unwrap();
+    for _ in 0..9 {
+        daily(&new).await.unwrap();
+    }
+    // The next start finds an administrator: its own copies stay daily.
+    backup::clean(&new.app).await;
+    let left = files(&new);
+    assert!(kept.iter().all(|name| left.contains(name)), "{left:?}");
+    assert_eq!(left.iter().filter(|name| name.ends_with("-daily.db")).count(), 7);
 }
 
 #[tokio::test]

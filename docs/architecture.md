@@ -95,8 +95,9 @@ library, and that a small home machine does not notice.
 - One copy each day in `backups/`, made with `vacuum into` while the server works, checked before an older one is
   deleted. It has no session. The pictures are not in it.
 - The daily copy that was just made always stays. The ones with a later date go first: they were made while the clock
-  was ahead. A server without an administrator makes none: it may have lost its database, and empty copies would push
-  the good ones out.
+  was ahead.
+- A server without an administrator may have lost its database. It makes no copy, and when it starts the daily ones that
+  it finds lose the end `-daily` of their name: the server never deletes them.
 - The database and its copies hold password hashes: only their owner can read them (0600).
 - A file that comes from elsewhere is never used as it is: only its rows are written in new tables. This also brings it
   to the version of the server.

@@ -103,6 +103,39 @@ pub async fn clean(app: &App) {
     if let Err(error) = blocking(move || copy::clean(&data_dir)).await {
         tracing::warn!(%error, "cannot clean the folder of the backups");
     }
+    if let Err(error) = keep_the_earlier(app).await {
+        tracing::warn!(%error, "cannot look for the backups of an earlier server");
+    }
+}
+
+/// Without an administrator the database is new, and the backups are those of a
+/// server that lost its own. The next person may sign up without knowing of them,
+/// so they are no longer daily ones, which the new ones would push out.
+async fn keep_the_earlier(app: &App) -> Result<()> {
+    if app.db.read(accounts::has_admin).await? {
+        return Ok(());
+    }
+    let folder = folder(&app.data_dir);
+    blocking(move || {
+        let names = names(&folder)?;
+        for name in names.iter().filter(|name| name.daily) {
+            let kept = Name { daily: false, ..*name }.free(&folder);
+            if let Err(error) =
+                fs::rename(folder.join(name.to_string()), folder.join(kept.to_string()))
+            {
+                tracing::warn!(%error, %name, "this backup is still a daily one");
+            }
+        }
+        if !names.is_empty() {
+            tracing::warn!(
+                "this server is new, but {} has backups of an earlier one. To go back to one of \
+                 them, stop the server and give the file to the command \"chapiton restore\"",
+                folder.display()
+            );
+        }
+        Ok(())
+    })
+    .await
 }
 
 pub fn plan(t: &Transaction) -> Result<()> {
@@ -202,13 +235,16 @@ impl Name {
         (name.to_string() == text).then_some(name)
     }
 
-    /// One that no other backup has.
     fn new(folder: &Path, daily: bool) -> Self {
-        let mut name = Self { at: now_ms() / 1000, daily };
-        while folder.join(name.to_string()).exists() {
-            name.at += 1;
+        Self { at: now_ms() / 1000, daily }.free(folder)
+    }
+
+    /// This one, or the next that no other backup has.
+    fn free(mut self, folder: &Path) -> Self {
+        while folder.join(self.to_string()).exists() {
+            self.at += 1;
         }
-        name
+        self
     }
 }
 
