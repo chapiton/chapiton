@@ -230,9 +230,10 @@ fn open_mp4(file: &File, picture: bool) -> Result<Sound> {
     ];
     let tag = less.into_iter().find_map(read);
     let Some((mut tag, picture)) = tag else { return Ok(sound) };
-    // Without the silence that some encoders put before the sound.
+    // Without the silence that some encoders put before the sound. A header that
+    // says much less is wrong.
     let real = tag.duration().as_millis() as i64;
-    if (1..sound.duration_ms).contains(&real) {
+    if (1.max(sound.duration_ms - 1000)..sound.duration_ms).contains(&real) {
         sound.duration_ms = real;
     }
     // The list may be cut at 255 chapters: the one that says more is right.

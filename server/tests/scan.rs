@@ -683,12 +683,16 @@ async fn every_format_has_its_duration() {
     wav.extend([b"data", &12_000_u32.to_le_bytes()[..], &[0x80; 12_000]].concat());
     let size = (wav.len() as u32 - 8).to_le_bytes();
     wav[4..8].copy_from_slice(&size);
+    let mut short = M4B.to_vec();
+    let duration = short.windows(4).position(|bytes| bytes == b"mvhd").unwrap() + 20;
+    short[duration..duration + 4].copy_from_slice(&200_u32.to_be_bytes());
     // The durations that ffprobe finds, or ffmpeg when it reads every sound.
     let expected = [
         ("cbr.mp3", PLAIN, 1071, "mp3"),
         ("vbr with a header.mp3", VBR, 3624, "mp3"),
         ("vbr without.mp3", &VBR[next..], 3657, "mp3"),
         ("chapters.m4b", M4B, 2000, "aac"),
+        ("short header.m4b", &short, 2090, "aac"),
         ("silence.flac", FLAC, 1000, "flac"),
         ("silence.opus", OPUS, 1000, "opus"),
         ("silence.wav", &wav, 1500, "pcm"),
@@ -697,7 +701,7 @@ async fn every_format_has_its_duration() {
         home.add(name, content);
     }
     let outcome = home.scan().await;
-    assert_eq!((counts(&outcome)[0], problems(&home, &outcome)), (7, vec![]));
+    assert_eq!((counts(&outcome)[0], problems(&home, &outcome)), (8, vec![]));
     for (name, _, duration, codec) in expected {
         let book = home.book(home.id(name).await).await;
         let found = book["duration_ms"].as_i64().unwrap();
@@ -1232,6 +1236,33 @@ async fn a_crafted_file_does_not_take_the_memory() {
     );
     let tag = home.book(home.id("Tag").await).await;
     assert_eq!((&tag["title"], &tag["cover"]), (&json!("Un titre"), &json!(0)));
+}
+
+#[tokio::test]
+async fn only_an_administrator_touches_the_libraries() {
+    let home = Home::new().await;
+    home.add("Le Phare/1.m4b", M4B);
+    home.scan().await;
+    let (library, item) = (home.library, home.id("Le Phare").await);
+    let (library, item) = (format!("/libraries/{library}"), format!("/items/{item}"));
+    for (method, uri) in [
+        (Method::POST, "/libraries".to_owned()),
+        (Method::GET, library.clone()),
+        (Method::PATCH, library.clone()),
+        (Method::DELETE, library.clone()),
+        (Method::GET, format!("{library}/scan")),
+        (Method::POST, format!("{library}/scan")),
+        (Method::GET, "/folders?path=/".to_owned()),
+        (Method::POST, format!("{item}/scan")),
+        (Method::PUT, format!("{item}/cover")),
+        (Method::DELETE, format!("{item}/cover")),
+    ] {
+        let uri = format!("/api/v1{uri}");
+        let answer = home.server.send(method.clone(), &uri, &[], None).await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+    let cover = home.server.send(Method::GET, &format!("/api/v1{item}/cover"), &[], None).await;
+    assert_eq!(cover.status, StatusCode::OK);
 }
 
 #[tokio::test]
