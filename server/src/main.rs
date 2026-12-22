@@ -123,10 +123,12 @@ async fn run(config: Config) -> Outcome {
     if !jobs.as_ref().is_ok_and(|halt| halt.ended) {
         tracing::warn!("leaving a job that does not stop: it goes back to the queue");
     }
-    let closed = timeout(LAST_WRITES, app.db.close()).await;
+    if timeout(LAST_WRITES, app.db.close()).await.is_err() {
+        // Not an error: each write is done whole or not at all.
+        tracing::warn!("leaving a write that takes long: the next start undoes it");
+    }
     // Never given back: the runner would look for work in a closed database.
     std::mem::forget(jobs);
-    closed.map_err(|_| "the database did not finish its last writes in time")?;
     Ok(())
 }
 
