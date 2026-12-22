@@ -69,6 +69,16 @@ impl Book {
         })
     }
 
+    /// The one that must be read to find this book again.
+    pub fn folder(&self) -> &str {
+        match &self.sounds[..] {
+            [only] if only.path == self.path => {
+                self.path.rsplit_once('/').map_or("", |(folder, _)| folder)
+            }
+            _ => &self.path,
+        }
+    }
+
     fn files(&self) -> impl Iterator<Item = &File> {
         self.sounds.iter().chain(&self.json).chain(&self.picture)
     }
@@ -220,7 +230,7 @@ impl Walk {
                 continue;
             }
             let path = if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") };
-            let Some(is_folder) = self.is_folder(&entry, name, &path) else { continue };
+            let Some(is_folder) = self.is_folder(&entry, name, &path)? else { continue };
             if is_folder {
                 match names::disc(name).filter(|_| !folder.is_empty()) {
                     Some(number) => self.read(&path, disc.or(Some(number)), book, best)?,
@@ -269,15 +279,26 @@ impl Walk {
         Ok(())
     }
 
-    /// `None` for what must be left alone.
-    fn is_folder(&mut self, entry: &DirEntry, name: &str, path: &str) -> Option<bool> {
-        let kind = entry.file_type().ok()?;
+    /// `None` for what must be left alone. An error is about the whole folder:
+    /// nobody knows what it holds.
+    fn is_folder(&mut self, entry: &DirEntry, name: &str, path: &str) -> io::Result<Option<bool>> {
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            // It left a moment ago.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
         if !kind.is_symlink() {
-            return (!kind.is_dir() || !self.is_ours(entry, name)).then(|| kind.is_dir());
+            let is_book = !kind.is_dir() || !self.is_ours(entry, name);
+            return Ok(is_book.then(|| kind.is_dir()));
         }
-        let Ok(target) = fs::canonicalize(entry.path()) else {
-            self.problem(path, Reason::BrokenLink);
-            return None;
+        let target = match fs::canonicalize(entry.path()) {
+            Ok(target) => target,
+            Err(error) if is_broken(&error) => {
+                self.problem(path, Reason::BrokenLink);
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
         };
         let is_folder = target.is_dir();
         let Ok(inside) = target.strip_prefix(&self.real) else {
@@ -285,17 +306,17 @@ impl Walk {
             if is_folder || is_wanted(name) {
                 self.problem(path, Reason::LinkOutside);
             }
-            return None;
+            return Ok(None);
         };
         let is_ours = target.starts_with(&self.data_dir);
         if !is_folder {
-            return (!is_ours).then_some(false);
+            return Ok((!is_ours).then_some(false));
         }
         // What is in the library is found without the link, unless it is in a
         // folder that nobody looks into. Once: links may go round in circles.
         let is_hidden = inside.iter().any(|name| is_ignored(&name.to_string_lossy()));
         let is_known = self.followed.iter().any(|known| target.starts_with(known));
-        (is_hidden && !is_known && !is_ours && self.followed.insert(target)).then_some(true)
+        Ok((is_hidden && !is_known && !is_ours && self.followed.insert(target)).then_some(true))
     }
 
     /// The covers and the backups of the server are not books.
@@ -310,6 +331,19 @@ impl Walk {
             self.problems.push(Problem::new(&self.root, path, reason));
         }
     }
+}
+
+/// Whether a link leads nowhere, whoever asks and whenever. The other errors
+/// come from the disk.
+fn is_broken(error: &io::Error) -> bool {
+    let circle = if cfg!(target_os = "linux") { 40 } else { 62 };
+    let kinds = [
+        io::ErrorKind::NotFound,
+        io::ErrorKind::NotADirectory,
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::InvalidFilename,
+    ];
+    kinds.contains(&error.kind()) || error.raw_os_error() == Some(circle)
 }
 
 /// `false` when a disk is not mounted there.
@@ -359,5 +393,29 @@ fn modified_at(metadata: &Metadata) -> i64 {
     match date.duration_since(UNIX_EPOCH) {
         Ok(elapsed) => elapsed.as_millis() as i64,
         Err(before) => -(before.duration().as_millis() as i64),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn a_disk_that_fails_is_no_broken_link() {
+        let home = tempfile::tempdir().unwrap();
+        let at = |name: &str| home.path().join(name);
+        fs::write(at("file"), "").unwrap();
+        for to in ["nowhere", "file/inside", "link", &"a".repeat(300)] {
+            symlink(at(to), at("link")).unwrap();
+            assert!(is_broken(&fs::canonicalize(at("link")).unwrap_err()), "{to}");
+            fs::remove_file(at("link")).unwrap();
+        }
+        // What a share answers when its server is away.
+        for number in [5, 70, 116] {
+            assert!(!is_broken(&io::Error::from_raw_os_error(number)), "{number}");
+        }
     }
 }
