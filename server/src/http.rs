@@ -9,7 +9,9 @@ use axum::{
     routing::{any, get},
 };
 
-use crate::{Error, Result, accounts, app::App, backup, browse, db::Db, jobs, listen, scan, web};
+use crate::{
+    Error, Result, accounts, app::App, backup, browse, db::Db, import, jobs, listen, scan, web,
+};
 
 /// `hosts` are the domain names that the server is reached by, if any.
 pub fn router(app: App, hosts: Vec<String>) -> Router {
@@ -35,6 +37,7 @@ fn api(app: &App) -> Router<App> {
         .merge(accounts::admin_routes())
         .merge(backup::admin_routes())
         .merge(browse::admin_routes())
+        .merge(import::admin_routes())
         .merge(jobs::admin_routes())
         .merge(scan::admin_routes())
         .route_layer(middleware::from_fn(accounts::require_admin));
