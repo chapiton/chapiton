@@ -121,9 +121,11 @@ async fn run(config: Config) -> Outcome {
         tracing::warn!("closing the connections that are still open");
     }
     if !jobs.as_ref().is_ok_and(|halt| halt.ended) {
-        tracing::warn!("leaving a job that does not stop: it is back in the queue");
+        tracing::warn!("leaving a job that does not stop: it goes back to the queue");
     }
     let closed = timeout(LAST_WRITES, app.db.close()).await;
+    // Never given back: the runner would look for work in a closed database.
+    std::mem::forget(jobs);
     closed.map_err(|_| "the database did not finish its last writes in time")?;
     Ok(())
 }

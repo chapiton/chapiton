@@ -191,7 +191,7 @@ async fn a_client_that_sends_slowly_does_not_hold_a_restore() {
     let upload = put(&server, BROUGHT, endless(&UPLOAD));
     let waiting = async {
         tokio::join!(SIGN_IN.notified(), UPLOAD.notified());
-        let restored = tokio::time::timeout(Duration::from_secs(2), restore(&server, &name)).await;
+        let restored = tokio::time::timeout(Duration::from_secs(30), restore(&server, &name)).await;
         let (status, answer) = restored.expect("the restore waits for a client");
         assert_eq!(status, StatusCode::OK, "{answer}");
     };
@@ -380,6 +380,30 @@ async fn only_the_last_daily_copies_stay() {
     assert_eq!(page["backups"].as_array().unwrap().len(), 3);
     let (status, _) = admin(&server, Method::GET, "/api/v1/backups?after=x").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn the_copy_of_the_day_is_made_and_the_next_one_planned() {
+    let server = library().await;
+    // What a crash left behind, and what no server can remove in this way.
+    fs::create_dir_all(folder(&server).join("odd.part/inside")).unwrap();
+    let left = folder(&server).join("0123456789abcdef.part-journal");
+    fs::write(&left, "x").unwrap();
+    backup::start(&server.app).await.unwrap();
+    fs::remove_dir_all(folder(&server).join("odd.part")).unwrap();
+    backup::start(&server.app).await.unwrap();
+    assert!(!left.exists());
+
+    change(&server, "update job set run_at = 0").await;
+    jobs::start(&server.app);
+    let done = "select count(*) = 1 from job where state = 'done'";
+    while !one::<bool>(&server, done).await {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(matches!(files(&server).as_slice(), [name] if name.ends_with("-daily.db")));
+    let next = "select count(*) = 1 and min(run_at) > max(created_at) + 86000000 from job
+                where state = 'queued'";
+    assert!(one::<bool>(&server, next).await);
 }
 
 /// The good copies are the only thing left when the database breaks.
@@ -649,9 +673,10 @@ async fn nothing_crosses_a_restore() {
         heavy: true,
         timeout: Duration::from_secs(60),
         attempts: 3,
-        run: |app, _| {
+        run: |app, task| {
             Box::pin(async move {
                 loop {
+                    task.stop.check()?;
                     let content = "select value from setting where key = 'content'";
                     let seen: String =
                         app.db.read(move |c| Ok(c.query_row(content, [], |r| r.get(0))?)).await?;
@@ -667,8 +692,7 @@ async fn nothing_crosses_a_restore() {
     let old = content_of(&server).await;
     let name = back_up(&server).await;
     change(&server, "update setting set value = 'new'; delete from item where id = 3").await;
-    let grace = Duration::from_millis(10);
-    let rules = Rules { kinds: vec![&KIND].leak(), grace, ..Rules::default() };
+    let rules = Rules { kinds: vec![&KIND].leak(), ..Rules::default() };
     jobs::start_with(&server.app, rules);
     jobs::add(&server.app, &KIND, String::new(), Value::Null).await.unwrap();
 

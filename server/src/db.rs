@@ -12,7 +12,7 @@ use std::{
 };
 
 use rusqlite::{
-    Connection, OpenFlags, Transaction,
+    Connection, OpenFlags, Transaction, TransactionBehavior,
     backup::{Backup, StepResult},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -192,7 +192,9 @@ fn in_transaction<T>(
     connection: &mut Connection,
     work: impl FnOnce(&Transaction) -> Result<T>,
 ) -> Result<T> {
-    let transaction = connection.transaction()?;
+    // Takes its turn at once. One that reads first and only then asks to write
+    // fails, instead of waiting, if anything else holds the file at that moment.
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let value = work(&transaction)?;
     transaction.commit()?;
     Ok(value)

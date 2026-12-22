@@ -65,12 +65,32 @@ library, and that a small home machine does not notice.
 - The positions of the books have room between them. Adding or moving a book writes one of them. The whole list is
   numbered again only after about twenty moves to the same place.
 
+## Background jobs
+
+- The queue is in the database and survives a restart. One heavy job (ffmpeg, hashing, copies) and two light ones at
+  once, for the whole server. The oldest that is due comes first. Nothing looks at the queue without a reason.
+- Every job has a time limit and a number of tries. A server that stops gives the try back. A server that crashes does
+  not, so that a job that crashes it is given up in the end. A job may run twice: it must accept what it left behind.
+- Give a clone of `Stop` to every thread that a job starts. A thread cannot be killed: a heavy one that never ends keeps
+  the only heavy place, the log says so, and the light jobs go on.
+- Work that comes back adds its next run when it starts, and its module makes sure at the start that one waits.
+- Everything that the server waits for when it stops ends in less than 10 seconds, after which Docker kills it.
+
+## Backups
+
+- One copy each day in `backups/`, made with `vacuum into` while the server works, checked before an older one is
+  deleted. It has no session. The pictures are not in it.
+- A file that comes from elsewhere is never used as it is: only its rows are written in new tables. This also brings it
+  to the version of the server.
+- A restore is one transaction of the writer. Before it, the requests that run are dropped, as if their clients had
+  left, and the jobs go back to the queue. So **only a request or a job may write in the database**: a task that a
+  module starts by itself could write what it learnt from the old content in the new one. Adding a job from there is
+  fine.
+
 ## Rules for what comes next
 
 - **Scan.** Compare path, size and date first. Open a file only if one of them changed. Inodes may help to recognise a
   renamed file, but they are not stable on network shares and never decide alone.
-- **Background jobs.** The queue is in the database and survives a restart. Every job has a time limit and a number of
-  tries. One limit for the whole server covers the heavy ones (ffmpeg, hashing, copies).
 - **Audio files.** Write a new file next to the old one, check it (duration, chapters), then replace the old one by a
   rename. Do not start ffmpeg to change a tag.
 - **Requests and library share the database.** Whether a book is already there is one query, made before any search.

@@ -348,7 +348,8 @@ async fn the_runner_always_gives_way() {
     start(&server, &[&KIND]);
     for turn in 0..200 {
         let halt = tokio::time::timeout(Duration::from_secs(2), server.app.jobs.halt()).await;
-        assert!(halt.unwrap_or_else(|_| panic!("the runner did not stop, turn {turn}")).ended);
+        let halt = halt.unwrap_or_else(|_| panic!("the runner did not stop, turn {turn}"));
+        assert!(halt.ended);
         assert_eq!(
             one::<i64>(&server, "select count(*) from job where state = 'running'").await,
             0
@@ -560,6 +561,23 @@ async fn lists_of_jobs_have_pages_and_walk_an_index() {
     }
 }
 
+/// `reset-password` writes while the server runs.
+#[tokio::test]
+async fn a_write_that_reads_first_does_not_fail_because_of_another_program() {
+    let server = Server::start().await;
+    let path = server.dir.path().join("test.db");
+    let insert = "insert into library (name, created_at) values ('', 0)";
+    let written = server.app.db.write(move |t| {
+        let _: i64 = t.query_row("select count(*) from library", [], |row| row.get(0))?;
+        let other = Connection::open(&path)?;
+        other.busy_timeout(Duration::ZERO)?;
+        let refused = other.execute(insert, []).is_err();
+        t.execute(insert, [])?;
+        Ok(refused)
+    });
+    assert!(written.await.unwrap());
+}
+
 /// Work on a blocking thread may hold the database for ever.
 #[tokio::test]
 async fn the_database_closes_whatever_still_holds_it() {
@@ -598,11 +616,11 @@ fn the_real_server_stops_at_once_and_cleanly() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut log = server.stdout.take().unwrap();
+    let mut output = server.stdout.take().unwrap();
     let mut text = String::new();
     while !text.contains("enter this code") {
         let mut part = [0; 1024];
-        let size = log.read(&mut part).unwrap();
+        let size = output.read(&mut part).unwrap();
         assert_ne!(size, 0, "{text}");
         text.push_str(&String::from_utf8_lossy(&part[..size]));
     }
@@ -617,6 +635,8 @@ fn the_real_server_stops_at_once_and_cleanly() {
     assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
     assert_eq!(server.wait().unwrap().code(), Some(0));
     assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+    output.read_to_string(&mut text).unwrap();
+    assert!(!text.contains("WARN") && !text.contains("ERROR"), "{text}");
     let path = dir.path().join("chapiton.db");
     let log = std::fs::metadata(dir.path().join("chapiton.db-wal"));
     assert_eq!(log.map_or(0, |log| log.len()), 0);
