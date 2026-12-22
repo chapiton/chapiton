@@ -29,6 +29,19 @@ library, and that a small home machine does not notice.
 - The page gets a cookie that no script can read. The apps get a token. The database only has its hash.
 - Hashing a password takes 7 MiB, so one at a time.
 
+## Positions
+
+- **The newest wins, by the time when the person was there**, not by the time when the report arrives.
+- **Only what was heard moves a position.** A player that has just loaded, or that closes, says 0. A tap on a chapter
+  counts once something was heard there.
+- Positions are stored as they came, and limited to the duration when they are read. A scan that loses a file for a day
+  moves nobody. A scan must update the row of a book, never replace it: the positions go with the row.
+- `listening` has one row for each sitting. After a jump there is a new row, so the place before a wrong tap is still
+  there. Code that writes a position without a report (an import) must also write a sitting, or that place can be lost.
+- A device keeps its reports until the server answers 200, then forgets them. Sending them again changes nothing. It
+  says `sent_at`, its own time, so that the server notices a wrong clock.
+- A player reports every 10 to 30 seconds, when it stops, and just before a jump.
+
 ## One place for each thing
 
 - `metadata.rs` is the only code that writes what a book is. The lists, series, people and search follow from it. What a

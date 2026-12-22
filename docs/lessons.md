@@ -13,7 +13,7 @@ when a test would fail if the problem came back.
 | Scan of several hours on a network share ([ABS #2509](https://github.com/advplyr/audiobookshelf/issues/2509)) | Path, size and date before opening a file | to do |
 | Crash when the system has no file watcher left ([ABS #3258](https://github.com/advplyr/audiobookshelf/issues/3258)) | Fall back to a regular scan and say so | to do |
 | A stuck download blocks the queue for ever ([ABS #4116](https://github.com/advplyr/audiobookshelf/issues/4116)) | Time limit and number of tries on every job | to do |
-| Two progress entries for one book ([ABS #3845](https://github.com/advplyr/audiobookshelf/issues/3845)) | A unique key on user and book | to do |
+| Two progress entries for one book ([ABS #3845](https://github.com/advplyr/audiobookshelf/issues/3845)) | A unique key on user and book | **done** |
 | The same series created several times ([ABS #2106](https://github.com/advplyr/audiobookshelf/issues/2106)) | A unique key on the normalised name | to do |
 | Files damaged by writing their tags ([ABS #1085](https://github.com/advplyr/audiobookshelf/issues/1085), [RMAB #511](https://github.com/kikootwo/ReadMeABook/issues/511)) | New file, check, rename | to do |
 | 22 ffmpeg merges at once instead of 2 ([RMAB #629](https://github.com/kikootwo/ReadMeABook/issues/629)) | One limit for the whole server | to do |
