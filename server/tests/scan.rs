@@ -631,8 +631,9 @@ async fn new_files_that_are_refused_replace_nothing() {
     let id = home.id("Lecture").await;
     let before = home.book(id).await;
     fs::remove_file(home.root.join("Lecture/1.wav")).unwrap();
-    home.add("Lecture/a.wav", wav(3000, &[("TALB", "La Mer")]));
-    home.add("Lecture/b.wav", wav(3000, &[("TALB", "La Mer")]));
+    for name in ["a", "b", "c"] {
+        home.add(&format!("Lecture/{name}.wav"), wav(4000, &[("TALB", "La Mer")]));
+    }
     settle(&home.root);
     let file = home.root.join("Lecture/b.wav");
     if !refuse(&file) {
@@ -1279,7 +1280,8 @@ async fn chapters_of_the_file_beside_a_book_leave_with_it() {
 async fn a_refused_file_gives_its_name_and_its_chapters_later() {
     let home = Home::new().await;
     home.add("x/1.m4b", M4B);
-    home.add("x/2.mp3", mp3(&[("TIT2", "Fin")]));
+    home.add("x/2.mp3", mp3(&[("TIT2", "Milieu")]));
+    home.add("x/3.m4b", M4B);
     home.scan().await;
     let id = home.id("x").await;
     let own = home.book(id).await;
@@ -1287,17 +1289,18 @@ async fn a_refused_file_gives_its_name_and_its_chapters_later() {
     home.add("x/metadata.json", json!({ "chapters": chapters }).to_string());
     home.scan().await;
     fs::remove_file(home.root.join("x/metadata.json")).unwrap();
-    home.add("x/2.mp3", mp3(&[("TALB", "Un autre livre"), ("TIT2", "Fin")]));
+    home.add("x/2.mp3", mp3(&[("TALB", "Un autre livre"), ("TIT2", "Milieu")]));
     settle(&home.root);
-    let file = home.root.join("x/1.m4b");
-    if !refuse(&file) {
+    let files = ["x/1.m4b", "x/3.m4b"].map(|name| home.root.join(name));
+    if !files.iter().all(|file| refuse(file)) {
         return;
     }
     let outcome = home.scan_now().await;
-    assert_eq!(problems(&home, &outcome), pairs(&[("x/1.m4b", "file_unreadable")]));
+    let refused = pairs(&[("x/1.m4b", "file_unreadable"), ("x/3.m4b", "file_unreadable")]);
+    assert_eq!(problems(&home, &outcome), refused);
     let book = home.book(id).await;
     assert_eq!((&book["title"], book["chapters"].as_array().unwrap().len()), (&own["title"], 2));
-    allow(&file);
+    files.iter().for_each(|file| allow(file));
     home.scan_now().await;
     let book = home.book(id).await;
     assert_eq!((&book["title"], &book["chapters"]), (&own["title"], &own["chapters"]));
@@ -1343,6 +1346,17 @@ async fn a_metadata_json_that_is_refused_takes_nothing_away() {
     home.scan_now().await;
     let book = home.book(id).await;
     assert_eq!((&book["title"], &book["chapters"]), (&before["title"], &before["chapters"]));
+
+    // Nothing is known of a new book: its tags are better than no name.
+    home.add("y/1.mp3", mp3(&[("TALB", "La Mer")]));
+    home.add("y/metadata.json", json!({ "title": "Le Puits" }).to_string());
+    settle(&home.root);
+    refuse(&home.root.join("y/metadata.json"));
+    home.scan_now().await;
+    assert_eq!(home.book(home.id("y").await).await["title"], "La Mer");
+    allow(&home.root.join("y/metadata.json"));
+    home.scan_now().await;
+    assert_eq!(home.book(home.id("y").await).await["title"], "Le Puits");
 }
 
 #[tokio::test]
