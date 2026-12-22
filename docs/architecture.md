@@ -105,8 +105,9 @@ library, and that a small home machine does not notice.
   left, and the jobs go back to the queue. So **only a request or a job may write in the database**: a task that a
   module starts by itself could write what it learnt from the old content in the new one. Adding a job from there is
   fine.
-- A restore that fails, for example on a full disk, changes nothing and adds no copy. `Error::DiskFull` says it in plain
-  words everywhere, with the status 507.
+- A restore that fails, for example on a full disk, changes nothing and adds no copy. One case differs: `chapiton
+  restore` moves a damaged database aside, and an error after that says where it is. `Error::DiskFull` says that the
+  disk is full in plain words everywhere, with the status 507.
 
 ## Moving in from Audiobookshelf
 

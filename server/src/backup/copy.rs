@@ -320,7 +320,8 @@ pub fn prepare(backup: &Path, folder: &Path) -> Result<Part> {
 /// Restores a file while the server is stopped, even if there is no database
 /// any more. Returns where the content from before is, if there was some.
 ///
-/// If it fails, nothing has changed.
+/// If it fails, the content from before is still in place, or the error says
+/// where it is.
 pub fn restore_file(database: &Path, file: &Path) -> Result<Option<PathBuf>> {
     let data_dir = database.parent().filter(|path| !path.as_os_str().is_empty());
     let data_dir = data_dir.unwrap_or(Path::new("."));
@@ -335,17 +336,32 @@ pub fn restore_file(database: &Path, file: &Path) -> Result<Option<PathBuf>> {
     // Written beside the database, because the backups may be on another disk.
     let new = Part::new(data_dir)?;
     fs::copy(ready.path(), new.path())?;
-    let before = set_aside(database)?;
-    new.keep(database)?;
-    Ok(before)
+    // The disk may be full, and says so now: nothing has moved yet.
+    File::open(new.path())?.sync_all()?;
+    let before = name_aside(database);
+    let moved = set_aside(database, &before).and_then(|()| new.keep(database));
+    match (moved, before.exists()) {
+        (Ok(()), exists) => Ok(exists.then_some(before)),
+        (Err(error), false) => Err(error),
+        (Err(error), true) => {
+            let place = before.display();
+            let text = format!("there is no database now, the one from before is {place}: {error}");
+            Err(io::Error::other(text).into())
+        }
+    }
 }
 
 fn save_and_replace(database: &Path, backups: &Path, ready: &Path) -> Result<PathBuf> {
     let saved = save(database, backups, false, &Stop::default())?;
     let saved = backups.join(saved.to_string());
-    let replaced = db::protect(database)
-        .and_then(|()| Ok(Connection::open(database)?))
-        .and_then(|mut live| db::replace_content(&mut live, ready));
+    let replaced = db::protect(database).and_then(|()| {
+        let mut live = Connection::open(database)?;
+        // By default the log is synced once the whole change is in it. If that
+        // fails there is an error, but whoever opens the database next finds the
+        // change there and applies it, and the copy below would be gone.
+        live.pragma_update(None, "synchronous", "normal")?;
+        db::replace_content(&mut live, ready)
+    });
     if replaced.is_err() {
         // The database is as it was, and each try would add a copy of it.
         let _ = fs::remove_file(&saved);
@@ -353,20 +369,19 @@ fn save_and_replace(database: &Path, backups: &Path, ready: &Path) -> Result<Pat
     replaced.map(|()| saved)
 }
 
-/// Moves a damaged database, with its logs: they belong together, and would
-/// damage the next one. There may be only a log.
-fn set_aside(database: &Path) -> Result<Option<PathBuf>> {
+fn name_aside(database: &Path) -> PathBuf {
     let mut target = OsString::from(database);
     target.push(format!(".damaged-{}", crate::app::now_ms()));
-    let target = PathBuf::from(target);
-    for (from, to) in db::with_logs(database).iter().zip(db::with_logs(&target)) {
+    target.into()
+}
+
+/// Moves a damaged database, with its logs: they belong together, and would
+/// damage the next one. There may be only a log.
+fn set_aside(database: &Path, target: &Path) -> Result<()> {
+    for (from, to) in db::with_logs(database).iter().zip(db::with_logs(target)) {
         if from.exists() {
             fs::rename(from, to)?;
         }
     }
-    if !target.exists() {
-        return Ok(None);
-    }
-    db::protect(&target)?;
-    Ok(Some(target))
+    if target.exists() { db::protect(target) } else { Ok(()) }
 }
