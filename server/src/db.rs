@@ -207,12 +207,14 @@ pub fn replace_content(connection: &mut Connection, source: &Path) -> Result<()>
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let source = Connection::open_with_flags(source, flags)?;
     source.pragma_update(None, "cache_size", -CACHE_KIB)?;
-    if Backup::new(&source, connection)?.step(-1)? != StepResult::Done {
+    let step = Backup::new(&source, connection)?.step(-1);
+    if step.as_ref().is_ok_and(|step| *step != StepResult::Done) {
         return Err(Error::Conflict("another program uses the database"));
     }
-    // The log now holds a whole copy of the database: give the place back. Not an
-    // error if it fails, because the content is already replaced.
+    // The log now holds a whole copy of the database, or a part of it if the disk
+    // is full: give the place back. This changes nothing to what is done.
     let _ = connection.query_row("pragma wal_checkpoint(truncate)", [], |_| Ok(()));
+    step?;
     Ok(())
 }
 

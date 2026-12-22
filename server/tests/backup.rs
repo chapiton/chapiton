@@ -951,12 +951,16 @@ async fn a_restore_that_breaks_half_way_changes_nothing() {
     let before = content(&live);
     let reader = open(&path);
 
-    // Far more than what stays in memory.
+    // Far more than what stays in memory. The one who reads keeps the log there.
     live.pragma_update(None, "max_page_count", 2000).unwrap();
+    live.busy_timeout(Duration::ZERO).unwrap();
+    reader.execute_batch("begin").unwrap();
+    assert_eq!(content(&reader), before);
     let error = db::replace_content(&mut live, &source).unwrap_err();
     assert!(error.to_string().contains("full"), "{error}");
     assert!(fs::metadata(server.dir.path().join("live.db-wal")).unwrap().len() > 1_000_000);
     assert_eq!((content(&live), content(&reader)), (before.clone(), before.clone()));
+    reader.execute_batch("commit").unwrap();
     live.execute("update library set name = 'Encore'", []).unwrap();
     drop((live, reader));
     let mut live = Db::connect(&path).unwrap();
@@ -971,6 +975,34 @@ async fn a_restore_that_breaks_half_way_changes_nothing() {
     assert_eq!(content(&reader), seen);
     reader.execute_batch("commit").unwrap();
     assert_eq!(content(&reader), content_of(&server).await);
+}
+
+#[tokio::test]
+async fn a_full_disk_is_said_and_no_try_leaves_a_copy() {
+    let server = library().await;
+    let name = back_up(&server).await;
+    let sql = "update item_detail set description = hex(randomblob(1000000))";
+    fs::write(folder(&server).join(BROUGHT), forged(&server, &name, sql)).unwrap();
+    let (before, kept) = (content_of(&server).await, files(&server));
+    // SQLite gives the same error as for a disk without any place left.
+    change(&server, "pragma max_page_count = 300").await;
+    for _ in 0..2 {
+        let (status, answer) = restore(&server, BROUGHT).await;
+        let expected = (StatusCode::INSUFFICIENT_STORAGE, json!({ "error": "the disk is full" }));
+        assert_eq!((status, answer), expected);
+        assert_eq!(files(&server), kept);
+        // Nor does the log of what was tried.
+        let log = fs::metadata(server.dir.path().join("test.db-wal")).unwrap().len();
+        assert_eq!(log, 0);
+    }
+    assert_eq!(content_of(&server).await, before);
+    assert_eq!(server.get("/api/v1/me").await.0, StatusCode::OK);
+    change(&server, "pragma max_page_count = 10000").await;
+    assert_eq!(restore(&server, BROUGHT).await.0, StatusCode::OK);
+
+    // What everything else than the database says.
+    let error = Error::from(std::io::Error::from(std::io::ErrorKind::StorageFull));
+    assert_eq!(error.to_string(), "the disk is full");
 }
 
 /// It holds the same password hashes as its backups.

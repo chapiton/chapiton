@@ -420,7 +420,8 @@ async fn restore(State(app): State<App>, Address(name): Address<String>) -> Resu
 /// transaction, while no request and no job runs.
 async fn put_back(app: &App, path: PathBuf) -> Result<Restored> {
     let folder = folder(&app.data_dir);
-    let ready = blocking(move || copy::prepare(&path, &folder)).await?;
+    let place = folder.clone();
+    let ready = blocking(move || copy::prepare(&path, &place)).await?;
     // In this order: no request comes in after those that were told to leave.
     let (_requests, ()) = tokio::join!(
         biased;
@@ -433,7 +434,11 @@ async fn put_back(app: &App, path: PathBuf) -> Result<Restored> {
         return Err(Error::Conflict("a job does not stop: try again, or restart the server"));
     }
     let saved = save(app, None, Stop::default()).await?;
-    app.db.replace(ready.path().to_owned()).await?;
+    if let Err(error) = app.db.replace(ready.path().to_owned()).await {
+        // The database is as it was, and each try would add a copy of it.
+        let _ = tokio::fs::remove_file(folder.join(&saved.name)).await;
+        return Err(error);
+    }
     tracing::info!(saved_as = saved.name, "the database was restored: everybody signs in again");
     Ok(Restored { saved_as: saved.name, signed_out: true })
 }

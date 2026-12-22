@@ -174,8 +174,8 @@ pub fn rebuild(source: &Path, folder: &Path) -> Result<Part> {
 }
 
 fn is_our_disk(error: &rusqlite::Error) -> bool {
-    use ErrorCode::{CannotOpen, DiskFull, SystemIoFailure};
-    matches!(error.sqlite_error_code(), Some(CannotOpen | DiskFull | SystemIoFailure))
+    use ErrorCode::{CannotOpen, SystemIoFailure};
+    matches!(error.sqlite_error_code(), Some(CannotOpen | SystemIoFailure))
 }
 
 fn copy_rows(source: &Path, target: &Path) -> Result<()> {
@@ -321,7 +321,8 @@ pub fn prepare(backup: &Path, folder: &Path) -> Result<Part> {
 ///
 /// If it fails, nothing has changed.
 pub fn restore_file(database: &Path, file: &Path) -> Result<Option<PathBuf>> {
-    let data_dir = database.parent().filter(|path| *path != "").unwrap_or(Path::new("."));
+    let data_dir = database.parent().filter(|path| !path.as_os_str().is_empty());
+    let data_dir = data_dir.unwrap_or(Path::new("."));
     let backups = super::folder(data_dir);
     let ready = prepare(file, &backups)?;
     if database.exists() {
