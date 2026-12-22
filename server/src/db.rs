@@ -5,13 +5,16 @@
 
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     thread::JoinHandle,
     time::Duration,
 };
 
-use rusqlite::{Connection, OpenFlags, Transaction};
+use rusqlite::{
+    Connection, OpenFlags, Transaction,
+    backup::{Backup, StepResult},
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use crate::{Error, Result};
@@ -24,6 +27,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0005_listening.sql"),
     include_str!("../migrations/0006_jobs.sql"),
 ];
+/// Of the tables, as this version of the server expects them.
+pub const VERSION: u32 = MIGRATIONS.len() as u32;
 
 /// Each connection keeps its own page cache: more readers cost more memory.
 const READERS: usize = 4;
@@ -35,7 +40,9 @@ type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 #[derive(Clone)]
 pub struct Db {
     readers: Arc<Readers>,
-    writer: mpsc::Sender<Job>,
+    /// `None` ends the thread.
+    writer: mpsc::Sender<Option<Job>>,
+    path: Arc<Path>,
 }
 
 struct Readers {
@@ -61,7 +68,7 @@ impl Drop for Lease {
 
 impl Db {
     /// Opens the database, creating or upgrading it if needed. The thread ends
-    /// once every clone of the returned `Db` is dropped.
+    /// after `close`, or once every clone of the returned `Db` is dropped.
     pub fn open(path: &Path) -> Result<(Self, JoinHandle<()>)> {
         let connection = Self::connect(path)?;
 
@@ -81,7 +88,21 @@ impl Db {
             idle: Mutex::new(idle),
             permits: Arc::new(Semaphore::new(READERS)),
         });
-        Ok((Self { readers, writer }, thread))
+        Ok((Self { readers, writer, path: path.into() }, thread))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Finishes the writes that wait, then closes. Later ones are refused.
+    ///
+    /// It does not wait for the other clones to be dropped: work that blocks a
+    /// thread may hold one for ever.
+    pub async fn close(&self) {
+        // An error means that it is already closed.
+        let _ = self.writer.send(None).await;
+        self.writer.closed().await;
     }
 
     /// One connection that writes, for a command that runs beside the server.
@@ -90,8 +111,14 @@ impl Db {
         configure(&connection)?;
         connection.pragma_update(None, "journal_mode", "wal")?;
         connection.pragma_update(None, "synchronous", "normal")?;
-        migrate(&mut connection)?;
+        migrate(&mut connection, VERSION)?;
         Ok(connection)
+    }
+
+    /// Puts the content of another database in place of this one. See
+    /// `replace_content`.
+    pub async fn replace(&self, source: PathBuf) -> Result<()> {
+        self.on_writer(move |connection| replace_content(connection, &source)).await
     }
 
     pub async fn read<T, F>(&self, work: F) -> Result<T>
@@ -121,13 +148,37 @@ impl Db {
         T: Send + 'static,
         F: FnOnce(&Transaction) -> Result<T> + Send + 'static,
     {
+        self.on_writer(move |connection| in_transaction(connection, work)).await
+    }
+
+    async fn on_writer<T, F>(&self, work: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    {
         let (reply, answer) = oneshot::channel();
         let job: Job = Box::new(move |connection| {
-            let _ = reply.send(in_transaction(connection, work));
+            let _ = reply.send(work(connection));
         });
-        self.writer.send(job).await.map_err(|_| Error::Interrupted)?;
+        self.writer.send(Some(job)).await.map_err(|_| Error::Interrupted)?;
         answer.await.map_err(|_| Error::Interrupted)?
     }
+}
+
+/// Replaces everything in one transaction: all or nothing. `source` has the
+/// same version. Those who read see the old content until the end, then the new
+/// one: SQLite prepares their statements again by itself.
+pub fn replace_content(connection: &mut Connection, source: &Path) -> Result<()> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let source = Connection::open_with_flags(source, flags)?;
+    source.pragma_update(None, "cache_size", -CACHE_KIB)?;
+    if Backup::new(&source, connection)?.step(-1)? != StepResult::Done {
+        return Err(Error::Conflict("another program uses the database"));
+    }
+    // The log now holds a whole copy of the database: give the place back. Not an
+    // error if it fails, because the content is already replaced.
+    let _ = connection.query_row("pragma wal_checkpoint(truncate)", [], |_| Ok(()));
+    Ok(())
 }
 
 fn configure(connection: &Connection) -> Result<()> {
@@ -147,22 +198,28 @@ fn in_transaction<T>(
     Ok(value)
 }
 
-fn run_writer(mut connection: Connection, mut jobs: mpsc::Receiver<Job>) {
-    while let Some(job) = jobs.blocking_recv() {
+fn run_writer(mut connection: Connection, mut jobs: mpsc::Receiver<Option<Job>>) {
+    while let Some(Some(job)) = jobs.blocking_recv() {
         // A panic rolls its transaction back and must not stop the later writes.
         if catch_unwind(AssertUnwindSafe(|| job(&mut connection))).is_err() {
             tracing::error!("a write panicked and was rolled back");
         }
     }
+    // SQLite empties the log into the file when the last connection closes, but
+    // a reader may still be open. It must not make this one wait.
+    let _ = connection.busy_timeout(Duration::ZERO);
+    let _ = connection.query_row("pragma wal_checkpoint(truncate)", [], |_| Ok(()));
+    // Before `jobs`, whose end tells that the database is closed.
+    drop(connection);
 }
 
-fn migrate(connection: &mut Connection) -> Result<()> {
+/// Brings the tables to this version, which is `VERSION` except to compare.
+pub fn migrate(connection: &mut Connection, to: u32) -> Result<()> {
     let found: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let known = MIGRATIONS.len() as u32;
-    if found > known {
-        return Err(Error::NewerDatabase { found, known });
+    if found > to {
+        return Err(Error::NewerDatabase { found, known: to });
     }
-    for (version, sql) in (1..=known).zip(MIGRATIONS).skip(found as usize) {
+    for (version, sql) in (1..=to).zip(MIGRATIONS).skip(found as usize) {
         in_transaction(connection, |transaction| {
             transaction.execute_batch(sql)?;
             transaction.pragma_update(None, "user_version", version)?;

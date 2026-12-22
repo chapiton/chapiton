@@ -1,15 +1,28 @@
 use std::{
+    ffi::OsString,
+    fs::{File, TryLockError},
     io::{IsTerminal, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
+    path::Path,
     process::ExitCode,
     time::Duration,
 };
 
-use chapiton::{accounts, app::App, config::Config, db::Db, http};
-use tokio::signal::unix::{SignalKind, signal};
+use chapiton::{accounts, app::App, backup, config::Config, db::Db, http, jobs};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    time::timeout,
+};
 use tracing_subscriber::EnvFilter;
 
 type Outcome = Result<(), Box<dyn std::error::Error>>;
+
+const DATABASE: &str = "chapiton.db";
+/// Docker kills a container 10 seconds after it asked it to stop. All that the
+/// server waits for, one after the other, stays below.
+const CONNECTIONS: Duration = Duration::from_secs(5);
+const LAST_WRITES: Duration = Duration::from_secs(3);
+const THREADS: Duration = Duration::from_secs(1);
 
 fn main() -> ExitCode {
     limit_allocator();
@@ -21,7 +34,10 @@ fn main() -> ExitCode {
             Ok(())
         }
         Some("reset-password") => reset_password(std::env::args().nth(2)),
-        Some(_) => Err("usage: chapiton [healthcheck | reset-password NAME | --version]".into()),
+        Some("restore") => restore(std::env::args_os().nth(2)),
+        Some(_) => Err("usage: chapiton [healthcheck | reset-password NAME | restore FILE | \
+                        --version]"
+            .into()),
     };
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
@@ -39,7 +55,7 @@ fn serve() -> Outcome {
         .with_ansi(std::io::stdout().is_terminal())
         .init();
     let config = Config::from_env()?;
-    std::fs::create_dir_all(&config.data_dir)?;
+    let _lock = lock(&config.data_dir)?;
 
     // Two threads are enough to move bytes around; the work that blocks
     // (database, files) runs on the second pool, which shrinks when idle.
@@ -48,50 +64,72 @@ fn serve() -> Outcome {
         .max_blocking_threads(16)
         .enable_all()
         .build()?;
-    let writer = runtime.block_on(run(config))?;
-    // Drops the last database handles, then lets the queued writes finish.
-    runtime.shutdown_timeout(Duration::from_secs(5));
-    writer.join().map_err(|_| "the database thread panicked")?;
-    Ok(())
+    let outcome = runtime.block_on(run(config));
+    // Work that blocks a thread cannot be stopped, only left there: it writes
+    // its files under another name until they are whole.
+    runtime.shutdown_timeout(THREADS);
+    outcome
 }
 
-async fn run(config: Config) -> Result<std::thread::JoinHandle<()>, Box<dyn std::error::Error>> {
-    let (db, writer) = Db::open(&config.data_dir.join("chapiton.db"))?;
+/// Two servers in one folder would do every job twice. The system takes the lock
+/// back when the process ends, however it ends.
+fn lock(data_dir: &Path) -> Result<File, Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = data_dir.join("chapiton.lock");
+    let file = File::options().write(true).create(true).truncate(false).open(path)?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            return Err(format!("a server uses {}: stop it first", data_dir.display()).into());
+        }
+        Err(TryLockError::Error(error)) => {
+            tracing::warn!(%error, "this disk has no locks: never start two servers on it");
+        }
+    }
+    Ok(file)
+}
+
+async fn run(config: Config) -> Outcome {
+    let (db, _) = Db::open(&config.data_dir.join(DATABASE))?;
     let app = App::new(db, &config.data_dir);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(address = %listener.local_addr()?, "listening");
     if let Some(code) = accounts::prepare_setup(&app).await? {
         tracing::info!("no account yet: open the page and enter this code: {code}");
     }
-
-    let (stopping, stopped) = tokio::sync::oneshot::channel();
     let mut terminate = signal(SignalKind::terminate())?;
-    let server =
-        axum::serve(listener, http::router(app, config.hosts)).with_graceful_shutdown(async move {
-            tokio::select! {
-                _ = terminate.recv() => {}
-                _ = tokio::signal::ctrl_c() => {}
-            }
-            tracing::info!("stopping");
-            let _ = stopping.send(());
-        });
-    // A client that keeps its connection open must not hold the shutdown.
-    let deadline = async {
-        if stopped.await.is_ok() {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        }
-    };
+    backup::start(&app).await?;
+    jobs::start(&app);
+
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, http::router(app.clone(), config.hosts))
+        .with_graceful_shutdown(async { _ = stopped.await });
+    let server = tokio::spawn(server.into_future());
     tokio::select! {
-        result = server => result?,
-        () = deadline => tracing::warn!("closing the connections that are still open"),
+        _ = terminate.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
     }
-    Ok(writer)
+    tracing::info!("stopping");
+    let _ = stop.send(());
+
+    // A client that keeps its connection open, or a job that does not stop,
+    // must not hold the server.
+    let (jobs, server) = tokio::join!(app.jobs.halt(), timeout(CONNECTIONS, server));
+    if server.is_err() {
+        tracing::warn!("closing the connections that are still open");
+    }
+    if !jobs.ended {
+        tracing::warn!("leaving a job that does not stop: it is back in the queue");
+    }
+    let closed = timeout(LAST_WRITES, app.db.close()).await;
+    closed.map_err(|_| "the database did not finish its last writes in time")?;
+    Ok(())
 }
 
 /// For an administrator who lost their password. The server may be running.
 fn reset_password(name: Option<String>) -> Outcome {
     let name = name.ok_or("usage: chapiton reset-password NAME")?;
-    let path = Config::from_env()?.data_dir.join("chapiton.db");
+    let path = Config::from_env()?.data_dir.join(DATABASE);
     if !path.exists() {
         return Err(format!("there is no database at {}", path.display()).into());
     }
@@ -99,6 +137,20 @@ fn reset_password(name: Option<String>) -> Outcome {
     let password = accounts::reset_password(&mut connection, &name)
         .map_err(|error| format!("{name}: {error}"))?;
     println!("New password of {name}: {password}");
+    Ok(())
+}
+
+/// For a server that lost its database, or that cannot start with it.
+fn restore(file: Option<OsString>) -> Outcome {
+    let file = file.ok_or("usage: chapiton restore FILE")?;
+    let data_dir = Config::from_env()?.data_dir;
+    let _lock = lock(&data_dir)?;
+    let before = backup::restore_file(&data_dir.join(DATABASE), Path::new(&file))
+        .map_err(|error| format!("{}: {error}", file.display()))?;
+    println!("Restored. Every device has to sign in again.");
+    if let Some(before) = before {
+        println!("What was there before is in {}", before.display());
+    }
     Ok(())
 }
 

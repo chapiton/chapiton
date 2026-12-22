@@ -39,9 +39,9 @@ pub fn router(app: App, hosts: Vec<String>) -> Router {
 /// A new address is closed by default: it goes in the routes of its module, and
 /// those need an account.
 fn api(app: &App) -> Router<App> {
+    let user = || middleware::from_fn_with_state(app.clone(), accounts::require_user);
     let admin = Router::new()
         .merge(accounts::admin_routes())
-        .merge(backup::admin_routes())
         .merge(browse::admin_routes())
         .merge(jobs::admin_routes())
         .merge(scan::admin_routes())
@@ -54,8 +54,15 @@ fn api(app: &App) -> Router<App> {
         .merge(listen::routes())
         .merge(scan::routes())
         .merge(admin)
-        .route_layer(middleware::from_fn_with_state(app.clone(), accounts::require_user))
+        .route_layer(user())
         .merge(accounts::public_routes())
+        .route_layer(middleware::from_fn_with_state(app.clone(), backup::enter))
+        // Restoring waits for all the requests above, so it cannot be one.
+        .merge(
+            backup::admin_routes()
+                .route_layer(middleware::from_fn(accounts::require_admin))
+                .route_layer(user()),
+        )
 }
 
 /// Refuses the domain names that nobody declared.

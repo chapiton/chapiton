@@ -8,7 +8,7 @@ use std::{
 
 use axum::extract::FromRef;
 
-use crate::{accounts::Gate, db::Db, jobs::Jobs};
+use crate::{accounts::Gate, backup::Turns, db::Db, jobs::Jobs};
 
 /// Cheap to clone.
 #[derive(Clone)]
@@ -18,11 +18,18 @@ pub struct App {
     pub data_dir: Arc<Path>,
     pub jobs: Jobs,
     pub(crate) gate: Arc<Gate>,
+    pub(crate) backups: Arc<Turns>,
 }
 
 impl App {
     pub fn new(db: Db, data_dir: &Path) -> Self {
-        Self { db, data_dir: data_dir.into(), jobs: Jobs::default(), gate: Arc::default() }
+        Self {
+            db,
+            data_dir: data_dir.into(),
+            jobs: Jobs::default(),
+            gate: Arc::default(),
+            backups: Arc::default(),
+        }
     }
 }
 
