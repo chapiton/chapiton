@@ -282,7 +282,7 @@ fn plain(html: &str) -> String {
 /// What a tag leaves in the text.
 fn tag(inside: &str) -> &'static str {
     let name = inside.trim_start_matches('/').split(|c: char| !c.is_ascii_alphanumeric()).next();
-    let ends_a_line = ["br", "p", "div", "li", "ul", "ol", "h1", "h2", "h3"];
+    let ends_a_line = ["br", "p", "div", "li", "ul", "ol", "h1", "h2", "h3", "h4"];
     let name = name.unwrap_or_default().to_ascii_lowercase();
     if ends_a_line.contains(&name.as_str()) { "\n" } else { "" }
 }
@@ -363,7 +363,8 @@ async fn look(
     let query = [
         ("keywords", query),
         ("num_results", &BOOKS_IN_A_PAGE.to_string()),
-        ("page", &page.to_string()),
+        // Their first page is number 0.
+        ("page", &(page - 1).to_string()),
         ("products_sort_by", "Relevance"),
     ];
     let found: Found = get(app, region, "", &query).await?;
@@ -486,7 +487,7 @@ mod tests {
             ("", ""),
             ("One &amp; two", "One & two"),
             ("<p>A <b>great</b> book.</p><p>Read it&nbsp;!</p>", "A great book.\nRead it !"),
-            ("One<br/>two<BR>three", "One\ntwo\nthree"),
+            ("<h4>One</h4>two<br/>three<BR>four", "One\ntwo\nthree\nfour"),
             ("L&#39;&#xE9;t&eacute; R&D; 3 < 4", "L'ét&eacute; R&D; 3"),
             ("<script>x</script>", "x"),
             ("&lt;script&gt;", "<script>"),

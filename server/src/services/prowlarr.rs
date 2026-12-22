@@ -264,8 +264,7 @@ pub async fn torrent(app: &App, link: &Link) -> Result<Torrent> {
         Link::Prowlarr { indexer, link, file } => (indexer, link, file),
     };
     let access = access(app, SERVICE).await?;
-    let home = Url::parse(&access.address).map_err(|_| BAD)?;
-    let mut here = home.clone();
+    let mut here = Url::parse(&access.address).map_err(|_| BAD)?;
     let mut request = request(app, &access, &format!("{indexer}/download"))?
         .query(&[("link", link), ("file", file)]);
     for _ in 0..=MAX_REDIRECTIONS {
@@ -283,7 +282,7 @@ pub async fn torrent(app: &App, link: &Link) -> Result<Torrent> {
             return Torrent::from_magnet(next).ok_or(BAD);
         }
         here = here.join(next).map_err(|_| BAD)?;
-        request = public::ask(app, SERVICE, &here, Some(&home))?;
+        request = public::ask(app, SERVICE, &here)?;
     }
     Err(BAD)
 }

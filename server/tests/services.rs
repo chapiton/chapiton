@@ -540,7 +540,8 @@ async fn a_person_finds_a_book_to_ask_for() {
     assert_eq!(same, page);
     assert_eq!(audible.seen().len(), 1);
     let (_, last) = tested.server.get(&format!("{search}&page=3")).await;
-    assert_eq!((&last["next"], audible.seen()[1].query("page")), (&json!(null), "3"));
+    let pages: Vec<_> = audible.seen().iter().map(|seen| seen.query("page").to_owned()).collect();
+    assert_eq!((&last["next"], &pages[..]), (&json!(null), &["0".into(), "2".into()][..]));
 
     let book = format!("{V1}/catalog/b0salt0001");
     let (status, alone) = tested.server.get(&book).await;
@@ -790,18 +791,17 @@ async fn a_release_never_leads_into_the_private_network() {
     let first = places[0].clone();
     let site = Fake::start(move |_| to(&first)).await;
     let mut targets = places.clone();
-    targets.push(site.address.clone());
+    // The address of Prowlarr itself, where other programs may answer too.
+    targets.extend([site.address.clone(), "/file".to_owned()]);
+    let count = targets.len();
     let fake = Fake::start(move |seen| match seen.path.trim_matches('/').split_once('/') {
-        Some((number, "download")) => match targets.get(number.parse::<usize>().unwrap()) {
-            Some(place) => to(place),
-            None => to("/file"),
-        },
+        Some((number, "download")) => to(&targets[number.parse::<usize>().unwrap()]),
         _ => torrent_file(INFO).into_response(),
     })
     .await;
     let tested = with_prowlarr(&fake, Some(&site)).await;
     let app = &tested.server.app;
-    for number in 0..=places.len() {
+    for number in 0..count {
         let result = prowlarr::torrent(app, &link(number as i64)).await;
         tested.note(&result);
         let text = result.as_ref().unwrap_err().to_string();
@@ -809,13 +809,7 @@ async fn a_release_never_leads_into_the_private_network() {
         assert_eq!(problem(result), Problem::NotPublic, "{:?}", places.get(number));
         assert!(Problem::NotPublic.is_of_the_release());
     }
-    assert_eq!((router.seen().len(), site.seen().len()), (0, 1));
-
-    // The address that an administrator typed may be private, and send to itself.
-    let torrent = prowlarr::torrent(app, &link(99)).await.unwrap();
-    assert_eq!(torrent.hash(), INFO_HASH);
-    let last = fake.seen().pop().unwrap();
-    assert_eq!((last.path.as_str(), last.header("x-api-key")), ("/file", ""));
+    assert_eq!((router.seen().len(), site.seen().len(), fake.count("/file")), (0, 1, 0));
     tested.no_secret_came_out();
 }
 
@@ -1176,7 +1170,8 @@ fn torbox_program(state: &Shared<Torbox>, seen: &Seen) -> Response {
             let ids = seen.queries("torrent_id");
             let mut items = state.items.clone();
             items.retain(|item| ids.is_empty() || ids.contains(&&*item["id"].to_string()));
-            items.sort_by_key(|item| std::cmp::Reverse(item["created_at"].to_string()));
+            let age = |item: &Value| (item["created_at"].to_string(), item["id"].as_i64());
+            items.sort_by_key(|item| std::cmp::Reverse(age(item)));
             items.truncate(seen.query("limit").parse().unwrap());
             if items.is_empty() { refused(404, "ITEM_NOT_FOUND") } else { said(json!(items)) }
         }
@@ -1241,13 +1236,17 @@ async fn with_files(items: Vec<Value>, site: Option<&Fake>) -> (Tested, Fake, Sh
 
 #[tokio::test]
 async fn what_a_person_added_to_torbox_stays_theirs() {
-    let theirs = vec![item(7, 10, json!(["films"])), item(8, 25, json!(null))];
+    // The first one is of the same second as the one that we add.
+    let theirs = vec![item(7, 20, json!(["films"])), item(8, 25, json!(null))];
     let (tested, fake, state) = with_torbox(theirs.clone()).await;
     let app = &tested.server.app;
     // The torrent is one that the account has: it is used and never changed.
     state.lock().unwrap().items.push(item(50, 20, json!(["mine"])));
     assert_eq!(BOX.add(app, &magnet(HASH)).await.unwrap(), "50");
     assert_eq!(BOX.states(app, &["50".to_owned()]).await.unwrap()[0].state, State::Running);
+    // Even if nothing was added since.
+    state.lock().unwrap().items.retain(|item| item["id"] != 8);
+    assert_eq!(BOX.add(app, &magnet(HASH)).await.unwrap(), "50");
     for id in ["50", "7", "8", "9", "0", "-1", "all", ""] {
         BOX.remove(app, id, true).await.unwrap();
     }
@@ -1418,6 +1417,10 @@ fn broken(content: &[u8], announced: Option<usize>, hangs: bool) -> Response {
     response
 }
 
+fn without_length(content: Vec<u8>) -> Response {
+    Body::from_stream(futures_util::stream::iter([Ok::<_, io::Error>(content)])).into_response()
+}
+
 type Site = fn(usize, &Seen) -> Response;
 
 /// A download of one file of 700 000 bytes, and the site that gives it.
@@ -1505,17 +1508,28 @@ async fn a_cut_file_goes_on_where_it_stopped() {
     let (result, seen, links) = fetching.fetch(folder.path(), |_, _| failure(500, json!({}))).await;
     result.unwrap();
     assert_eq!((seen.len(), links), (0, 0));
+    // What is longer than the file is not the start of it.
+    let folder = self::folder();
+    fs::write(folder.path().join(".chapiton-3"), vec![1; 700_001]).unwrap();
+    let (result, _, _) = fetching.fetch(folder.path(), |_, seen| give(seen, &book())).await;
+    result.unwrap();
+    check_book(folder.path());
     fetching.tested.no_secret_came_out();
 }
 
 #[tokio::test]
 async fn only_the_announced_file_is_kept() {
     let fetching = Fetching::start().await;
-    let good: [Site; 4] = [
-        // It does not know ranges.
+    let good: [Site; 5] = [
+        // An error that says that all is well, and not how long it is.
+        |asked, seen| match asked {
+            1 => without_length("<html>Too many downloads</html>".into()),
+            _ => give(seen, &book()),
+        },
+        // It does not know ranges, nor how long the file is.
         |asked, _| match asked {
             1 => broken(&book()[..300_000], Some(700_000), false),
-            _ => book().into_response(),
+            _ => without_length(book()),
         },
         // It gives another part than the one that was asked.
         |asked, seen| match asked {

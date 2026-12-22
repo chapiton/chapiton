@@ -88,7 +88,7 @@ What must stay true:
   Both are checked again on our side before each removal. A torrent that qBittorrent already has elsewhere is not added.
 - **An address that a stranger wrote only leads to the Internet**: a redirection, or a link in an answer. `public::ask`
   is the only way to follow one. It checks numbers itself, and names at the moment of the connection, for each hop. Only
-  the address that an administrator typed may be private.
+  the address that an administrator typed may be private, and no link leads back to it.
 - **A path from outside is checked** by `Program::files`, and again before a file is written.
 - After a wrong password nothing tries it again by itself: qBittorrent would ban the server.
 - Each indexer is asked apart, because Prowlarr answers once the slowest one has.

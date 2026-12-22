@@ -88,18 +88,9 @@ fn is_public_4(ip: Ipv4Addr) -> bool {
 
 /// A question to an address that a stranger wrote. It carries no key.
 ///
-/// `home` is the address that an administrator typed for this program. It is
-/// often on the private network, and may send to another page of its own.
-pub(super) fn ask(
-    app: &App,
-    service: Service,
-    url: &Url,
-    home: Option<&Url>,
-) -> Result<RequestBuilder> {
-    // The same scheme, name and port.
-    if home.is_some_and(|home| home.origin() == url.origin()) {
-        return Ok(app.outside.client()?.get(url.clone()));
-    }
+/// The address that an administrator typed is no exception: other programs of
+/// the house may answer there, and Prowlarr only sends to the sites.
+pub(super) fn ask(app: &App, service: Service, url: &Url) -> Result<RequestBuilder> {
     let host = url.host_str().filter(|_| matches!(url.scheme(), "http" | "https"));
     let host = host.ok_or(Error::Outside(service, Problem::BadRelease))?;
     // A number is not looked up: the connection would use it as it is.

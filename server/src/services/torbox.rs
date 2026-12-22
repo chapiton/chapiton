@@ -270,8 +270,9 @@ pub(super) async fn add(app: &App, torrent: &Torrent) -> Result<String> {
     // TorBox gives the same id for a torrent that the account already has. If it
     // is not newer than the others, a person added it, and it stays theirs.
     let item = api.find(id).await?.ok_or(problem(Problem::Failed))?;
-    let date = |item: &Item| item.created_at.clone();
-    let is_new = newest.is_none_or(|newest| date(&item) > date(&newest));
+    // Two torrents of the same second are in the order of their ids.
+    let age = |item: &Item| (item.created_at.clone(), item.id);
+    let is_new = newest.is_none_or(|newest| age(&item) > age(&newest));
     if is_new && !is_ours(&item) {
         let edit_torrent = EditTorrent {
             torrent_id: id,
@@ -538,7 +539,9 @@ async fn receive(link: &Url, part: &mut Part, progress: &mut Progress<'_>) -> Re
                 part.length += piece.len() as u64;
                 progress.tell(part.length).await?;
             }
-            Ok(Ok(None)) => break Ok(true),
+            // If it says that this was all, and it is too short, then it is a page
+            // that did not tell its length. The next answer would go on from it.
+            Ok(Ok(None)) => break Ok(part.length == part.size),
             Ok(Err(error)) => {
                 lost(SERVICE, error);
                 break Ok(true);
@@ -548,7 +551,7 @@ async fn receive(link: &Url, part: &mut Part, progress: &mut Progress<'_>) -> Re
     };
     // What came before a cut is kept.
     out.flush().await?;
-    if matches!(end, Err(Error::Outside(..))) {
+    if matches!(end, Ok(false) | Err(Error::Outside(..))) {
         part.empty().await?;
     }
     end
@@ -558,7 +561,7 @@ async fn receive(link: &Url, part: &mut Part, progress: &mut Progress<'_>) -> Re
 async fn open(app: &App, link: &Url, start: u64) -> Result<Response> {
     let mut link = link.clone();
     for _ in 0..=MAX_REDIRECTIONS {
-        let mut request = public::ask(app, SERVICE, &link, None)?;
+        let mut request = public::ask(app, SERVICE, &link)?;
         if start > 0 {
             request = request.header(RANGE, format!("bytes={start}-"));
         }
