@@ -24,33 +24,52 @@ async fn every_address_needs_an_account_and_some_an_administrator() {
     let server = Server::start().await;
     let public = ["/setup", "/session"];
     let (mut checked, mut admin_only) = (0, 0);
+    let methods = [Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE];
     for file in walk(concat!(env!("CARGO_MANIFEST_DIR"), "/src")) {
         let code = std::fs::read_to_string(file).unwrap();
         // The routes of administrators are written in "fn admin_routes".
         let admin_part = code.split("pub fn admin_routes").nth(1).unwrap_or("");
         let admin_part = admin_part.split("\n}\n").next().unwrap_or("");
+        // Each method that the text after ".route(" gives a handler to.
+        let handled = |route: &str| {
+            let route = route.split("\n}\n").next().unwrap_or("").to_owned();
+            let has = move |method: &Method| {
+                let name = format!("{}(", method.as_str().to_lowercase());
+                route.match_indices(&name).any(|(at, _)| {
+                    !route[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                })
+            };
+            methods.iter().filter(|method| has(method)).cloned().collect::<Vec<_>>()
+        };
+        let path_of = |route: &str| -> String {
+            route.trim_start().trim_start_matches('"').split('"').next().unwrap().to_owned()
+        };
+        for route in admin_part.split(".route(").skip(1) {
+            let uri = format!("/api/v1{}", path_of(route).replace(['{', '}'], ""));
+            let handled = handled(route);
+            assert!(!handled.is_empty(), "no method is read in {route}");
+            for method in handled {
+                let status = server.call(&server.listener, method.clone(), &uri, None).await.0;
+                assert_eq!(status, StatusCode::FORBIDDEN, "listener: {method} {uri}");
+                admin_only += 1;
+            }
+        }
         for route in code.split(".route(").skip(1) {
-            let path = route.trim_start().trim_start_matches('"').split('"').next().unwrap();
+            let path = path_of(route);
             if !path.starts_with('/') || path.starts_with("/api") || path == "/healthcheck" {
                 continue;
             }
             let uri = format!("/api/v1{}", path.replace(['{', '}'], ""));
-            for method in [Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            for method in &methods {
                 let status = anonymous(&server, method.clone(), &uri, None).await;
                 let refused = [StatusCode::UNAUTHORIZED, StatusCode::METHOD_NOT_ALLOWED];
-                let open = public.contains(&path);
+                let open = public.contains(&path.as_str());
                 assert!(open || refused.contains(&status), "{method} {uri}: {status}");
-                if admin_part.contains(&format!("\"{path}\"")) {
-                    let status = server.call(&server.listener, method.clone(), &uri, None).await.0;
-                    let refused = [StatusCode::FORBIDDEN, StatusCode::METHOD_NOT_ALLOWED];
-                    assert!(refused.contains(&status), "listener: {method} {uri}: {status}");
-                    admin_only += 1;
-                }
             }
             checked += 1;
         }
     }
-    assert!(checked >= 8 && admin_only >= 10, "{checked} {admin_only}: the search is broken");
+    assert!(checked >= 20 && admin_only >= 8, "{checked} {admin_only}: the search is broken");
 }
 
 fn walk(folder: &str) -> Vec<std::path::PathBuf> {

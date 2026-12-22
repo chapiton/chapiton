@@ -3,14 +3,12 @@
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
-    middleware::from_fn,
     routing::{delete, get, patch, put},
 };
 use serde::Deserialize;
 
 use crate::{
     Result,
-    accounts::require_admin,
     app::App,
     catalog::{self, Library, Page, Sort, page_size},
     db::Db,
@@ -25,11 +23,6 @@ pub mod search;
 const MAX_BODY: usize = 16 * 1024;
 
 pub fn routes() -> Router<App> {
-    // At the same address as the page of the book, which is for everyone.
-    let corrections = patch(book::edit)
-        .delete(book::remove)
-        .layer(DefaultBodyLimit::max(book::MAX_BODY))
-        .route_layer(from_fn(require_admin));
     Router::new()
         .route("/libraries", get(libraries))
         .route("/libraries/{id}/items", get(items))
@@ -41,7 +34,7 @@ pub fn routes() -> Router<App> {
         .route("/people/{id}", get(names::one_person))
         .route("/people/{id}/items", get(names::books_of_person))
         .route("/search", get(search::search))
-        .route("/items/{id}", get(book::show).merge(corrections))
+        .route("/items/{id}", get(book::show))
         .route("/lists", get(lists::all).post(lists::create))
         .route("/lists/{id}", get(lists::one).patch(lists::change).delete(lists::remove))
         .route("/lists/{id}/items", get(lists::books).post(lists::add_book))
@@ -51,6 +44,7 @@ pub fn routes() -> Router<App> {
 
 pub fn admin_routes() -> Router<App> {
     Router::new()
+        .route("/items/{id}", patch(book::edit).delete(book::remove))
         .route("/items/{id}/chapters", put(book::set_chapters).delete(book::forget_chapters))
         .layer(DefaultBodyLimit::max(book::MAX_BODY))
 }

@@ -25,8 +25,7 @@ library, and that a small home machine does not notice.
 
 - **An address is closed until someone opens it.** Routes go in `routes` or `admin_routes` of their module, and both need
   a session. A test reads the addresses in the code and tries each one without an account.
-- An address that everyone reads and only an administrator changes is in `routes`, with `require_admin` on the methods
-  that change it, and a test of its own.
+- An address that everyone reads and only an administrator changes is in both, each time with its own methods.
 - The first administrator proves that they can read the log of the server, where the setup code is.
 - The page gets a cookie that no script can read. The apps get a token. The database only has its hash.
 - Hashing a password takes 7 MiB, so one at a time.
