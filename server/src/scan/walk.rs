@@ -336,6 +336,7 @@ impl Walk {
 /// Whether a link leads nowhere, whoever asks and whenever. The other errors
 /// come from the disk.
 fn is_broken(error: &io::Error) -> bool {
+    // ELOOP has no name in the standard library yet.
     let circle = if cfg!(target_os = "linux") { 40 } else { 62 };
     let kinds = [
         io::ErrorKind::NotFound,

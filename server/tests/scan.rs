@@ -1712,10 +1712,27 @@ async fn a_folder_that_leaves_a_library_takes_no_position_away() {
     home.scan().await;
     assert_eq!(home.id("Le Phare").await, id);
 
-    // Removing the library is another thing: somebody has to say it.
-    let removed = home.admin(Method::DELETE, &uri, Value::Null).await;
-    assert_eq!(removed.0, StatusCode::CONFLICT, "{}", removed.1);
-    assert_eq!(home.positions().await.len(), 1);
+    // Removing the library is another thing: somebody has to say it. Each of
+    // these is enough.
+    let run = async |sql: String| {
+        home.server.app.db.write(move |t| Ok(t.execute_batch(&sql)?)).await.unwrap();
+    };
+    let left_by_people = [
+        ("progress (user_id, item_id, position_ms, listened_at, started_at)", "1, 1, 1"),
+        ("listening (user_id, item_id, started_at, updated_at, from_ms, to_ms)", "1, 1, 1, 1"),
+        ("bookmark (user_id, item_id, position_ms, created_at)", "1, 1"),
+        ("list_item (list_id, item_id, position)", "1"),
+    ];
+    let list = "insert into list values (2, 2, 'À lire', 0, 0, 1, 1)";
+    run(format!("delete from progress; {list}")).await;
+    for (table, values) in left_by_people {
+        run(format!("insert into {table} values (2, {id}, {values})")).await;
+        let (status, answer) = home.admin(Method::DELETE, &uri, Value::Null).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{table} {answer}");
+        assert_eq!(home.id("Le Phare").await, id);
+        run(format!("delete from {}", table.split(' ').next().unwrap())).await;
+    }
+    home.listen(id, 12).await;
     let uri = format!("{uri}?lose_positions=true");
     assert_eq!(home.admin(Method::DELETE, &uri, Value::Null).await.0, StatusCode::NO_CONTENT);
     for table in ["item", "library", "library_folder", "file", "progress", "person", "series"] {
