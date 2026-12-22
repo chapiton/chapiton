@@ -2,7 +2,7 @@
 //! changes it. The row of a book is updated, never replaced: what people
 //! listened to goes with it.
 
-use std::{collections::HashSet, ops::RangeInclusive};
+use std::collections::HashSet;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
@@ -27,7 +27,7 @@ pub const PRESENT: &str = "select id, path from item
 const TWINS: &str = "select old.id, new.id from item old
      join item new on new.duration_ms = old.duration_ms and new.id <> old.id
      left join item_detail on item_id = new.id
-     where old.id between ?1 and ?2 and old.missing_at is not null and new.missing_at is null and old.duration_ms > 0
+     where old.missing_at is not null and new.missing_at is null and old.duration_ms > 0
          and (new.size = old.size or new.match_key = old.match_key and new.match_key <> '')
          and coalesce(edited, '[]') = '[]'
          and not exists (select 1 from progress where item_id = new.id)
@@ -295,20 +295,14 @@ pub fn set_missing(t: &Transaction, items: &[i64]) -> Result<()> {
 }
 
 /// Books that are missing, each with a copy that can take its place.
-pub fn twins(c: &Connection, items: RangeInclusive<i64>) -> Result<Vec<(i64, i64)>> {
-    let durations = |item: i64| -> Result<Vec<i64>> {
-        let sql = "select duration_ms from file where item_id = ?1 order by duration_ms";
-        let mut statement = c.prepare_cached(sql)?;
-        let rows = statement.query_map([item], |row| row.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    };
+pub fn twins(c: &Connection) -> Result<Vec<(i64, i64)>> {
     let mut statement = c.prepare(TWINS)?;
-    let mut rows = statement.query([items.start(), items.end()])?;
+    let mut rows = statement.query([])?;
     let (mut found, mut used) = (Vec::new(), HashSet::new());
     while let Some(row) = rows.next()? {
         let (old, new) = (row.get(0)?, row.get(1)?);
         let is_free = !used.contains(&old) && !used.contains(&new);
-        if is_free && durations(old)? == durations(new)? {
+        if is_free && durations(c, old)? == durations(c, new)? {
             used.extend([old, new]);
             found.push((old, new));
         }
@@ -316,11 +310,20 @@ pub fn twins(c: &Connection, items: RangeInclusive<i64>) -> Result<Vec<(i64, i64
     Ok(found)
 }
 
+fn durations(c: &Connection, item: i64) -> Result<Vec<i64>> {
+    let sql = "select duration_ms from file where item_id = ?1 order by duration_ms";
+    let mut statement = c.prepare_cached(sql)?;
+    let rows = statement.query_map([item], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Somebody copied a book, then removed the first copy: a scan in between saw
 /// two books. The one that people listened to takes the files of the other.
 pub fn reunite(t: &Transaction, old: i64, new: i64) -> Result<()> {
-    // Somebody opened it a moment ago.
-    if !twins(t, old..=old)?.contains(&(old, new)) {
+    // Somebody may have opened it a moment ago. Only this pair is looked at: a
+    // whole library may be on a new disk.
+    let sql = format!("{TWINS} and old.id = ?1 and new.id = ?2");
+    if !t.prepare_cached(&sql)?.exists([old, new])? || durations(t, old)? != durations(t, new)? {
         return Ok(());
     }
     let edited = metadata::edited(t, old)?;
