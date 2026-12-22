@@ -106,6 +106,14 @@ pub fn length(t: &Transaction, user: &User, item: i64, ended_at: i64) -> Result<
     Ok(t.prepare_cached(sql)?.query_row(values, |row| row.get(0))?)
 }
 
+/// Whether this device says that the book was heard after this date.
+pub fn heard_after(t: &Transaction, user: &User, item: i64, date: i64) -> Result<bool> {
+    let sql = "select exists (select 1 from listening where user_id = ?1 and item_id = ?2
+                   and device = ?3 and updated_at > ?4)";
+    let values = params![user.id, item, user.device, date];
+    Ok(t.prepare_cached(sql)?.query_row(values, |row| row.get(0))?)
+}
+
 /// The last sitting first.
 pub const SITTINGS: &str =
     "select id, device, started_at, updated_at, from_ms, to_ms, listened_ms from listening

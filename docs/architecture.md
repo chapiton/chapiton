@@ -43,6 +43,10 @@ library, and that a small home machine does not notice.
   says `sent_at`, its own time, so that the server notices a wrong clock. It sends them in the order in which they were
   heard: a date before 2020 or in the future takes its place from what comes after it in the same request. If such dates
   need more than one request, the device corrects them itself: the server would keep the end of the first one.
+- A tap on "finished" or "not finished" may be up to one minute older than the last position: the clock of another device
+  is often a little late. A position may not.
+- A book that was only marked, then marked back, keeps its row at 0, off the home page. The row holds the date when the
+  book was started, and tells an import that somebody decided.
 - A player reports every 10 to 30 seconds, when it stops, and just before a jump.
 
 ## Files

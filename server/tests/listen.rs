@@ -642,6 +642,48 @@ async fn a_clock_that_starts_again_keeps_the_order() {
     assert_eq!(heard.iter().sum::<i64>(), 1_210_000, "{heard:?}");
 }
 
+/// And it still is when it sends what it kept.
+#[tokio::test]
+async fn a_clock_that_was_never_set_keeps_the_order() {
+    let server = start(1).await;
+    let reports = [
+        queued(1, HOUR, 30 * MINUTE),
+        queued(1, HOUR + 10_000, 30 * MINUTE + 10_000),
+        // Started again.
+        queued(1, 5 * HOUR, 5 * MINUTE),
+        queued(1, 5 * HOUR + 10_000, 5 * MINUTE + 10_000),
+    ];
+    let body = Some(json!({ "sent_at": 60 * MINUTE, "reports": reports }));
+    let uri = "/api/v1/me/progress";
+    let now = now_ms();
+    let (_, answer) = server.call(&server.listener, Method::PUT, uri, body).await;
+    assert_eq!(answer[0]["position_ms"], 5 * HOUR + 10_000);
+    // The device knows how long ago it was: a newer position elsewhere wins.
+    let late = now - answer[0]["listened_at"].as_i64().unwrap();
+    assert!((53 * MINUTE..56 * MINUTE).contains(&late), "{late}");
+    let places: Vec<_> = sittings(&server, 1).await.iter().map(|s| (s.1, s.2)).collect();
+    assert_eq!(places, [(5 * HOUR + 10_000, 20_000), (HOUR + 10_000, 20_000)]);
+}
+
+/// In 1970 after a start, then set by hand to a wrong day.
+#[tokio::test]
+async fn two_kinds_of_wrong_dates_lose_no_book() {
+    let server = start(2).await;
+    let ahead = now_ms() + 3 * DAY;
+    let reports = [
+        queued(1, 5 * HOUR, 5 * HOUR),
+        queued(1, 5 * HOUR + 10_000, 5 * HOUR + 10_000),
+        queued(2, HOUR, ahead),
+        queued(2, HOUR + 10_000, ahead + 10_000),
+    ];
+    let answer = put_queue(&server, &reports).await;
+    assert_eq!(answer[0]["position_ms"], 5 * HOUR + 10_000, "{answer}");
+    assert_eq!(answer[1]["position_ms"], HOUR + 10_000);
+    for id in [1, 2] {
+        assert_eq!(sittings(&server, id).await[0].2, 20_000);
+    }
+}
+
 /// The app does not say what time it thinks it is, but its last report does.
 #[tokio::test]
 async fn one_wrong_date_does_not_change_the_others() {
@@ -883,8 +925,92 @@ async fn a_book_that_was_never_started_is_not_in_progress() {
     let now = now_ms();
     put(&server, 1, json!({ "listened_at": now - 2000, "finished": true })).await;
     let answer = put(&server, 1, json!({ "listened_at": now - 1000, "finished": false })).await;
-    assert_eq!(answer, Value::Null);
+    assert_eq!((&answer["position_ms"], &answer["finished_at"]), (&json!(0), &Value::Null));
     assert_eq!(ids(&get(&server, "/me/listening").await), [0_i64; 0]);
+    // Heard at last.
+    hear(&server, 1, MINUTE, now).await;
+    assert_eq!(ids(&get(&server, "/me/listening").await), [1]);
+}
+
+/// A finished book often comes from another server without a position, and with
+/// the date when it was started.
+#[tokio::test]
+async fn undoing_finished_keeps_the_date_when_a_book_was_started() {
+    let server = start(1).await;
+    let now = now_ms();
+    let sql = "insert into progress
+                   (user_id, item_id, position_ms, listened_at, started_at, finished_at)
+               values (?1, 1, 0, ?2, ?3, ?2)";
+    run(&server, sql, params![LISTENER, now - 300 * DAY, now - 330 * DAY]).await;
+    put(&server, 1, json!({ "listened_at": now - 1000, "finished": false })).await;
+    assert_eq!(ids(&get(&server, "/me/listening").await), [0_i64; 0]);
+    let answer = hear(&server, 1, MINUTE, now).await;
+    assert_eq!(answer["started_at"], now - 330 * DAY);
+}
+
+/// The clock of a computer is often a little late: the tap comes after the last
+/// position of the phone, and seems to come before it.
+#[tokio::test]
+async fn a_tap_on_a_device_a_little_late_is_not_ignored() {
+    let server = start(2).await;
+    let computer = sign_in(&server, "computer").await;
+    let now = now_ms();
+    let tap = async |item: i64, finished: bool, at: i64| {
+        let mut body = heard(3 * HOUR, at);
+        body["finished"] = finished.into();
+        let uri = format!("/api/v1/me/progress/{item}");
+        server.call(&computer, Method::PUT, &uri, Some(body)).await.1
+    };
+    hear(&server, 1, 9 * HOUR, now).await;
+    // Too old to be a late clock.
+    assert_eq!(tap(1, true, now - 70_000).await["finished_at"], Value::Null);
+    let answer = tap(1, true, now - 50_000).await;
+    assert_eq!(answer["finished_at"], now - 50_000);
+    assert_eq!((&answer["position_ms"], &answer["listened_at"]), (&json!(9 * HOUR), &json!(now)));
+    // The phone went through the credits, and that finished the book.
+    hear(&server, 2, 10 * HOUR - 70_000, now - 10_000).await;
+    assert_eq!(hear(&server, 2, 10 * HOUR, now).await["finished_at"], now);
+    assert_eq!(tap(2, false, now - 50_000).await["finished_at"], Value::Null);
+    // On one device, what the player says when it closes may arrive first.
+    let answer = put(&server, 2, json!({ "listened_at": now - 300, "finished": true })).await;
+    assert_eq!(answer["finished_at"], now - 300);
+}
+
+#[tokio::test]
+async fn the_last_tap_wins() {
+    let server = start(1).await;
+    let computer = sign_in(&server, "computer").await;
+    let now = now_ms();
+    hear(&server, 1, 9 * HOUR, now - 30_000).await;
+    put(&server, 1, json!({ "listened_at": now, "finished": true })).await;
+    // Before the other tap, and before or after what was heard last.
+    for at in [now - 40_000, now - 20_000] {
+        let body = Some(json!({ "listened_at": at, "finished": false }));
+        let uri = "/api/v1/me/progress/1";
+        let (_, answer) = server.call(&computer, Method::PUT, uri, body).await;
+        assert_eq!(answer["finished_at"], now);
+    }
+}
+
+/// The same device knows the order of what it says.
+#[tokio::test]
+async fn a_tap_sent_again_does_not_win_over_what_came_after_it() {
+    let server = start(1).await;
+    let now = now_ms();
+    let reports = [
+        queued(1, 9 * HOUR, now - 60_000),
+        json!({ "item_id": 1, "listened_at": now - 40_000, "finished": true }),
+        // Played again.
+        queued(1, HOUR, now - 20_000),
+        queued(1, HOUR + 10_000, now - 10_000),
+    ];
+    let first = put_queue(&server, &reports).await;
+    assert_eq!(
+        (&first[0]["position_ms"], &first[0]["finished_at"]),
+        (&json!(HOUR + 10_000), &Value::Null)
+    );
+    assert_eq!(put_queue(&server, &reports).await, first);
+    assert_eq!(put_queue(&server, &reports[1..2]).await, first);
 }
 
 // Lists
@@ -983,6 +1109,26 @@ async fn the_next_volume_of_each_series() {
     add_volume(&server, 3, 11, 4.0).await;
     hear(&server, 11, MINUTE, start + 11 * MINUTE).await;
     assert_eq!(next().await, [0_i64; 0]);
+}
+
+/// Marked by mistake, and corrected: it was not started.
+#[tokio::test]
+async fn a_volume_that_was_only_marked_still_comes_next() {
+    let server = start(2).await;
+    let sql =
+        "insert into series (id, library_id, name, key, sort_name) values (1, 1, 's', 's', 's')";
+    run(&server, sql, params![]).await;
+    let at = now_ms() - HOUR;
+    let mark = async |id: i64, finished: bool, at: i64| {
+        put(&server, id, json!({ "listened_at": at, "finished": finished })).await;
+        ids(&get(&server, "/me/next").await)
+    };
+    for id in [1, 2] {
+        add_volume(&server, 1, id, id as f64).await;
+    }
+    assert_eq!(mark(1, true, at).await, [2]);
+    assert_eq!(mark(2, true, at + 1000).await, [0_i64; 0]);
+    assert_eq!(mark(2, false, at + 2000).await, [2]);
 }
 
 #[tokio::test]
