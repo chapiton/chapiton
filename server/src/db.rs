@@ -11,12 +11,12 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
-    thread::JoinHandle,
-    time::Duration,
+    thread::{JoinHandle, sleep},
+    time::{Duration, Instant},
 };
 
 use rusqlite::{
-    Connection, OpenFlags, Transaction, TransactionBehavior,
+    Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior,
     backup::{Backup, StepResult},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -41,6 +41,9 @@ const READERS: usize = 4;
 /// With 2048 a list or a search took up to 0.2 ms less, and the readers held 7 MiB
 /// more.
 pub const CACHE_KIB: i64 = 256;
+/// How long a read waits for a reader of the others when the system has no file
+/// left to open a new one. Most of them take a few milliseconds.
+const NO_FILE_LEFT: Duration = Duration::from_millis(500);
 const WRITE_QUEUE: usize = 256;
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -57,6 +60,26 @@ struct Readers {
     /// A reader is opened when all the others work: a quiet server has only one.
     idle: Mutex<Vec<Connection>>,
     permits: Arc<Semaphore>,
+}
+
+impl Readers {
+    /// One that waits, or a new one. Whoever calls has a permit, so there are
+    /// never more than `READERS`.
+    fn take(&self, path: &Path) -> Result<Connection> {
+        let start = Instant::now();
+        loop {
+            let waiting = self.idle.lock().unwrap_or_else(PoisonError::into_inner).pop();
+            match waiting.map_or_else(|| open_reader(path), Ok) {
+                Err(Error::Database(error))
+                    if error.sqlite_error_code() == Some(ErrorCode::CannotOpen)
+                        && start.elapsed() < NO_FILE_LEFT =>
+                {
+                    sleep(Duration::from_millis(1));
+                }
+                reader => return reader,
+            }
+        }
+    }
 }
 
 /// A borrowed reader. It goes back to the pool when dropped, even by a panic.
@@ -129,16 +152,13 @@ impl Db {
     {
         let permit = Arc::clone(&self.readers.permits).acquire_owned().await;
         let permit = permit.map_err(|_| Error::Interrupted)?;
-        let connection = {
-            let mut idle = self.readers.idle.lock().unwrap_or_else(PoisonError::into_inner);
-            idle.pop()
-        };
-        let mut lease = Lease { connection, readers: Arc::clone(&self.readers), _permit: permit };
+        let readers = Arc::clone(&self.readers);
+        let mut lease = Lease { connection: None, readers, _permit: permit };
         let path = Arc::clone(&self.path);
         // The lease moves into the closure: if the client leaves, the reader
         // still returns to the pool when the query ends.
         tokio::task::spawn_blocking(move || {
-            let connection = lease.connection.take().map_or_else(|| open_reader(&path), Ok)?;
+            let connection = lease.readers.take(&path)?;
             work(lease.connection.insert(connection))
         })
         .await
