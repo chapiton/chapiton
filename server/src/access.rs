@@ -31,12 +31,18 @@ fn rights(path: &Path) -> String {
     let (Some((place, owner)), Some(user)) = (owned, Owner::of(Path::new("/proc/self"))) else {
         return String::new();
     };
+    if owner.user == user.user {
+        return format!(
+            ". {place} belongs to {owner}, who runs the server, and its rights refuse it. Change \
+             them on the machine (chmod -R u+rwX)"
+        );
+    }
     let mut advice = format!(
         ". {place} belongs to {owner} and the server runs as {user}. Give it to this user on the \
          machine (chown -R {user})"
     );
     // Nobody should run the server as root because of a message.
-    if owner.user != 0 && owner.user != user.user {
+    if owner.user != 0 {
         advice += &format!(", or start the server with \"user: {owner}\" in the compose file");
     }
     advice
@@ -74,5 +80,24 @@ impl Owner {
 impl Display for Owner {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}:{}", self.user, self.group)
+    }
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_of_another_user_is_given_or_the_server_changes() {
+        let user = Owner::of(Path::new("/proc/self")).unwrap();
+        let refusal = io::ErrorKind::PermissionDenied.into();
+        // Of root, who never runs the server.
+        let said = refused("write in", Path::new("/new/folder"), &refusal);
+        if user.user != 0 {
+            assert!(said.contains(&format!("/ belongs to 0:0 and the server runs as {user}")));
+            assert!(said.ends_with(&format!("(chown -R {user})")), "{said}");
+        }
     }
 }
