@@ -11,8 +11,9 @@ mod words;
 
 use std::{cmp::Reverse, collections::HashMap, ops::RangeInclusive};
 
+pub(super) use self::book::Book;
 use self::{
-    book::{Book, language},
+    book::language,
     title::{Number, Reading, Title},
     words::Sense,
 };
@@ -96,6 +97,49 @@ pub fn rank(book: &Wanted, releases: Vec<Release>) -> Vec<Ranked> {
         Ranked { release, verdict: opinion.verdict, reasons: opinion.reasons }
     };
     judged.into_iter().map(ranked).collect()
+}
+
+/// What an album, a file or a folder says of the book in its name. The worst is
+/// the last one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Says {
+    /// It names no book: only a person, or how the file was made.
+    Nothing,
+    ThisBook,
+    /// A part of the title, one disc or an extract: this book, but maybe not all
+    /// of it.
+    Less,
+    Doubt,
+    /// The series with the number of another volume, and not the title.
+    AnotherVolume,
+    AnotherTitle,
+}
+
+/// Reads such a name as `rank` reads the title of a release. But the author and
+/// the language have other places in a file, so nothing is missing here.
+pub(super) fn says(name: &str, book: &Book) -> Says {
+    let reading = Reading { has_author: true, ..Reading::new(name, book) };
+    let mut opinion = Opinion::default();
+    opinion.read_kind(&reading);
+    opinion.read_name(book, &reading);
+    opinion.read_volume(book, &reading);
+    // How long the files are tells whether they are all of it. "other_title" is
+    // also the reason when there is no title.
+    let is_less = |reason: &&str| {
+        matches!(*reason, "other_title" | "title_cut" | "maybe_incomplete" | "abridged")
+    };
+    let is_only_less = reading.parts.is_empty() && opinion.reasons.iter().all(is_less);
+    let is_another_volume = opinion.reasons.contains(&"other_volume");
+    match (reading.title, opinion.verdict) {
+        (_, Verdict::Good) => Says::ThisBook,
+        (Title::Missing, _) if reading.has_series && is_another_volume => Says::AnotherVolume,
+        (Title::Missing, _) if reading.is_unclear => Says::AnotherTitle,
+        (Title::Missing, _) if is_only_less && !reading.has_series => Says::Nothing,
+        (Title::Missing, _) => Says::Doubt,
+        (_, Verdict::Wrong) => Says::AnotherTitle,
+        (_, Verdict::Doubtful) if is_only_less => Says::Less,
+        (_, Verdict::Doubtful) => Says::Doubt,
+    }
 }
 
 struct Opinion {

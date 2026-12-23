@@ -423,12 +423,11 @@ async fn what_is_not_the_book_stays_out() {
         ..phare.clone()
     };
     for (expected, title) in [
-        (Doubtful("doubtful_title"), "Le Phare 2"),
+        (Doubtful("other_title"), "Le Phare 2"),
         (Doubtful("doubtful_title"), "Le Phare (1/2)"),
-        (Doubtful("doubtful_title"), "Le Phare, Book Two"),
+        (Doubtful("other_title"), "Le Phare, Book Two"),
         (Doubtful("doubtful_title"), "Les Marées, tome 1"),
         (Refused("other_title"), "Les Marées, tome 2"),
-        (Doubtful("other_title"), "Phare"),
         (Doubtful("other_title"), "La Pluie"),
     ] {
         is(expected, &[("Le Phare.wav", wav(3 * HOUR, &album(title)))], &saga).await;
@@ -452,13 +451,23 @@ async fn what_is_not_the_book_stays_out() {
     let people = [("a.wav", wav(HOUR, &zoe)), ("b.wav", wav(HOUR, &luc))];
     is(Doubtful("several_books"), &people, &phare).await;
 
-    // One title may be the end of the other one, and both be as long as this book.
-    for title in ["Le Phare et la Mer", "Le Phare [French]"] {
+    // Two books may be as long as this one.
+    for (expected, title) in [
+        (Doubtful("several_books"), "Le Phare et la Mer"),
+        (Doubtful("doubtful_title"), "Le Phare : la Mer"),
+        (Doubtful("doubtful_title"), "Le Phare (Abridged)"),
+    ] {
         let files =
             [("a.wav", title), ("b.wav", title), ("c.wav", "Le Phare"), ("d.wav", "Le Phare")];
         let files = files.map(|(name, title)| (name, wav(HOUR * 3 / 4, &album(title))));
-        is(Doubtful("doubtful_title"), &files, &phare).await;
+        is(expected, &files, &phare).await;
     }
+
+    // These numbers may be those of its chapters.
+    let chapters =
+        [("1.wav", "Les Marées 1"), ("2.wav", "Les Marées 2"), ("3.wav", "Les Marées 3")];
+    let chapters = chapters.map(|(name, title)| (name, wav(HOUR, &album(title))));
+    is(Doubtful("several_books"), &chapters, &saga).await;
 
     // Twice the same one, and a book beside its parts.
     let two = [("a/a.wav", good()), ("b/b.wav", good())];
@@ -498,31 +507,26 @@ async fn what_the_tags_and_the_duration_say_together() {
     let table = [
         // The book, what its tags say, and the answer if the duration is right, wrong, not known.
         (ROAD, "The Salt Road: A Novel", ADA, [DONE, LONG, DONE]),
-        (ROAD, "Salt and Sand, Book 1 - The Salt Road: A Novel", ADA, [DONE, LONG, DONE]),
-        // Less than the title, or more.
-        (ROAD, "The Salt Road", ADA, [DONE, LONG, DOUBT]),
-        (ROAD, "The Salt Road (Unabridged)", ADA, [DONE, LONG, DOUBT]),
-        (ROAD, "Salt and Sand, Book 1: The Salt Road", ADA, [DONE, LONG, DOUBT]),
+        (ROAD, "The Salt Road", ADA, [DONE, LONG, DONE]),
+        (ROAD, "Salt and Sand, Book 1: The Salt Road (Unabridged)", ADA, [DONE, LONG, DONE]),
+        (ROAD, "The Salt Road [English] - read by Luc Martin", ADA, [DONE, LONG, DONE]),
+        ("Tides", "Tides lu par Luc Martin", ADA, [DONE, LONG, DONE]),
+        // A part of the title, or a note that only the duration can explain.
         ("Tides: Low Water", "Tides", ADA, [DONE, LONG, DOUBT]),
         ("Tides (Low Water)", "Tides", ADA, [DONE, LONG, DOUBT]),
-        ("Tides [Low Water]", "Tides", ADA, [DONE, LONG, DOUBT]),
-        (ROAD, "The Salt Road: A Novel [English]", ADA, [DONE, LONG, DOUBT]),
-        (ROAD, "The Salt Road: A Novel - read by Luc Martin", ADA, [DONE, LONG, DOUBT]),
-        // A longer title is the one of another book.
-        ("Tides", "Tides and Winds", ADA, [DOUBT, DOUBT, DOUBT]),
-        ("Tides", "Children of Tides", ADA, [DOUBT, DOUBT, DOUBT]),
-        ("Tides", "Tides: The Second Tides", ADA, [DOUBT, DOUBT, DOUBT]),
-        // The same start, and an end that is not the one of the book.
-        (ROAD, "The Salt Road [English]", ADA, [DOUBT, DOUBT, DOUBT]),
-        ("Tides: Low Water", "Tides: High Wind", ADA, [DOUBT, DOUBT, DOUBT]),
+        ("Tides [Low Water]", "Tides (Unabridged)", ADA, [DONE, LONG, DOUBT]),
+        (ROAD, "The Salt Road (Abridged)", ADA, [DONE, LONG, DOUBT]),
         // Nothing.
         (ROAD, "", "", [DONE, LONG, NOTHING]),
         (ROAD, "Audiobook", ADA, [DONE, LONG, NOTHING]),
-        // Another number, volume or part, or only the series.
-        (ROAD, "The Salt Road 2", ADA, [DOUBT, DOUBT, DOUBT]),
-        (ROAD, "The Salt Road, Book Two", ADA, [DOUBT, DOUBT, DOUBT]),
+        (ROAD, "CD 1", ADA, [DONE, LONG, NOTHING]),
+        // The same start, and an end that is not the one of the book.
+        ("Tides: Low Water", "Tides: High Wind", ADA, [DOUBT, DOUBT, DOUBT]),
+        ("Tides", "Tides: The Second Tides", ADA, [DOUBT, DOUBT, DOUBT]),
+        // A part, all the volumes, or only the series.
         (ROAD, "The Salt Road: A Novel (Part 2)", ADA, [DOUBT, DOUBT, DOUBT]),
         (ROAD, "The Salt Road (2/2)", ADA, [DOUBT, DOUBT, DOUBT]),
+        (ROAD, "The Salt Road, the complete trilogy", ADA, [DOUBT, DOUBT, DOUBT]),
         (ROAD, "Book 2", ADA, [DOUBT, DOUBT, DOUBT]),
         (ROAD, "Salt and Sand", ADA, [DOUBT, DOUBT, DOUBT]),
         (ROAD, "Salt and Sand (2021)", ADA, [DOUBT, DOUBT, DOUBT]),
@@ -530,15 +534,18 @@ async fn what_the_tags_and_the_duration_say_together() {
         (ROAD, "Salt and Sand, Book 2", ADA, [REFUSED, REFUSED, TITLE]),
         (ROAD, "Salt and Sand T02 - The Dry Well", ADA, [REFUSED, REFUSED, TITLE]),
         // The same with the title: another publisher may count the volumes in another way.
-        (ROAD, "The Salt Road: A Novel (Salt and Sand, Book 2)", ADA, [TITLE, REFUSED, TITLE]),
+        (ROAD, "The Salt Road 2", ADA, [TITLE, REFUSED, TITLE]),
+        (ROAD, "The Salt Road, Book Two", ADA, [TITLE, REFUSED, TITLE]),
         (ROAD, "Salt and Sand, Book 2: The Salt Road", ADA, [TITLE, REFUSED, TITLE]),
+        // A longer title is the one of another book, or has a word that nobody knows.
+        ("Tides", "Tides and Winds", ADA, [TITLE, REFUSED, TITLE]),
+        ("Tides", "Children of Tides", ADA, [TITLE, REFUSED, TITLE]),
         // Another title: it may be a translation, or not be a title.
         (ROAD, "La Route du sel", ADA, [TITLE, REFUSED, TITLE]),
         (ROAD, "The Dry Well", ADA, [TITLE, REFUSED, TITLE]),
-        (ROAD, "CD 1", ADA, [TITLE, REFUSED, TITLE]),
         // Another author: it may be another alphabet.
         (ROAD, "The Salt Road: A Novel", "Ада Филдс", [AUTHOR, Refused("other_author"), AUTHOR]),
-        (ROAD, "The Salt Road 2", "Luc Martin", [AUTHOR, Refused("other_author"), AUTHOR]),
+        (ROAD, "Salt and Sand", "Luc Martin", [AUTHOR, Refused("other_author"), AUTHOR]),
         (ROAD, "", "Luc Martin", [AUTHOR, Refused("other_author"), AUTHOR]),
         (ROAD, "La Route du sel", "Luc Martin", [TITLE, REFUSED, TITLE]),
     ];

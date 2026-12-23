@@ -13,12 +13,12 @@ use super::{
     Trust,
     cut::is_cut,
     download::{self, Found, name, parent, without_disc, without_extension},
-    titles::{Known, Says},
+    titles::Known,
 };
 use crate::{
     Error, Result,
     jobs::Stop,
-    requests::Wanted,
+    requests::{Wanted, choose::Says},
     scan::{
         audio,
         book::{self, Track},
@@ -76,7 +76,7 @@ pub fn right_files(
     let sounds: Vec<Sound> = sounds.collect::<Result<_>>()?;
     let around = source.file_name().unwrap_or_default().to_string_lossy();
     let around = if source.is_dir() { &around } else { without_extension(&around) };
-    let judge = Judge { known: Known::new(&book.metadata), wanted_ms: book.duration_ms, around };
+    let judge = Judge { known: Known::new(book), wanted_ms: book.duration_ms, around };
     let chosen = match judge.choose(&sounds, trust) {
         Ok(chosen) => chosen,
         Err(answer) => return Ok(Err(answer)),
@@ -130,22 +130,22 @@ enum Duration {
 /// What the tags and the duration say together. The name of the release is the first sign, and it
 /// was accepted before. So nothing is refused for one of these two alone, except another volume of
 /// the series without the title.
-fn together(tags: Says, duration: Duration) -> Checked<()> {
+fn together(title: Says, has_other_author: bool, duration: Duration) -> Checked<()> {
     use Duration::{Right, Unknown, Wrong};
     use Says::*;
-    Err(match (tags, duration) {
-        (ThisBook, Right | Unknown) => return Ok(()),
-        (LessOrMore | Nothing, Right) => return Ok(()),
-        (ThisBook | LessOrMore | Nothing, Wrong(code)) => Doubtful(code),
-        (LessOrMore, Unknown) => Doubtful("doubtful_title"),
-        (Nothing, Unknown) => Doubtful("unknown_book"),
-        (Doubt, _) => Doubtful("doubtful_title"),
+    Err(match (title, duration) {
         (AnotherVolume, Right | Wrong(_)) => Refused("other_title"),
         (AnotherVolume, Unknown) => Doubtful("other_title"),
         (AnotherTitle, Right | Unknown) => Doubtful("other_title"),
         (AnotherTitle, Wrong(_)) => Refused("other_title"),
-        (AnotherAuthor, Right | Unknown) => Doubtful("other_author"),
-        (AnotherAuthor, Wrong(_)) => Refused("other_author"),
+        (_, Right | Unknown) if has_other_author => Doubtful("other_author"),
+        (_, Wrong(_)) if has_other_author => Refused("other_author"),
+        (ThisBook, Right | Unknown) => return Ok(()),
+        (Less | Nothing, Right) => return Ok(()),
+        (ThisBook | Less | Nothing, Wrong(code)) => Doubtful(code),
+        (Less, Unknown) => Doubtful("doubtful_title"),
+        (Nothing, Unknown) => Doubtful("unknown_book"),
+        (Doubt, _) => Doubtful("doubtful_title"),
     })
 }
 
@@ -191,7 +191,7 @@ impl Judge<'_> {
 
     /// Whether this file names the book, and nobody else as its author.
     fn may_be_in(&self, sound: &Sound) -> bool {
-        matches!(self.own_name(sound), Says::ThisBook | Says::LessOrMore | Says::Doubt)
+        matches!(self.own_name(sound), Says::ThisBook | Says::Less | Says::Doubt)
             && !self.known.are_others(&sound.authors)
     }
 
@@ -220,12 +220,8 @@ impl Judge<'_> {
         if says == Says::Nothing && self.is_named_outside(&group, all) {
             says = Says::ThisBook;
         }
-        let has_other_title = matches!(says, Says::AnotherTitle | Says::AnotherVolume);
         let are_others = |sound: &&Sound| self.known.are_others(&sound.authors);
-        if !has_asin && !has_other_title && group.iter().any(are_others) {
-            says = Says::AnotherAuthor;
-        }
-        together(says, duration)?;
+        together(says, !has_asin && group.iter().any(are_others), duration)?;
         let formats: HashSet<_> = group.iter().map(|sound| &sound.track.codec).collect();
         if are_separate(&group) || duration == Duration::Unknown && formats.len() > 1 {
             return Err(Doubtful("several_books"));
@@ -263,13 +259,12 @@ impl Judge<'_> {
         if albums.is_empty() && !names::is_only_a_number(title) {
             albums.insert(title.to_owned());
         }
-        let says: Vec<_> = albums.iter().map(|album| self.known.says(album)).collect();
-        use Says::{AnotherTitle, AnotherVolume, Doubt, LessOrMore, ThisBook};
-        let answers = [AnotherVolume, AnotherTitle, Doubt, LessOrMore, ThisBook];
-        match answers.into_iter().find(|answer| says.contains(answer)) {
+        let says: BTreeSet<_> = albums.iter().map(|album| self.known.says(album)).collect();
+        match says.last() {
+            None => Says::Nothing,
             // One title may be the end of the other one.
-            Some(LessOrMore) if albums.len() > 1 => Doubt,
-            answer => answer.unwrap_or(Says::Nothing),
+            Some(Says::Less) if albums.len() > 1 => Says::Doubt,
+            Some(worst) => *worst,
         }
     }
 

@@ -242,21 +242,17 @@ only `Good` is taken without a person.
   cut out of a longer one without being encoded again announces nothing, or the length of another file. The scan
   measures what it holds (`scan/flac.rs`, `scan/streamed.rs`), and the duration decides, as for an MP3 file.
 - **One sign alone never refuses.** There are three: the name of the release, which was accepted before, its tags and
-  its duration. `check.rs` has one table for the last two. The tags may say less than the title, "The Salt Road" for
-  "The Salt Road: A Novel", or more behind a mark, "The Salt Road: A Novel [English]". Tags that name another book are
-  a doubt if the duration is right, and a refusal if not.
-- **A longer title is a doubt, whatever the duration is.** "Second Foundation" is not "Foundation": other words that are
-  in one name with the title, without a mark between them, make another book. The same start with another end is a doubt
-  too: "Tides: High Wind" is not "Tides: Low Water". What the book explains (its author, its reader, its series, its
-  number) is never another word.
+  its duration. `check.rs` has one table for the last two. Tags that name another book are a doubt if the duration is
+  right, and a refusal if not. Another volume of the series, without the title, is refused in both cases.
+- **The name of an album is read as the one of a release**, with `choose::says`: there is one dictionary, and a word
+  that nothing explains is a doubt here too. But a file has other tags, so the author and the language may be missing in
+  an album. The start of a title alone, "Tides" for "Tides: Low Water", is enough with the right duration, and so is
+  "Tides (Abridged)". The exact title of the catalogue is never the one of another book.
 - **A doubt is not the fault of the release.** The files are whole and may be the book, so a person decides, and nothing
   is deleted. What a person accepts goes in as it is, all the files in their order, unless one of them is broken. After
   a refusal, the next release may be better.
-- **A title is compared in one pass.** What is known of the book is taken out of the text once, the longest first, and
-  what remains tells the rest. A number, a volume or a part that remains is always a doubt: another volume is often as
-  long. A rule with a search through the combinations was too clever, and could take years.
 - A folder with several books gives the right one only if everything that is left out is another book. There the title
-  must be alone: "Fondation et Empire" is not "Fondation".
+  must be whole, and nothing in the name may be a doubt.
 - **One rename shows the book.** It is made ready in a hidden folder beside its place, whose name is always the same
   for the same book. The next run removes what a crash left there. If the crash came after the rename, the next run
   finds the same book with the same files in its place, and only reads it.
