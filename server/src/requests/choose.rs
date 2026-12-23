@@ -136,8 +136,11 @@ pub(super) fn says(name: &str, book: &Book) -> Says {
     }
     // How long the files are tells whether they are all of it. "other_title" is
     // also the reason when there is no title.
-    let is_less = |reason: &&str| {
-        matches!(*reason, "other_title" | "title_cut" | "maybe_incomplete" | "abridged")
+    let is_less = |reason: &&str| match *reason {
+        "other_title" | "title_cut" | "maybe_incomplete" | "abridged" => true,
+        // "Audiobook" does not have the number of the second volume either.
+        "volume_missing" => reading.title == Title::Missing,
+        _ => false,
     };
     let is_only_less = reading.parts.is_empty() && opinion.reasons.iter().all(is_less);
     // "Autobiography" and "Roman" are titles when nothing else is.
