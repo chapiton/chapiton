@@ -235,6 +235,38 @@ test('after the sign-in, the address says which page this is', async ({ page, ch
 	await expect(page.getByRole('heading', { name: 'Romans' })).toBeVisible();
 });
 
+test('Back and Forward show the page of the address', async ({ page, chapiton }) => {
+	await setUp(page, chapiton);
+	await page.goto('/');
+	await page.getByRole('link', { name: 'Demandes' }).click();
+	await signOut(page, 'Zoé');
+	await page.getByRole('button', { name: 'Quelqu’un d’autre' }).click();
+	await page.getByLabel('Votre nom').fill('Zoé');
+	await page.getByLabel('Mot de passe', { exact: true }).fill(password);
+	await page.getByRole('button', { name: 'Se connecter' }).click();
+	const title = page.locator('h1');
+	await expect(title).toHaveText('Accueil');
+
+	const move = async (way: 'back' | 'forward', path: string, text: string) => {
+		await page.evaluate((way) => {
+			(document.activeElement as HTMLElement).blur();
+			history[way]();
+		}, way);
+		await expect(title).toBeFocused();
+		await expect(title).toHaveText(text);
+		await expect(page).toHaveURL(path);
+	};
+	// The names were there: whoever is in goes on to the first page.
+	await move('back', '/', 'Accueil');
+	await move('back', '/requests', 'Demandes');
+	await move('back', '/', 'Accueil');
+	await move('forward', '/requests', 'Demandes');
+	await move('forward', '/', 'Accueil');
+	await move('forward', '/', 'Accueil');
+	await move('back', '/', 'Accueil');
+	await move('back', '/requests', 'Demandes');
+});
+
 test('a name is taken off this device, and nothing else', async ({ page, chapiton }) => {
 	await setUp(page, chapiton);
 	await page.goto('/requests');
