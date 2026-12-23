@@ -1193,6 +1193,41 @@ async fn the_disk_of_another_server_is_not_learned() {
     assert_eq!(home.count("select count(*) from item").await, 3);
 }
 
+/// The backup is from before the number, and somebody changed the folder since.
+#[tokio::test]
+async fn one_book_that_is_still_there_is_enough_to_learn_a_number() {
+    let forget = "delete from setting where key like 'folder.%'";
+    let home = two_books().await;
+    let rename = |from: &str, to: &str| {
+        fs::rename(home.library.join(from), home.library.join(to)).unwrap();
+    };
+    home.write(forget).await;
+    rename("Zoé Durand/Le Phare", "Le Phare");
+    home.scan().await;
+    assert_eq!((home.state().await, home.count(NUMBERS).await), ((vec![], 0), 1));
+
+    // Both have moved: a person has to say it, and nothing is lost.
+    home.write(forget).await;
+    rename("Le Phare", "Un");
+    rename("Zoé Durand", "Deux");
+    home.scan().await;
+    assert_eq!(home.state().await, (vec![UNKNOWN.to_owned()], 0));
+    assert_eq!(home.accept(&home.library).await, StatusCode::NO_CONTENT);
+    home.scan().await;
+    assert_eq!((home.state().await, home.count(NUMBERS).await), ((vec![], 0), 1));
+    assert_eq!(home.count("select count(*) from item").await, 2);
+
+    // Nobody expects a book that is missing.
+    for name in ["Un", "Deux"] {
+        fs::remove_dir_all(home.library.join(name)).unwrap();
+    }
+    home.scan().await;
+    assert_eq!(home.state().await, (vec![], 2));
+    home.write(forget).await;
+    home.scan().await;
+    assert_eq!((home.state().await, home.count(NUMBERS).await), ((vec![], 2), 1));
+}
+
 /// Only an administrator says that a file by which nothing is recognised may go.
 #[tokio::test]
 async fn a_hidden_file_without_a_number_stays_until_somebody_accepts() {
