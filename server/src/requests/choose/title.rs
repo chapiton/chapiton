@@ -5,16 +5,16 @@
 //! them, the way that releases are made explains others, and one word that is
 //! left is enough for a doubt.
 
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use super::{
     book::{Book, Name, Phrase},
     words::{
-        AROUND_LANGUAGES, ARTICLES, BITRATES, BY, CODES, DICTIONARY, DISCS, FORMATS, JOINERS,
-        LETTERS, NOT_ENGLISH, OF, PARTS, SERIES, SEVERAL, Sense, TO, UNITS, USUAL_BITRATES,
-        VOLUMES,
+        AROUND_LANGUAGES, ARTICLES, BITRATES, BY, CODES, DICTIONARY, DISCS, FORMATS, HOURS,
+        JOINERS, LETTERS, MINUTES, NOT_ENGLISH, OF, PARTS, SERIES, SEVERAL, Sense, TO, UNITS,
+        USUAL_BITRATES, VOLUMES, has_sense,
     },
 };
 use crate::text::fold;
@@ -90,13 +90,11 @@ pub struct Text {
     languages: Vec<&'static str>,
     speaks: Vec<&'static str>,
     kbps: Option<u32>,
+    lasts: Vec<RangeInclusive<i64>>,
     /// The end of each "read by".
     readers: Vec<usize>,
     /// It is the title of the book, and not of a release.
     is_of_book: bool,
-    /// A genre is a part of the title: "Contes noirs : Horreur" is not "Contes
-    /// noirs : Policier".
-    keeps_genre: bool,
 }
 
 /// Whether it separates more than two words of one name.
@@ -157,6 +155,11 @@ fn digits(text: &str) -> Option<u32> {
     text.parse().ok().filter(|_| is_number)
 }
 
+/// Whether it may be the minutes or the seconds of a clock: "02".
+fn is_sixtieth(text: &str) -> bool {
+    text.len() == 2 && digits(text).is_some_and(|number| number < 60)
+}
+
 /// "t02", with the letters that may come before the number.
 fn after_letters<'a>(text: &'a str, letters: &str) -> Option<&'a str> {
     text.strip_prefix(letters).filter(|rest| digits(rest).is_some())
@@ -168,7 +171,7 @@ impl Text {
     }
 
     pub fn of_book(text: &str) -> Self {
-        let mut text = Self { is_of_book: true, keeps_genre: true, ..Self::new(text) };
+        let mut text = Self { is_of_book: true, ..Self::new(text) };
         // "I, Lantern" is one name, and not the first volume of "Lantern".
         let is_letter = LETTERS[0].contains(&text.text(0));
         if is_letter && text.words.get(1).is_some_and(|word| word.gap.trim() == ",") {
@@ -192,6 +195,13 @@ impl Text {
         self.words.get(at).map(|word| word.role)
     }
 
+    pub fn series(&self, at: usize) -> Option<usize> {
+        match self.role(at) {
+            Some(Role::Series(series)) => Some(series),
+            _ => None,
+        }
+    }
+
     fn is_unknown(&self, at: usize) -> bool {
         self.role(at) == Some(Role::Unknown)
     }
@@ -206,7 +216,7 @@ impl Text {
         !self.breaks(at) || self.words.get(at).is_some_and(|word| word.gap.trim() == ",")
     }
 
-    fn set(&mut self, range: Range<usize>, role: Role) {
+    pub fn set(&mut self, range: Range<usize>, role: Role) {
         for word in &mut self.words[range] {
             word.role = role;
         }
@@ -277,8 +287,8 @@ impl Text {
         let entries = DICTIONARY.iter().filter_map(|(sense, languages, words)| {
             let is_alone = |length: &usize| self.breaks(at) && self.breaks(at + length);
             let is_used = |length: &usize| match sense {
-                Sense::Label => is_alone(length),
-                Sense::Genre => is_alone(length) && !self.keeps_genre,
+                // "Contes noirs : Horreur" is not "Contes noirs : Policier".
+                Sense::Label | Sense::Genre => is_alone(length) && !self.is_of_book,
                 _ => true,
             };
             let length = words.iter().filter_map(|words| starts(words)).filter(is_used).max()?;
@@ -336,7 +346,8 @@ impl Text {
         let mut names = VOLUMES.iter().chain(&PARTS).chain(&DISCS);
         let is_volume =
             at > 0 && self.is_unknown(at - 1) && names.any(|(name, _)| *name == self.text(at - 1));
-        if length == 0 || !self.is_unknown(at) || is_volume {
+        // "61 Hours" is the title of a book, and not how long it lasts.
+        if length == 0 || !self.is_unknown(at) || is_volume || self.is_of_book {
             return None;
         }
         let (number, glued) = text.split_at(length);
@@ -347,25 +358,32 @@ impl Text {
         }
         let number = digits(number)?;
         if self.is_year(at) {
-            if self.is_of_book || self.follows_year(at + 1) {
+            if self.follows_year(at + 1) {
                 return None;
             }
             self.set(at..at + 1, Role::Technical);
             return Some(at + 1);
         }
+        if let Some(lasts) = self.clock(at) {
+            self.lasts.push(lasts);
+            self.set(at..at + 3, Role::Technical);
+            return Some(at + 3);
+        }
         let (unit, mut end) = match glued {
             "" => self.unit(at + 1),
             glued => (glued, at + 1),
         };
-        // "12h30" and "12h30m".
-        let is_time = unit
-            .strip_prefix('h')
-            .is_some_and(|minutes| digits(minutes.trim_end_matches(char::is_alphabetic)).is_some());
+        if (unit != "m" || !glued.is_empty())
+            && let Some((lasts, end)) = self.lasts(i64::from(number), unit, end)
+        {
+            self.lasts.push(lasts);
+            self.set(at..end, Role::Technical);
+            return Some(end);
+        }
         let is_unit = match unit {
-            "m" => !glued.is_empty(),
             // "Les Nuits 2 CD" may be the second volume.
             "cd" => !glued.is_empty() || !self.follows_name(at),
-            unit => is_time || UNITS.contains(&unit),
+            unit => UNITS.contains(&unit),
         };
         let mut is_bitrate = BITRATES.contains(&unit);
         if is_bitrate && self.words.get(end).is_some_and(|w| w.text == "s" && w.gap == "/") {
@@ -382,6 +400,62 @@ impl Text {
             self.set(at..end, Role::Technical);
             end
         })
+    }
+
+    /// The least and the most minutes that "12h30" or "750 min" says, and where it
+    /// ends. `end` is the end of its first unit.
+    fn lasts(&self, number: i64, unit: &str, end: usize) -> Option<(RangeInclusive<i64>, usize)> {
+        if MINUTES.contains(&unit) {
+            return Some((number..=number, end));
+        }
+        let glued = unit.strip_prefix('h').map(|rest| rest.trim_end_matches(char::is_alphabetic));
+        let minutes = match glued.and_then(digits) {
+            Some(minutes) => Some((minutes, end)),
+            None if unit == "h" && self.is_bare_minutes(end) => {
+                digits(self.text(end)).map(|minutes| (minutes, end + 1))
+            }
+            None if HOURS.contains(&unit) => self.minutes(end),
+            None => return None,
+        };
+        let hours = number * 60;
+        Some(match minutes {
+            Some((minutes, end)) => (hours + i64::from(minutes)..=hours + i64::from(minutes), end),
+            // "12h" is 12 h 50, or 11 h 40.
+            None => (hours - 30..=hours + 59, end),
+        })
+    }
+
+    /// The end of "12 h 30 min", "12 hours, 30 minutes" and "12 hours and 30 minutes".
+    fn minutes(&self, at: usize) -> Option<(u32, usize)> {
+        let at = at + usize::from(self.words.get(at).is_some_and(|word| word.is_sign));
+        let text = self.text(at);
+        let number = text.trim_end_matches(char::is_alphabetic);
+        let (unit, end) = match &text[number.len()..] {
+            "" => (self.text(at + 1), at + 2),
+            unit => (unit, at + 1),
+        };
+        let is_here = self.touches(at) && self.is_unknown(at) && MINUTES.contains(&unit);
+        digits(number).filter(|_| is_here).map(|minutes| (minutes, end))
+    }
+
+    /// "02" in "21 h 02", but not "48" in "21 h 48 kbps".
+    fn is_bare_minutes(&self, at: usize) -> bool {
+        let unit = self.unit(at + 1).0;
+        self.is_unknown(at)
+            && !self.breaks(at)
+            && is_sixtieth(self.text(at))
+            && !self.is_usual_bitrate(at)
+            && ![&UNITS[..], &BITRATES, &MINUTES].iter().any(|units| units.contains(&unit))
+    }
+
+    /// The minutes that "21:02:15" says.
+    fn clock(&self, at: usize) -> Option<RangeInclusive<i64>> {
+        let is_next = |at: usize| {
+            self.words.get(at).is_some_and(|word| word.gap == ":" && is_sixtieth(&word.text))
+        };
+        let hours = digits(self.text(at)).filter(|_| is_next(at + 1) && is_next(at + 2))?;
+        let minutes = i64::from(hours) * 60 + i64::from(digits(self.text(at + 1))?);
+        Some(minutes..=minutes + 1)
     }
 
     fn is_number(&self, at: usize) -> bool {
@@ -491,7 +565,12 @@ impl Text {
             _ => None,
         };
         let sides = [at.checked_sub(1).and_then(|at| self.role(at)), self.role(end)];
-        let is_beside = sides.iter().flatten().any(|role| role.is_name());
+        // "Zoé Marin : 3 jours" is not the third volume.
+        let starts_title = self.is_of_book
+            && self.breaks(at)
+            && !self.breaks(end)
+            && !sides[1].is_some_and(Role::is_name);
+        let is_beside = !starts_title && sides.iter().flatten().any(|role| role.is_name());
         // A release may end with any number, but "Les Nuits 2" is a second volume.
         let is_alone = self.breaks(end) && (self.breaks(at) || self.is_of_book);
         if !(is_named || total.is_some() || last > number || is_beside || is_alone) {
@@ -704,12 +783,14 @@ impl Text {
                 && (self.words[start - 1].is_sign
                     || self.role(start - 1) == Some(Role::Title)
                         && JOINERS.contains(&self.text(start)));
-            let is_article = name.start - start == 1 && !is_title && !is_linked;
+            let is_followed =
+                !self.breaks(name.end) && self.is_unknown(name.end) && says(self, name.end);
+            // "The Lantern Series", but "The Lantern" alone may not be "Lantern".
+            let has_article = is_followed && ARTICLES.contains(&self.text(start));
+            let is_article = name.start - start == 1 && !is_linked && (!is_title || has_article);
             if is_led || is_after_number || is_article {
                 self.set(start..name.start, Role::Known);
             }
-            let is_followed =
-                !self.breaks(name.end) && self.is_unknown(name.end) && says(self, name.end);
             if is_followed {
                 self.words[name.end].role = Role::Known;
             }
@@ -732,6 +813,20 @@ impl Text {
         runs
     }
 
+    /// The name of a series, with the small words that the title has before it.
+    pub fn with_small_words(&self, name: Range<usize>) -> Range<usize> {
+        let mut start = name.start;
+        let is_small = |text: &str| ARTICLES.contains(&text) || JOINERS.contains(&text);
+        while start > 0 && !self.breaks(start) && is_small(self.text(start - 1)) {
+            start -= 1;
+        }
+        // "de" is not a part of "Le cycle de la Tour".
+        if start > 0 && !self.breaks(start) && SERIES.contains(&self.text(start - 1)) {
+            start += usize::from(JOINERS.contains(&self.text(start)));
+        }
+        start..name.end
+    }
+
     /// "MP3-TEAM": the name of who made it comes last.
     fn read_team(&mut self) {
         let Some(last) = self.words.len().checked_sub(1).filter(|last| *last > 0) else { return };
@@ -751,10 +846,7 @@ impl Text {
     /// "La trilogie du sel", where a series alone may also be its first volume.
     fn names_series_alone(&self) -> bool {
         let says = |word: &Word| {
-            let is_pack = |(sense, _, words): &(Sense, _, &[&str])| {
-                *sense == Sense::Pack && words.contains(&word.text.as_str())
-            };
-            SERIES.contains(&word.text.as_str()) || DICTIONARY.iter().any(is_pack)
+            SERIES.contains(&word.text.as_str()) || has_sense(&word.text, Sense::Pack)
         };
         let has = |role: Role| self.words.iter().any(|word| word.role == role);
         let is_series = |word: &&Word| matches!(word.role, Role::Series(_));
@@ -763,7 +855,7 @@ impl Text {
 
     /// "Cendre / Cendre et Braise": the first volume of a series often has the
     /// name of the series.
-    fn has_two_books(&self) -> bool {
+    pub fn has_two_books(&self) -> bool {
         let names = self.runs(Role::is_name);
         names.windows(2).any(|pair| {
             let (end, start) = (pair[0].end, pair[1].start);
@@ -870,15 +962,21 @@ pub struct Reading {
     pub speaks: Vec<&'static str>,
     pub is_foreign: bool,
     pub kbps: Option<u32>,
+    /// The least and the most minutes, for each time that it says how long it lasts.
+    pub lasts: Vec<RangeInclusive<i64>>,
     /// Whether the reader is the one of the book, if it names one.
     pub narrator: Option<bool>,
 }
 
 impl Reading {
     pub fn new(title: &str, book: &Book) -> Self {
-        let mut text = Text { keeps_genre: book.has_genre, ..Text::new(title) };
+        let mut text = Text::new(title);
         let title = text.read_names(book);
         text.read_words();
+        // Not before: "[Roman policier]" is one genre.
+        for label in &book.labels {
+            text.claim(label, Role::Known);
+        }
         text.read_numbers(book.title_series);
         text.read_readers(&book.narrators);
         let has_author = text.read_authors(&book.authors);
@@ -908,7 +1006,7 @@ impl Reading {
             is_pack: has(Role::Pack)
                 || !text.ranges.is_empty()
                 || is_all_of_it
-                || text.has_two_books(),
+                || (text.has_two_books() && !book.is_like_two),
             is_unclear,
             is_foreign: text.words.iter().any(|word| {
                 let is_person =
@@ -923,6 +1021,7 @@ impl Reading {
             languages: text.languages,
             speaks: text.speaks,
             kbps: text.kbps,
+            lasts: text.lasts,
         }
     }
 }

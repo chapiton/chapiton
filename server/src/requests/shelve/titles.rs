@@ -205,6 +205,25 @@ mod tests {
         }
     }
 
+    /// Without a title, a number that is missing says nothing.
+    #[test]
+    fn what_a_name_says_of_a_second_volume() {
+        for (title, series) in
+            [("Le Phare, tome 2", "Les Marées"), ("Le Phare", "Le Phare"), ("Tome 2", "Le Phare")]
+        {
+            let known = Known::new(&book(title, series, "2"));
+            for name in ["", "Zoé Durand", "Audiobook", "CD 1", "2019", "21 h 02", "21:02:15"] {
+                assert_eq!(known.says(name), Says::Nothing, "{title}, {series} <- {name}");
+            }
+            assert_eq!(known.says("Le Phare 2"), Says::ThisBook, "{title}, {series}");
+            for name in ["Le Phare, tome 1", "Tome 1", "Roman"] {
+                assert!(known.says(name) >= Says::Doubt, "{title}, {series} <- {name}");
+            }
+        }
+        // It may be the first volume.
+        assert_eq!(Known::new(&book("Le Phare, tome 2", "", "")).says("Le Phare"), Says::Doubt);
+    }
+
     #[test]
     fn the_exact_title_is_never_the_one_of_another_book() {
         for title in [

@@ -243,17 +243,27 @@ only `Good` is taken without a person.
   the title, without a mark between them, it makes another title. So there is no list of what tells two books apart:
   nobody could finish it. A new word in the dictionary must be one that no title depends on, or always make a doubt, or
   be a `Genre`: "[Policier]" is one, "Le Vent policier" is another title. When the subtitle of the book is a genre,
-  another genre is a doubt.
+  another genre is a doubt. "Roman" and "Fiction" say too little for that: they are only a `Label`.
 - **Small words count like the others**: "Le Jour de la nuit" is not "Le Jour et la nuit", and one author may write "Une
   nuit" and "La Nuit". They are only left out between the name of a series and the rest of a title: "Zoé Marin à l'école"
   is also "Zoé Marin 1 - L'école".
 - A number is a volume, a part, or a doubt. The catalogue writes it in the title, in the subtitle or in the series:
-  `Book` finds it in all three. Two years ("1939-1949") tell which book it is, one year does not.
+  `Book` finds it in all three. Two years ("1939-1949") tell which book it is, one year does not. A number that
+  is not 1 must also be in the release when the title does not tell the volume by itself: it stands beside the title ("Le
+  Phare, tome 2") or the title is the name of the series ("Le Phare : La Trilogie du Phare 2"). "Le Phare" alone is how
+  people write the first volume. But "Le Jour de sel (Les Marées 2)" is enough without its number. What stands behind the
+  series ("The Lantern 2: A Story of Salt") may be the subtitle of all the volumes: a release that names the series
+  needs the number too.
+- What the catalogue writes behind the name of a series may be a title or a subtitle. "A Thriller" is a subtitle. For the
+  others, a release that only says "The Lantern" is a doubt when the book may be the first volume.
+- "61 Hours", "1793" and "128 kbps" are words like the others in the title of the catalogue. In a release, the title of
+  the book is looked for first, and what is left may say how the release was made.
 - A book that is several volumes is always a doubt: nobody writes in the same way which volumes it holds.
 - The language is what the title names, else the one of its technical words ("lu par"), else the one of the site. But
   Prowlarr says "en-US" for the sites that hold every language. There, what says nothing is in English, unless its title
   or the other releases of the site show that it may not be.
-- A size is only judged against the duration of the catalogue, never by itself.
+- A size is only judged against the duration of the catalogue, never by itself. So is a duration in a title: "Zoé Marin -
+  61 Hours" may be another book, and is a doubt unless "Zoé Marin" is known to last about as long.
 
 ## From a download to the library
 
