@@ -23,6 +23,9 @@
 	const byPasskey = new Work();
 	const byPassword = new Work();
 
+	/** The way back from there does not lead here: it would only send them on again. */
+	const enter = (address: string) => goto(address, { replace: true });
+
 	/** With `id`, only this passkey. */
 	const withPasskey = (id?: string) =>
 		byPasskey.run(
@@ -30,7 +33,7 @@
 				const passkey = await use((await challenge()).challenge, id);
 				const { user } = await signIn({ passkey });
 				remember(user, { passkey: passkey.credential_id });
-				await goto(to);
+				await enter(to);
 			},
 			{ passkey: ({ reason }) => reason === 'passkey' && text.refusedPasskey }
 		);
@@ -38,7 +41,10 @@
 	/** Whatever goes wrong with their passkey, the other ways in come next. */
 	async function choose(person?: Known) {
 		name = person?.name ?? '';
+		// What the one before them typed is not theirs to see.
+		password = '';
 		byPasskey.clear();
+		byPassword.clear();
 		if (possible && person?.passkey) {
 			if (await withPasskey(person.passkey)) return;
 			// It was removed: next time, the password comes at once.
@@ -54,7 +60,7 @@
 		const { user } = await signIn({ name, password });
 		remember(user);
 		const next = (await offersPasskey(user)) ? `/passkey?${new URLSearchParams({ to })}` : to;
-		await goto(next);
+		await enter(next);
 	}
 
 	/** Once for each person on this device. */

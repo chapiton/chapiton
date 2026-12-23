@@ -1,4 +1,4 @@
-import { call, expect, password, setUp, test } from './chapiton.ts';
+import { call, expect, goBack, password, setUp, test } from './chapiton.ts';
 
 test('from the code of the log to the home page, with a password', async ({ page, chapiton }) => {
 	await page.goto('/library');
@@ -33,7 +33,7 @@ test('from the code of the log to the home page, with a password', async ({ page
 	await expect(page.getByRole('heading', { name: 'Accueil' })).toBeFocused();
 
 	// The way back does not lead to the first start any more.
-	await page.goBack();
+	await goBack(page);
 	await expect(page.getByRole('heading', { name: 'Accueil' })).toBeVisible();
 });
 
@@ -66,15 +66,39 @@ test('a wrong password, then the right one, then back to where they were', async
 	await field.fill(password);
 	await field.press('Enter');
 	await expect(visitor).toHaveURL('/display');
+	// At once, and not to the sign-in, which would only send them here again.
+	await visitor.getByRole('button', { name: 'Retour' }).click();
+	await expect(visitor.getByRole('heading', { name: 'Accueil' })).toBeVisible();
 });
 
-test('no other site after the sign-in', async ({ page, chapiton, visitor }) => {
+for (const to of ['//example.org/', '/%5Cexample.org/', '/%09/example.org/']) {
+	test(`no other site after the sign-in: ${to}`, async ({ page, chapiton, visitor }) => {
+		await setUp(page, chapiton);
+		await visitor.goto(`/sign-in?to=${to}`);
+		await visitor.getByLabel('Votre nom').fill('Zoé');
+		await visitor.getByLabel('Mot de passe', { exact: true }).fill(password);
+		await visitor.getByRole('button', { name: 'Se connecter' }).click();
+		await expect(visitor).toHaveURL('/');
+		// The same for whoever is in already.
+		await visitor.goto(`/sign-in?to=${to}`);
+		await expect(visitor).toHaveURL('/');
+	});
+}
+
+test('what somebody typed is not there for the next name', async ({ page, chapiton }) => {
 	await setUp(page, chapiton);
-	await visitor.goto('/sign-in?to=//example.org/');
-	await visitor.getByLabel('Votre nom').fill('Zoé');
-	await visitor.getByLabel('Mot de passe', { exact: true }).fill(password);
-	await visitor.getByRole('button', { name: 'Se connecter' }).click();
-	await expect(visitor).toHaveURL('/');
+	await page.goto('/');
+	await page.getByRole('button', { name: 'Zoé' }).click();
+	await page.getByRole('button', { name: 'Se déconnecter' }).click();
+	await page.getByRole('button', { name: 'Zoé' }).click();
+	const field = page.getByLabel('Mot de passe', { exact: true });
+	await field.fill('pas celui-là');
+	await field.press('Enter');
+	await expect(page.getByText('ne vont pas ensemble')).toBeVisible();
+	await page.goBack();
+	await page.getByRole('button', { name: 'Quelqu’un d’autre' }).click();
+	await expect(field).toHaveValue('');
+	await expect(page.getByText('ne vont pas ensemble')).toBeHidden();
 });
 
 test('too many tries', async ({ page, chapiton, visitor }) => {
@@ -96,7 +120,7 @@ test('signing out, then the way back shows nothing', async ({ page, chapiton }) 
 	await page.getByRole('button', { name: 'Zoé' }).click();
 	await page.getByRole('button', { name: 'Se déconnecter' }).click();
 	await expect(page.getByRole('heading', { name: 'Qui écoute ?' })).toBeVisible();
-	await page.goBack();
+	await goBack(page);
 	await expect(page.getByRole('heading', { name: 'Qui écoute ?' })).toBeVisible();
 
 	await page.getByRole('button', { name: 'Zoé' }).click();

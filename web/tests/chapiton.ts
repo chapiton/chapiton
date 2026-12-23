@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs';
 import { createServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
-import { test as base, type Page } from '@playwright/test';
+import { expect, test as base, type Page } from '@playwright/test';
 import { preview } from 'vite';
 
 /** Another server: `CHAPITON_BIN=/path/to/chapiton pnpm test`. */
@@ -117,6 +117,14 @@ export async function call<T>(page: Page, method: string, path: string, data?: u
 /** Makes the first account, and signs this page in, without the forms. */
 export const setUp = (page: Page, { code }: Chapiton, name = 'Zoé') =>
 	call(page, 'POST', '/setup', { code, name, password });
+
+/** The way back, to its end: only then does the new title get the focus. The page
+ * before may have the same one, and would be taken for the new one. */
+export async function goBack(page: Page) {
+	await page.evaluate(() => (document.activeElement as HTMLElement).blur());
+	await page.goBack();
+	await expect(page.locator('h1')).toBeFocused();
+}
 
 /** A device that asks for no face and no finger. Its owner can also close the
  * window of the system, or not be recognised: the browser says the same. */

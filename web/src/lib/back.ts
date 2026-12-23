@@ -11,5 +11,6 @@ export function goBack(otherwise: string) {
  * sends must not lead elsewhere through it. */
 export function destination(url: { searchParams: { get(name: string): string | null } }) {
 	const to = url.searchParams.get('to') ?? '/';
-	return /^\/(?![/\\])/.test(to) ? to : '/';
+	// Browsers skip tabs and ends of lines in an address: "/<tab>/other" is "//other".
+	return /^\/(?![/\\])[^\t\n\r]*$/.test(to) ? to : '/';
 }
