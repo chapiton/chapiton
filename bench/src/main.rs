@@ -11,6 +11,7 @@ use std::{
     net::TcpListener,
     path::Path,
     process::{Child, Command},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -20,6 +21,7 @@ use chapiton::{
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
+use tokio::signal::unix::{SignalKind, signal};
 
 const BOOKS: usize = 10_000;
 const AUTHORS: usize = 500;
@@ -32,6 +34,10 @@ const PEAK_MIB: f64 = 16.0;
 const SOUND: &[u8] = include_bytes!("../../server/tests/fixtures/plain.mp3");
 
 type Outcome<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+/// Somebody stops the bench. It then ends as after an error, and leaves neither
+/// a server nor its folders.
+static STOPPED: AtomicBool = AtomicBool::new(false);
 
 /// Stops the server whatever happens.
 struct Server {
@@ -50,6 +56,7 @@ impl Drop for Server {
 
 fn main() -> Outcome<()> {
     let binary = std::env::args().nth(1).unwrap_or_else(|| "target/release/chapiton".to_owned());
+    wait_for_a_stop()?;
     let (books, data) = (tempfile::tempdir()?, tempfile::tempdir()?);
     write_books(books.path())?;
 
@@ -96,6 +103,30 @@ fn main() -> Outcome<()> {
     Ok(())
 }
 
+/// On a thread of its own.
+fn wait_for_a_stop() -> Outcome<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
+    let mut terminate = {
+        let _inside = runtime.enter();
+        signal(SignalKind::terminate())?
+    };
+    std::thread::spawn(move || {
+        runtime.block_on(async {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        });
+        STOPPED.store(true, Ordering::Relaxed);
+    });
+    Ok(())
+}
+
+/// Everything that lasts asks it again and again.
+fn go_on() -> Outcome<()> {
+    if STOPPED.load(Ordering::Relaxed) { Err("stopped".into()) } else { Ok(()) }
+}
+
 impl Server {
     fn start(binary: &str, books: &Path, data: &Path) -> Outcome<Self> {
         let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
@@ -119,6 +150,7 @@ impl Server {
 
     /// In MiB, now.
     fn memory(&mut self) -> Outcome<f64> {
+        go_on()?;
         let (now, peak) = memory(self.child.id())?;
         self.peak = self.peak.max(peak);
         Ok(now)
@@ -157,6 +189,7 @@ fn write_books(root: &Path) -> Outcome<()> {
     };
     let picture = picture()?;
     for number in 0..BOOKS {
+        go_on()?;
         // Not in the order of their folders, as in a real library.
         let title = format!("livre {:05}", number * 7919 % BOOKS);
         let author = format!("auteur {}", number % AUTHORS);
