@@ -7,9 +7,23 @@
 		<meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff" />
 		<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111418" />
 		<link rel="icon" href="%sveltekit.assets%/favicon.svg" />
+		<!-- What the last person chose, before anything is drawn. Written by
+		     src/lib/display.svelte.ts. -->
+		<script>
+			try {
+				const display = JSON.parse(localStorage.getItem('chapiton.display'));
+				Object.assign(document.documentElement.dataset, display);
+			} catch {}
+		</script>
 		<!-- Drawn before anything else is loaded, so it repeats a few colours of
 		     app.css. src/lib/splash.ts hides it and shows it again. -->
 		<style>
+			:root[data-colours='light'] {
+				color-scheme: light;
+			}
+			:root[data-colours='dark'] {
+				color-scheme: dark;
+			}
 			#splash {
 				--ground: light-dark(#ffffff, #111418);
 				--ink: light-dark(#14181f, #f3f5f7);
@@ -48,7 +62,8 @@
 			@keyframes python-body{0%{stroke-dashoffset:1;animation-timing-function:cubic-bezier(.55,0,.25,1)}40%,100%{stroke-dashoffset:0}}
 			@keyframes python-head{0%{offset-distance:0%;animation-timing-function:cubic-bezier(.55,0,.25,1)}40%,100%{offset-distance:100%}}
 			@keyframes python-tongue{0%,39%{transform:translateY(-37px);animation-timing-function:cubic-bezier(.3,0,.3,1)}48%{transform:translateY(0);animation-timing-function:ease-out}51%{transform:translateY(-3.5px);animation-timing-function:ease-in}54%,100%{transform:translateY(0)}}
-			@media (prefers-reduced-motion:reduce){.python,.python *{animation:none!important}}
+			[data-motion='less'] :is(.python,.python *){animation:none}
+			@media (prefers-reduced-motion:reduce){:root:not([data-motion='usual']) :is(.python,.python *){animation:none}}
 		</style>
 		%sveltekit.head%
 	</head>

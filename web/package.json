@@ -13,13 +13,17 @@
 	"scripts": {
 		"dev": "vite dev",
 		"build": "vite build",
-		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings"
+		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
+		"test": "vite build && playwright test"
 	},
 	"devDependencies": {
+		"@axe-core/playwright": "4.14.1",
 		"@fontsource-variable/figtree": "5.3.1",
+		"@playwright/test": "1.65.0",
 		"@sveltejs/adapter-static": "^4.0.2",
 		"@sveltejs/kit": "^3.6.0",
 		"@sveltejs/vite-plugin-svelte": "^7.4.0",
+		"@types/node": "^24.19.5",
 		"svelte": "^5.63.0",
 		"svelte-check": "^4.8.2",
 		"typescript": "^6.0.3",

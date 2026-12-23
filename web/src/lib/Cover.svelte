@@ -15,7 +15,7 @@
 </script>
 
 <script lang="ts">
-	import type { Item } from '#lib/api.ts';
+	import type { Item } from '#lib/api/library.ts';
 
 	let { item }: { item: Item } = $props();
 </script>
