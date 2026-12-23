@@ -29,7 +29,7 @@ use serde::{
 };
 use sha2::{Digest, Sha256};
 
-use super::{ed25519, random};
+use super::random;
 use crate::{Error, Result};
 
 pub const CHALLENGE: Duration = Duration::from_secs(5 * 60);
@@ -50,7 +50,6 @@ const MAX_KEY: usize = 1100;
 const MAX_SIGNATURE: usize = 1024;
 
 const RSA_BITS: std::ops::RangeInclusive<u32> = 2048..=8192;
-const EDDSA: i64 = -8;
 const RSA: i64 = -257;
 
 // The flags of an authenticator.
@@ -241,7 +240,7 @@ fn new_id(authenticator_data: &[u8]) -> Option<&[u8]> {
 
 fn parse_key(algorithm: i64, key: &[u8]) -> Option<ParsedPublicKey> {
     let algorithm: &'static dyn VerificationAlgorithm = match algorithm {
-        EDDSA => &ED25519,
+        -8 => &ED25519,
         -7 => &ECDSA_P256_SHA256_ASN1,
         RSA => &RSA_PKCS1_2048_8192_SHA256,
         _ => return None,
@@ -251,14 +250,11 @@ fn parse_key(algorithm: i64, key: &[u8]) -> Option<ParsedPublicKey> {
 
 /// Whether a signature of this key can be right one day. The library also takes
 /// other forms of a key, and only looks at the size of an RSA one when it checks
-/// a signature, which would be too late.
+/// a signature, which would be too late. Of an Ed25519 key only the form is
+/// looked at: a wrong one harms nobody but the account that has it.
 fn is_good_key(algorithm: i64, key: &[u8]) -> bool {
     let is_whole = |der: PublicKeyX509Der| der.as_ref() == key;
     let Some(parsed) = parse_key(algorithm, key) else { return false };
-    // The library looks for the point of the other curve by itself.
-    if algorithm == EDDSA && !key.last_chunk().is_some_and(|key| ed25519::is_good(*key)) {
-        return false;
-    }
     if algorithm != RSA {
         return parsed.as_der().is_ok_and(is_whole);
     }

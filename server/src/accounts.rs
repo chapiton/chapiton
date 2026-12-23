@@ -32,7 +32,6 @@ use crate::{
     text,
 };
 
-mod ed25519;
 mod invitations;
 pub mod passkeys;
 mod webauthn;

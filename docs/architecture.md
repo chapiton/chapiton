@@ -64,8 +64,9 @@ library, and that a small home machine does not notice.
 - A restore may wait behind another one, so it looks again at who asked once it is alone.
 - **One device has one session.** Whoever comes in where somebody is signed in ends that session, in the same
   transaction. The new cookie takes the place of the old one, and nobody could end that session from there any more.
-- A key that could never sign in is refused when it is made. Later is too late: the person already relies on it. The
-  library does not see that a key of Ed25519 is no point of the curve, so `ed25519.rs` does.
+- A key that could never sign in is refused when it is made. Later is too late: the person already relies on it. One
+  kind is accepted: a key of Ed25519 that has the right form and is no good point of the curve. The library does not say
+  so before a signature. Only a broken authenticator makes one, and it never signs in, or opens only its own account.
 - Only objects with their names are read from a passkey. The library would also take a list of the values.
 - **A new way in leaves nothing of the old ones** (`close`): neither the devices, the passkeys, the password, nor the
   invitations that the account made. This is so for an invitation to an account, a password from an administrator and

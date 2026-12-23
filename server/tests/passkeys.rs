@@ -326,7 +326,6 @@ async fn a_key_that_could_never_sign_in_is_refused_at_once() {
     let mut nowhere = p256.public.clone();
     *nowhere.last_mut().unwrap() ^= 1;
     let short = rsa::PublicKey::from_der(&rsa_key.public).unwrap();
-    let number = |number| [&ed25519.public[..12], &[number], &[0; 31]].concat();
     let wrong = [
         ("another algorithm", -37, rsa_key.public.clone()),
         ("another algorithm", -35, p384.public_key().as_der().unwrap().as_ref().to_vec()),
@@ -337,8 +336,6 @@ async fn a_key_that_could_never_sign_in_is_refused_at_once() {
         ("the key of another algorithm", P256, rsa_key.public.clone()),
         ("another curve", P256, p384.public_key().as_der().unwrap().as_ref().to_vec()),
         ("a point beside the curve", P256, nowhere),
-        ("a number that is no point", ED25519, number(2)),
-        ("a point for which everybody can sign", ED25519, number(1)),
         ("only a point", P256, p256.public[26..].to_vec()),
         ("32 bytes", ED25519, raw.public_key().as_ref().to_vec()),
         ("something behind it", ED25519, [&ed25519.public[..], &[0]].concat()),
@@ -358,6 +355,39 @@ async fn a_key_that_could_never_sign_in_is_refused_at_once() {
     }
     let good = add(&server, &server.listener, ed25519.create(&given)).await;
     assert_eq!(good.status, StatusCode::CREATED);
+}
+
+/// Nothing says so when they are made. They must not stop the server, nor open another account.
+#[tokio::test]
+async fn an_ed25519_key_that_is_no_good_point_harms_nobody_else() {
+    let server = Server::start().await;
+    let real = new_key(&server, &server.admin, ED25519).await;
+    // 1 is a point for which everybody can sign, 2 is none, and the last one is above all numbers.
+    for (first, rest, weak) in [(1, 0, true), (2, 0, false), (0xff, 0xff, false)] {
+        let mut key = Key::new(ED25519);
+        key.public.truncate(12);
+        key.public.extend([&[first][..], &[rest; 31]].concat());
+        let given = own_challenge(&server, &server.listener).await;
+        let added = add(&server, &server.listener, key.create(&given)).await;
+        assert_eq!(added.status, StatusCode::CREATED, "{first}");
+
+        let signed = key.get(&challenge(&server).await);
+        assert_eq!(sign_in(&server, signed).await.status, StatusCode::UNAUTHORIZED, "{first}");
+        // The signature that is right for every text, if the key is 1.
+        let mut signed = key.get(&challenge(&server).await);
+        signed["signature"] = json!(encode(&[&[1][..], &[0; 63]].concat()));
+        let answer = sign_in(&server, signed.clone()).await;
+        if weak {
+            assert_eq!(answer.json()["user"]["id"], LISTENER);
+        } else {
+            assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{first}");
+        }
+        signed = real.get(&challenge(&server).await);
+        signed["signature"] = json!(encode(&[&[1][..], &[0; 63]].concat()));
+        assert_eq!(sign_in(&server, signed).await.status, StatusCode::UNAUTHORIZED);
+    }
+    let signed = real.get(&challenge(&server).await);
+    assert_eq!(sign_in(&server, signed).await.json()["user"]["id"], ADMIN);
 }
 
 #[tokio::test]
