@@ -61,8 +61,9 @@ pub enum Says {
     LessOrMore,
     /// Another number, volume or part, or only the series.
     Doubt,
-    /// The series, with the number of another volume.
+    /// The series with the number of another volume, and not the title.
     AnotherVolume,
+    /// Or the right one with the number of another volume: publishers count them in their own way.
     AnotherTitle,
     AnotherAuthor,
 }
@@ -150,9 +151,6 @@ impl Known {
         }
         let is_volume = |pair: &[String]| is_one_of(&VOLUMES, &pair[0]) && is_number(&pair[1]);
         let has_other_number = !found.contains(&Kind::Number) && left.windows(2).any(is_volume);
-        if is_in_series && has_other_number {
-            return Says::AnotherVolume;
-        }
         left.retain(|word| !word.is_empty());
         let is_known = left.iter().all(|word| is_one_of(&NOTES, word));
         let is_counted = left.iter().any(|word| counts(word));
@@ -160,7 +158,9 @@ impl Known {
         let [has_title, has_start, has_series, has_number] =
             [Kind::Title, Kind::Start, Kind::Series, Kind::Number]
                 .map(|kind| found.contains(&kind));
-        if has_title && is_known {
+        if is_in_series && has_other_number {
+            if has_title || has_start { Says::AnotherTitle } else { Says::AnotherVolume }
+        } else if has_title && is_known {
             Says::ThisBook
         } else if has_title || has_start {
             if is_counted { Says::Doubt } else { Says::LessOrMore }
@@ -321,12 +321,18 @@ mod tests {
                     "Les Marées, Tome 2",
                     "Les Marées T02 - La Pluie",
                     "La Pluie (Les Marées, Book 2)",
-                    "Les Marées, Tome 2 - Le Phare [French]",
                 ],
             ),
             (
                 Says::AnotherTitle,
-                &["Phare", "La Pluie", "Le Grand Phare", "French", "Les Marées, tome 1 - La Pluie"],
+                &[
+                    "Phare",
+                    "La Pluie",
+                    "Le Grand Phare",
+                    "French",
+                    "Les Marées, tome 1 - La Pluie",
+                    "Les Marées, Tome 2 - Le Phare [French]",
+                ],
             ),
         ] {
             for text in texts {
@@ -354,7 +360,7 @@ mod tests {
                 assert_eq!(known.says(text), Says::LessOrMore, "{title}: {text}");
             }
             assert_eq!(known.says("Le Phare 3"), Says::Doubt);
-            assert_eq!(known.says("Les Marées, tome 2: Le Phare"), Says::AnotherVolume);
+            assert_eq!(known.says("Les Marées, tome 2: Le Phare"), Says::AnotherTitle);
             assert_eq!(known.says("Phare"), Says::AnotherTitle);
         }
         for title in ["(Le Phare)", ": Le Phare", ":"] {

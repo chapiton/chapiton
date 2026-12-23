@@ -47,7 +47,7 @@ pub enum Shelved {
     /// - `format_not_supported`: there are only audio files that no browser plays.
     /// - `broken_file`: a file cannot be read, or its end is missing.
     /// - `other_title`: its tags name another title and the duration is wrong too, or they name
-    ///   another volume of the series.
+    ///   another volume of the series and not the title.
     /// - `other_author`: its tags name another author and the duration is wrong too.
     /// - `too_short`: the numbers of the files say that one is missing.
     /// - `several_books`: there are too many files to look at them all.

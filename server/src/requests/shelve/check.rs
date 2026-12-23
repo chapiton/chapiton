@@ -128,7 +128,8 @@ enum Duration {
 }
 
 /// What the tags and the duration say together. The name of the release is the first sign, and it
-/// was accepted before. So nothing is refused for one of these two alone, except another volume.
+/// was accepted before. So nothing is refused for one of these two alone, except another volume of
+/// the series without the title.
 fn together(tags: Says, duration: Duration) -> Checked<()> {
     use Duration::{Right, Unknown, Wrong};
     use Says::*;

@@ -521,7 +521,9 @@ async fn what_the_tags_and_the_duration_say_together() {
         // Clearly another volume of the series.
         (ROAD, "Salt and Sand, Book 2", ADA, [REFUSED, REFUSED, TITLE]),
         (ROAD, "Salt and Sand T02 - The Dry Well", ADA, [REFUSED, REFUSED, TITLE]),
-        (ROAD, "The Salt Road: A Novel (Salt and Sand, Book 2)", ADA, [REFUSED, REFUSED, TITLE]),
+        // The same with the title: another publisher may count the volumes in another way.
+        (ROAD, "The Salt Road: A Novel (Salt and Sand, Book 2)", ADA, [TITLE, REFUSED, TITLE]),
+        (ROAD, "Salt and Sand, Book 2: The Salt Road", ADA, [TITLE, REFUSED, TITLE]),
         // Another title: it may be a translation, or not be a title.
         (ROAD, "La Route du sel", ADA, [TITLE, REFUSED, TITLE]),
         (ROAD, "The Dry Well", ADA, [TITLE, REFUSED, TITLE]),
