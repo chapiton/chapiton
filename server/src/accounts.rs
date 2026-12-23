@@ -29,7 +29,7 @@ use tokio::sync::Semaphore;
 use crate::{
     Error, Result,
     app::{App, now_ms},
-    text,
+    body, text,
 };
 
 mod invitations;
@@ -449,7 +449,22 @@ pub async fn authenticate(app: &App, token: &str) -> Result<User> {
     Ok(user)
 }
 
+/// The role that a session gives now, for what goes on long after `authenticate`.
+fn role_of(connection: &Connection, session: i64) -> Result<Role> {
+    let sql = "select role from session join user on user.id = user_id
+                   where session.id = ?1 and expires_at > ?2 and disabled = 0";
+    let role = connection
+        .prepare_cached(sql)?
+        .query_row([session, now_ms()], |row| Ok(Role::parse(row.get_ref(0)?.as_str()?)))
+        .optional()?;
+    role.ok_or(Error::Unauthorized)
+}
+
 /// Lets a request through with its `User`, or answers 401.
+///
+/// Its client sends the end of it as late as it wants, so the same question is
+/// asked again then: whoever was signed out or lost their rights meanwhile changes
+/// nothing.
 pub async fn require_user(
     State(app): State<App>,
     mut request: Request,
@@ -465,8 +480,15 @@ pub async fn require_user(
         }
         authenticate(&app, token).await?
     };
+    let (session, role) = (user.session, user.role);
     request.extensions_mut().insert(user);
-    Ok(next.run(request).await)
+    let check = async move {
+        match app.db.read(move |connection| role_of(connection, session)).await? {
+            Role::Listener if role == Role::Admin => Err(Error::Forbidden),
+            _ => Ok(()),
+        }
+    };
+    Ok(body::then(request, next, check).await)
 }
 
 /// Placed inside `require_user`.

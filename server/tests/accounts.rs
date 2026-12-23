@@ -2,23 +2,15 @@
 
 mod common;
 
-use std::convert::Infallible;
-
-use axum::{
-    body::Body,
-    http::{Method, Request, StatusCode},
-};
+use axum::http::{Method, StatusCode};
 use chapiton::{
     Error,
     accounts::{self, Role},
     db::Db,
-    http,
 };
-use common::{ADMIN, LISTENER, Server};
-use futures_util::{future::join_all, stream};
-use http_body_util::BodyExt;
+use common::{ADMIN, Address, LISTENER, Server, addresses};
+use futures_util::future::join_all;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 const PASSWORD: &str = "correct horse";
 
@@ -31,69 +23,29 @@ async fn anonymous(server: &Server, method: Method, uri: &str, body: Option<Valu
     server.send(method, uri, &[("authorization", "")], body).await.status
 }
 
-/// Nobody may forget to protect a new address: this reads them in the code.
+/// Nobody may forget to protect a new address: they are read in the code.
 #[tokio::test]
 async fn every_address_needs_an_account_and_some_an_administrator() {
     let server = Server::start().await;
     let public = ["/setup", "/session", "/passkeys/challenge", "/invitation", "/invitation/look"];
+    let every = [Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE];
     let (mut checked, mut admin_only) = (0, 0);
-    let methods = [Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE];
-    for file in walk(concat!(env!("CARGO_MANIFEST_DIR"), "/src")) {
-        let code = std::fs::read_to_string(file).unwrap();
-        // The routes of administrators are written in "fn admin_routes".
-        let admin_part = code.split("pub fn admin_routes").nth(1).unwrap_or("");
-        let admin_part = admin_part.split("\n}\n").next().unwrap_or("");
-        // Each method that the text after ".route(" gives a handler to.
-        let handled = |route: &str| {
-            let route = route.split("\n}\n").next().unwrap_or("").to_owned();
-            let has = move |method: &Method| {
-                let name = format!("{}(", method.as_str().to_lowercase());
-                route.match_indices(&name).any(|(at, _)| {
-                    !route[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
-                })
-            };
-            methods.iter().filter(|method| has(method)).cloned().collect::<Vec<_>>()
-        };
-        let path_of = |route: &str| -> String {
-            route.trim_start().trim_start_matches('"').split('"').next().unwrap().to_owned()
-        };
-        for route in admin_part.split(".route(").skip(1) {
-            let uri = format!("/api/v1{}", path_of(route).replace(['{', '}'], ""));
-            let handled = handled(route);
-            assert!(!handled.is_empty(), "no method is read in {route}");
-            for method in handled {
-                let status = server.call(&server.listener, method.clone(), &uri, None).await.0;
-                assert_eq!(status, StatusCode::FORBIDDEN, "listener: {method} {uri}");
-                admin_only += 1;
-            }
+    for Address { path, methods, is_for_admins } in addresses() {
+        let uri = format!("/api/v1{}", path.replace(['{', '}'], ""));
+        for method in methods.into_iter().filter(|_| is_for_admins) {
+            let status = server.call(&server.listener, method.clone(), &uri, None).await.0;
+            assert_eq!(status, StatusCode::FORBIDDEN, "listener: {method} {uri}");
+            admin_only += 1;
         }
-        for route in code.split(".route(").skip(1) {
-            let path = path_of(route);
-            if !path.starts_with('/') || path.starts_with("/api") || path == "/healthcheck" {
-                continue;
-            }
-            let uri = format!("/api/v1{}", path.replace(['{', '}'], ""));
-            for method in &methods {
-                let status = anonymous(&server, method.clone(), &uri, None).await;
-                let refused = [StatusCode::UNAUTHORIZED, StatusCode::METHOD_NOT_ALLOWED];
-                let open = public.contains(&path.as_str());
-                assert!(open || refused.contains(&status), "{method} {uri}: {status}");
-            }
-            checked += 1;
+        for method in &every {
+            let status = anonymous(&server, method.clone(), &uri, None).await;
+            let refused = [StatusCode::UNAUTHORIZED, StatusCode::METHOD_NOT_ALLOWED];
+            let open = public.contains(&path.as_str());
+            assert!(open || refused.contains(&status), "{method} {uri}: {status}");
         }
+        checked += 1;
     }
     assert!(checked >= 20 && admin_only >= 8, "{checked} {admin_only}: the search is broken");
-}
-
-fn walk(folder: &str) -> Vec<std::path::PathBuf> {
-    let (mut folders, mut files) = (vec![std::path::PathBuf::from(folder)], Vec::new());
-    while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(folder).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() { folders.push(path) } else { files.push(path) }
-        }
-    }
-    files
 }
 
 #[tokio::test]
@@ -247,7 +199,7 @@ async fn guessing_a_password_is_slowed_down() {
     let tries = (0..12).map(|_| {
         anonymous(&other, Method::POST, session, credentials("listener", "wrong password"))
     });
-    let statuses = futures_util::future::join_all(tries).await;
+    let statuses = join_all(tries).await;
     let refused = statuses.iter().filter(|status| **status == StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(refused.count(), 2, "{statuses:?}");
     // Other names still can, except the few that share a place, and trying
@@ -348,8 +300,8 @@ async fn a_password_that_was_replaced_meanwhile_opens_nothing() {
     }
 }
 
-/// A client sends the end of its request when it wants. Somebody who was an administrator when it
-/// began could wait until their account is closed, and open it again.
+/// The request is allowed, with its whole body, then waits behind the change that takes the rights
+/// away. Whoever began it could open their closed account again.
 #[tokio::test]
 async fn an_administrator_who_lost_their_rights_meanwhile_changes_nothing() {
     let account = json!({ "name": "Zoé", "password": PASSWORD, "role": "listener" });
@@ -370,25 +322,28 @@ async fn an_administrator_who_lost_their_rights_meanwhile_changes_nothing() {
                 let read = server.app.db.read(move |c| Ok(c.query_row(sql, [], read)?));
                 read.await.unwrap()
             };
-            let (app, form) = (server.app.clone(), form.to_string());
-            // The server only reads this once it let the request in.
-            let late = stream::once(async move {
-                app.db.write(move |t| Ok(t.execute(lost, [])?)).await.unwrap();
-                Ok::<_, Infallible>(form)
+            let (started, has_started) = tokio::sync::oneshot::channel();
+            let (go_on, may_go_on) = std::sync::mpsc::channel();
+            let change = server.app.db.write(move |t| {
+                started.send(()).unwrap();
+                may_go_on.recv().unwrap();
+                Ok(t.execute(lost, [])?)
             });
-            let request = Request::builder()
-                .method(method)
-                .uri(uri)
-                .header("host", "127.0.0.1")
-                .header("authorization", format!("Bearer {}", server.admin))
-                .header("content-type", "application/json")
-                .body(Body::from_stream(late))
-                .unwrap();
-            let router = http::router(server.app.clone(), Vec::new());
-            let answer = router.oneshot(request).await.unwrap();
-            assert_eq!(answer.status(), StatusCode::FORBIDDEN, "{lost}, {uri}");
-            let body = answer.into_body().collect().await.unwrap().to_bytes();
-            assert_eq!(body, r#"{"error":"not allowed"}"#, "{lost}, {uri}");
+            let late = async {
+                has_started.await.unwrap();
+                let request = server.call(&server.admin, method, uri, Some(form.clone()));
+                // The request reads who asks, twice. It is the first of these readers.
+                let readers = async {
+                    for _ in 0..100 {
+                        users().await;
+                    }
+                    go_on.send(()).unwrap();
+                };
+                tokio::join!(request, readers).0
+            };
+            let (changed, late) = tokio::join!(change, late);
+            let refused = (StatusCode::FORBIDDEN, json!({ "error": "not allowed" }));
+            assert_eq!((changed.unwrap(), late), (1, refused), "{lost}, {uri}");
             let left = i64::from(lost.starts_with("delete"));
             assert_eq!(users().await, (2, left), "{lost}, {uri}");
         }

@@ -1,6 +1,11 @@
 //! A server with two accounts, for the tests. Each test file uses a part of it.
 #![allow(dead_code, clippy::unwrap_used)]
 
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -65,6 +70,53 @@ pub fn one_of_each(connection: &Connection) -> rusqlite::Result<Vec<i64>> {
         connection.query_row(&sql, [], |row| row.get(0))
     };
     NUMBERED.into_iter().map(add).collect()
+}
+
+/// One that the code names, such as "/items/{id}".
+pub struct Address {
+    pub path: String,
+    /// Those that have a handler.
+    pub methods: Vec<Method>,
+    /// It is written in "fn admin_routes".
+    pub is_for_admins: bool,
+}
+
+/// All those of the API, read in the code: whoever adds one cannot forget a test
+/// that goes through them.
+pub fn addresses() -> Vec<Address> {
+    let mut addresses = Vec::new();
+    let mut folders = vec![concat!(env!("CARGO_MANIFEST_DIR"), "/src").into()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir::<PathBuf>(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() { folders.push(path) } else { read_addresses(&path, &mut addresses) }
+        }
+    }
+    addresses
+}
+
+fn read_addresses(file: &Path, addresses: &mut Vec<Address>) {
+    let methods = [Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE];
+    let code = fs::read_to_string(file).unwrap();
+    let admin = code.find("pub fn admin_routes").unwrap_or(code.len());
+    let admin = admin..admin + code[admin..].find("\n}\n").unwrap_or(0);
+    for (at, start) in code.match_indices(".route(") {
+        let route = code[at + start.len()..].split(start).next().unwrap();
+        let route = route.split("\n}\n").next().unwrap();
+        let path = route.trim_start().trim_start_matches('"').split('"').next().unwrap();
+        if !path.starts_with('/') || path.starts_with("/api") || path == "/healthcheck" {
+            continue;
+        }
+        let has = |method: &&Method| {
+            let name = format!("{}(", method.as_str().to_lowercase());
+            let is_whole = |at| !route[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+            route.match_indices(&name).any(|(at, _)| is_whole(at))
+        };
+        let methods: Vec<_> = methods.iter().filter(has).cloned().collect();
+        assert!(!methods.is_empty(), "no method is read in {route}");
+        let is_for_admins = admin.contains(&at);
+        addresses.push(Address { path: path.to_owned(), methods, is_for_admins });
+    }
 }
 
 pub struct Server {

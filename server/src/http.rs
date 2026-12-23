@@ -10,8 +10,8 @@ use axum::{
 };
 
 use crate::{
-    Error, Result, accounts, app::App, backup, browse, db::Db, import, jobs, listen, requests,
-    scan, services, web,
+    Error, Result, accounts, app::App, backup, body, browse, db::Db, import, jobs, listen,
+    requests, scan, services, web,
 };
 
 /// `hosts` are the domain names that the server is reached by, if any.
@@ -61,6 +61,7 @@ fn api(app: &App) -> Router<App> {
                 .route_layer(middleware::from_fn(accounts::require_admin))
                 .route_layer(user()),
         )
+        .route_layer(middleware::from_fn_with_state(app.clone(), body::in_time))
 }
 
 /// Refuses the domain names that nobody declared.

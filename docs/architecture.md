@@ -54,8 +54,14 @@ library, and that a small home machine does not notice.
 - **What opens an account for good needs a proof less than ten minutes old on this device** (`recent_proof`): a new
   passkey, a first password, a password or an invitation for the account of somebody else, a new administrator, the
   account of one that is opened again. Whoever finds an open page cannot make a way in for themselves.
-- **What opens the server is allowed once more in the transaction** (`still_admin`). A client sends the end of its
-  request when it wants, so an administrator whose account was just closed could open it again.
+- **A client sends the end of its request when it wants.** So the rights are asked before the body is read, then once
+  more when all of it is there (`require_user`): whoever was signed out or lost their rights meanwhile changes nothing.
+  A new address has nothing to do for it, only a line to add in `tests/bodies.rs` if it reads a body.
+- **A body has 30 seconds, and one more for each KiB that came** (`body::in_time`), whoever sends it. So a phone on a
+  bad network and a backup of several GB have the time that they need. Two minutes without a byte end it too. The answer
+  is 408: nothing was done, and the same request may be sent again.
+- **What opens the server is allowed once more in the transaction** (`still_admin`), because a request may still wait
+  for others after its body.
 - **Administrators are made in one place** (`create_user_for`), which asks for the rights and for the proof by itself.
   An address that is written later cannot forget them. Only the first one is made without a proof.
 - **The file of a backup is worth as much as the server.** It holds the hashes of the passwords and the keys of the

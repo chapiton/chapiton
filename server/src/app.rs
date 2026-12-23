@@ -9,7 +9,7 @@ use std::{
 use axum::extract::FromRef;
 
 use crate::{
-    accounts::Gate, backup::Turns, db::Db, import, jobs::Jobs, requests::Requests,
+    accounts::Gate, backup::Turns, body::Patience, db::Db, import, jobs::Jobs, requests::Requests,
     scan::watch::Watch, services::Outside,
 };
 
@@ -21,6 +21,7 @@ pub struct App {
     pub data_dir: Arc<Path>,
     pub jobs: Jobs,
     pub outside: Outside,
+    pub patience: Patience,
     pub(crate) requests: Requests,
     pub(crate) gate: Arc<Gate>,
     pub(crate) watch: Arc<Watch>,
@@ -35,6 +36,7 @@ impl App {
             data_dir: data_dir.into(),
             jobs: Jobs::default(),
             outside: Outside::default(),
+            patience: Patience::default(),
             requests: Requests::default(),
             gate: Arc::default(),
             watch: Arc::default(),
