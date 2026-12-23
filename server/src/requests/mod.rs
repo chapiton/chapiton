@@ -41,7 +41,7 @@ pub use people::MINE;
 
 use crate::{Result, app::App, jobs::Task, metadata::Metadata, services::prowlarr::Release};
 use choose::Ranked;
-use shelve::Shelved;
+use shelve::{Shelved, Trust};
 
 /// The book that somebody asked for, as the catalogue describes it.
 #[derive(Debug, Clone, Default)]
@@ -106,7 +106,7 @@ pub type Shelving<'a> = Pin<Box<dyn Future<Output = Result<Shelved>> + Send + 'a
 /// The two decisions about a book, and the pace. The tests change them.
 pub struct Rules {
     pub rank: fn(&Wanted, Vec<Release>) -> Vec<Ranked>,
-    pub shelve: for<'a> fn(&'a App, &'a Task, &'a Path, &'a Wanted, i64) -> Shelving<'a>,
+    pub shelve: for<'a> fn(&'a App, &'a Task, &'a Path, &'a Wanted, i64, Trust) -> Shelving<'a>,
     /// Between two looks at the downloads while one of them moves.
     pub look: Duration,
 }
@@ -115,8 +115,8 @@ impl Default for Rules {
     fn default() -> Self {
         Self {
             rank: choose::rank,
-            shelve: |app, task, source, book, folder| {
-                Box::pin(shelve::shelve(app, task, source, book, folder))
+            shelve: |app, task, source, book, folder, trust| {
+                Box::pin(shelve::shelve(app, task, source, book, folder, trust))
             },
             look: Duration::from_secs(30),
         }

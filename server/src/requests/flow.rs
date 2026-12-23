@@ -15,7 +15,7 @@ use super::{
     choose::Verdict,
     editions, folders,
     settings::{self, Rule},
-    shelve::Shelved,
+    shelve::{Shelved, Trust},
 };
 use crate::{
     Error, Result,
@@ -1287,7 +1287,8 @@ async fn put_away(app: &App, task: &Task, request: &Request, fetched: &Fetched) 
         }
     };
     let shelve = app.requests.rules().shelve;
-    let shelved = shelve(app, task, &source, &request.book, fetched.library_folder).await?;
+    let shelved =
+        shelve(app, task, &source, &request.book, fetched.library_folder, Trust::Nobody).await?;
     Ok(Put::Shelved(shelved))
 }
 
@@ -1316,6 +1317,9 @@ fn settle_shelving(
         }
         Ok(Put::Shelved(Shelved::Refused(reason))) => {
             return next_release(t, request, &fetched.release, reason);
+        }
+        Ok(Put::Shelved(Shelved::Doubtful(reason))) => {
+            return stop(t, request.id, "to_check", &json!({ "reason": reason }));
         }
         // A share that is not mounted yet looks the same as a wrong setup.
         Ok(Put::Nowhere) => {

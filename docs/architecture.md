@@ -216,6 +216,27 @@ only `Good` is taken without a person.
   or the other releases of the site show that it may not be.
 - A size is only judged against the duration of the catalogue, never by itself.
 
+## From a download to the library
+
+`requests/shelve.rs` puts a downloaded folder in the library.
+
+- **The downloaded files belong to somebody who shares them.** They are read or linked, and never written, moved or
+  deleted. A linked file has two names and one content, so nothing ever writes in an audio file of the library. The
+  cover and `metadata.json` are always files of their own.
+- **Whoever shares the folder may change it at any time.** A file is opened without following a link, and must be the
+  one that was found: same disk, same number on it, same size, same date, and a real path below the download.
+- **Everything is checked before anything is written.** A refusal has a code, and is about this release. An error of
+  the disk, a file that is not complete or a stop is an error, and is tried again.
+- **A title is compared in one pass.** What is known of the book is taken out of the text once, the longest first. If
+  the title was there and nothing remains, it is this book. With one unknown word it is a doubt, and it is refused:
+  another volume is often as long. A rule with a search through the combinations was too clever, and could take years.
+- A folder with several books gives the right one only if everything that is left out is another book.
+- **One rename shows the book.** It is made ready in a hidden folder beside its place, whose name is always the same
+  for the same book. The next run removes what a crash left there. If the crash came after the rename, the next run
+  finds the same book with the same files in its place, and only reads it.
+- What exists in the library is never written over: the book gets another name beside it, "Title (2)". No book goes
+  inside the folder of another one.
+
 ## Moving in from Audiobookshelf
 
 - `import/` reads a running server, with GET only. There is no API compatible with its apps.

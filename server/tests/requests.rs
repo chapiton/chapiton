@@ -31,7 +31,7 @@ use chapiton::{
         self, ALL, BY_STATE, IN_LIBRARY, IN_REQUESTS, KEPT, MINE, Rules, SEARCH, SHELVE, Shelving,
         TO_DO, WATCH, Wanted,
         choose::{self, Ranked, Verdict},
-        shelve::Shelved,
+        shelve::{Shelved, Trust},
     },
     services::{Fixed, prowlarr::Release},
     text,
@@ -460,6 +460,7 @@ fn shelve<'a>(
     source: &'a Path,
     book: &'a Wanted,
     folder: i64,
+    _: Trust,
 ) -> Shelving<'a> {
     Box::pin(async move {
         let sound = fs::read_to_string(source.join("Salt/1.mp3"))?;

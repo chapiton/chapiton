@@ -1,6 +1,7 @@
 //! What an audio file says about itself. Nothing else opens one.
 
 use std::{
+    fs::File,
     io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom},
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
@@ -53,8 +54,13 @@ pub fn is_unplayable(name: &str) -> bool {
 /// Reads one file. An `Error::Io` comes from the disk, and says nothing about
 /// the file.
 pub fn read(path: &Path, picture: bool, stop: &Stop) -> Result<Sound> {
+    read_file(File::open(path)?, &path.to_string_lossy(), picture, stop)
+}
+
+/// The same for a file that is open already.
+pub fn read_file(file: File, name: &str, picture: bool, stop: &Stop) -> Result<Sound> {
     stop.check()?;
-    read_source(&Source::open(path)?, &extension(&path.to_string_lossy()), picture, stop)
+    read_source(&file.into(), &extension(name), picture, stop)
 }
 
 fn read_source(file: &Source, extension: &str, picture: bool, stop: &Stop) -> Result<Sound> {
