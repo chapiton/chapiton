@@ -1907,6 +1907,22 @@ async fn a_torrent_that_cannot_be_removed_holds_no_other_back() {
     assert_eq!(world.torrents().len(), 16);
 }
 
+/// Prowlarr takes a minute to say its sites, or as long as whoever chose its address wants.
+#[tokio::test]
+async fn a_permission_is_not_given_by_who_lost_their_rights_meanwhile() {
+    let world = World::asleep(&["prowlarr", "torbox"], Vec::new()).await;
+    world.programs(|programs| programs.held = "/api/v1/indexer");
+    let lose = async {
+        world.until_programs(|programs| programs.is_waiting).await;
+        world.change("update user set role = 'listener' where id = 1").await;
+        world.programs(|programs| programs.held = "");
+    };
+    let rule = world.rule("Quiet Pier", may_have_private(&["torbox"]));
+    assert_eq!(tokio::join!(rule, lose).0, StatusCode::FORBIDDEN);
+    world.change("update user set role = 'admin' where id = 1").await;
+    assert_eq!(world.trackers().await[1]["private_to_torbox"], false);
+}
+
 /// Prowlarr may take a minute to give a torrent. What an administrator takes back
 /// meanwhile does not count any more.
 #[tokio::test]

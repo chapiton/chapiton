@@ -13,8 +13,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DAY_MS, NewPasskey, Object, Role, User, WayIn, check_name, close, create_user, hash_token,
-    random, recent_proof, replace_session, replaced, signed_in, still_admin, webauthn::encode,
+    DAY_MS, NewPasskey, Object, Role, User, WayIn, check_name, close, create_user, free_name,
+    hash_token, random, recent_proof, replace_session, replaced, signed_in, still_admin,
+    webauthn::encode,
 };
 use crate::{
     Error, Result,
@@ -189,14 +190,19 @@ pub async fn accept(
     headers: HeaderMap,
     Json(form): Json<Acceptance>,
 ) -> Result<Response> {
-    let code = form.code.clone();
-    let invitation = app.db.read(move |connection| find(connection, &code)).await?;
-    if invitation.user.is_none() {
-        check_name(&form.name)?;
-    }
+    let (code, name) = (form.code.clone(), form.name.clone());
+    app.db
+        .read(move |connection| {
+            // The code goes on working after this error, so it comes before the slow part.
+            if find(connection, &code)?.user.is_none() {
+                free_name(connection, &name)?;
+            }
+            Ok(())
+        })
+        .await?;
     let way_in = WayIn::new(&app, &headers, form.password, form.passkey).await?;
     let gate = Arc::clone(&app.gate);
-    let replaced = replaced(&headers);
+    let replaced = replaced(&headers, form.app);
     let (user, token) = app
         .db
         .write(move |t| {

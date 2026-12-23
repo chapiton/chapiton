@@ -26,7 +26,7 @@ pub(crate) const MAX_POSITION_MS: i64 = 10_000 * 60 * MINUTE_MS;
 
 pub fn routes() -> Router<App> {
     Router::new()
-        .route("/files/{id}", get(files::stream))
+        .route("/files/{id}", get(files::send))
         .route("/items/{id}/play", get(play))
         .route("/items/{id}/bookmarks", get(bookmarks::list).post(bookmarks::add))
         .route("/bookmarks/{id}", patch(bookmarks::change).delete(bookmarks::remove))

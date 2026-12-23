@@ -35,6 +35,8 @@ pub enum Error {
     TooManyTries,
     #[error("not allowed")]
     Forbidden,
+    #[error("the request came too slowly: send it again")]
+    TooSlow,
     #[error("{0}")]
     Conflict(&'static str),
     /// The same, with a word that the page turns into a sentence.
@@ -121,6 +123,7 @@ impl IntoResponse for Error {
             Self::BadRequest(_) | Self::WrongCode => StatusCode::BAD_REQUEST,
             Self::Unauthorized | Self::WrongPassword | Self::Passkey => StatusCode::UNAUTHORIZED,
             Self::TooManyTries => StatusCode::TOO_MANY_REQUESTS,
+            Self::TooSlow => StatusCode::REQUEST_TIMEOUT,
             Self::Forbidden | Self::Proof | Self::UnknownHost => StatusCode::FORBIDDEN,
             Self::Conflict(_) | Self::Blocked { .. } | Self::OtherFolder { .. } => {
                 StatusCode::CONFLICT

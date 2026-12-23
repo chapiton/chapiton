@@ -29,7 +29,7 @@ use tokio::sync::Semaphore;
 use crate::{
     Error, Result,
     app::{App, now_ms},
-    text,
+    body, text,
 };
 
 mod invitations;
@@ -60,7 +60,7 @@ const PAUSE: Duration = Duration::from_secs(30);
 /// After this long without a try, the count starts again.
 const FORGET: Duration = Duration::from_secs(15 * 60);
 const PLACES: usize = 1024;
-/// People who may wait for their password to be checked at the same time.
+/// People who may wait for a password at the same time, of each kind.
 const WAITING: usize = 16;
 
 /// No letter or digit that looks like another one.
@@ -124,19 +124,20 @@ impl FromRequestParts<App> for Proven {
     }
 }
 
-/// Wrong tries, counted by name.
+/// One kind of people: the wrong tries, counted by name, and those who wait.
 ///
 /// A name falls in one of a fixed number of places, that nobody can predict:
 /// trying many names can neither fill the memory nor make a count forgotten.
 struct Tries {
     places: Mutex<Vec<(u32, Instant)>>,
     hasher: RandomState,
+    waiting: Semaphore,
 }
 
 impl Default for Tries {
     fn default() -> Self {
         let places = Mutex::new(vec![(0, Instant::now()); PLACES]);
-        Self { places, hasher: RandomState::new() }
+        Self { places, hasher: RandomState::new(), waiting: Semaphore::new(WAITING) }
     }
 }
 
@@ -171,12 +172,11 @@ impl Tries {
 pub(crate) struct Gate {
     /// Of anyone, by the name they typed.
     strangers: Tries,
-    /// Of people who are signed in and change their password. Apart, so that a
-    /// stranger who tries their name does not prevent it.
+    /// Of people who showed a session or a code. Apart, so that no stranger
+    /// prevents it by trying their name, or by keeping all the places.
     owners: Tries,
     /// Hashing takes 7 MiB on purpose: one at a time.
     hashing: Arc<Semaphore>,
-    waiting: Semaphore,
     /// Proves that the first visitor can read the log of the server.
     setup_code: Mutex<Option<String>>,
     challenges: Challenges,
@@ -188,7 +188,6 @@ impl Default for Gate {
             strangers: Tries::default(),
             owners: Tries::default(),
             hashing: Arc::new(Semaphore::new(1)),
-            waiting: Semaphore::new(WAITING),
             setup_code: Mutex::default(),
             challenges: Challenges::default(),
         }
@@ -197,11 +196,11 @@ impl Default for Gate {
 
 impl Gate {
     pub(crate) async fn hash(&self, password: String) -> Result<String> {
-        self.blocking(move || hash_password(&password)).await?
+        self.blocking(&self.owners, move || hash_password(&password)).await?
     }
 
-    async fn verify(&self, password: String, hash: String) -> Result<bool> {
-        self.blocking(move || {
+    async fn verify(&self, who: &Tries, password: String, hash: String) -> Result<bool> {
+        self.blocking(who, move || {
             PasswordHash::new(&hash)
                 .is_ok_and(|hash| argon2().verify_password(password.as_bytes(), &hash).is_ok())
         })
@@ -210,9 +209,10 @@ impl Gate {
 
     async fn blocking<T: Send + 'static>(
         &self,
+        who: &Tries,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T> {
-        let _place = self.waiting.try_acquire().map_err(|_| Error::TooManyTries)?;
+        let _place = who.waiting.try_acquire().map_err(|_| Error::TooManyTries)?;
         let permit = Arc::clone(&self.hashing).acquire_owned().await;
         let permit = permit.map_err(|_| Error::Interrupted)?;
         // The permit goes with the work: a client that leaves does not let a
@@ -269,6 +269,16 @@ fn check_name(name: &str) -> Result<(String, String)> {
         return Err(Error::BadRequest("a name has 1 to 64 characters"));
     }
     Ok((name.to_owned(), key))
+}
+
+/// The same, for a new account.
+fn free_name(connection: &Connection, name: &str) -> Result<(String, String)> {
+    let (name, key) = check_name(name)?;
+    let sql = "select exists (select 1 from user where key = ?1)";
+    if connection.query_row(sql, [&key], |row| row.get(0))? {
+        return Err(Error::Conflict("this name is taken"));
+    }
+    Ok((name, key))
 }
 
 fn check_password(password: &str) -> Result<()> {
@@ -359,12 +369,7 @@ pub(crate) fn create_user_for(
             None => return Err(Error::Proof),
         }
     }
-    let (name, key) = check_name(name)?;
-    let taken: bool =
-        t.query_row("select exists (select 1 from user where key = ?1)", [&key], |r| r.get(0))?;
-    if taken {
-        return Err(Error::Conflict("this name is taken"));
-    }
+    let (name, key) = free_name(t, name)?;
     t.execute(
         "insert into user (name, key, password, role, created_at) values (?1, ?2, ?3, ?4, ?5)",
         params![name, key, hash, role.name(), now_ms()],
@@ -388,9 +393,10 @@ pub fn create_session(t: &Transaction, user: i64, device: &str) -> Result<String
     Ok(token)
 }
 
-/// The session that the browser has already, for `replace_session`.
-fn replaced(headers: &HeaderMap) -> Option<Vec<u8>> {
-    cookie(headers).map(hash_token)
+/// The session that the browser has already, for `replace_session`. An application
+/// gets no cookie, so it keeps the one that it has.
+fn replaced(headers: &HeaderMap, is_app: bool) -> Option<Vec<u8>> {
+    cookie(headers).filter(|_| !is_app).map(hash_token)
 }
 
 /// `create_session` for an answer that replaces the cookie of the browser. The
@@ -449,7 +455,22 @@ pub async fn authenticate(app: &App, token: &str) -> Result<User> {
     Ok(user)
 }
 
+/// The role that a session gives now, for what goes on long after `authenticate`.
+pub(crate) fn role_of(connection: &Connection, session: i64) -> Result<Role> {
+    let sql = "select role from session join user on user.id = user_id
+                   where session.id = ?1 and expires_at > ?2 and disabled = 0";
+    let role = connection
+        .prepare_cached(sql)?
+        .query_row([session, now_ms()], |row| Ok(Role::parse(row.get_ref(0)?.as_str()?)))
+        .optional()?;
+    role.ok_or(Error::Unauthorized)
+}
+
 /// Lets a request through with its `User`, or answers 401.
+///
+/// Its client sends the end of it as late as it wants, so the same question is
+/// asked again then: whoever was signed out or lost their rights meanwhile changes
+/// nothing.
 pub async fn require_user(
     State(app): State<App>,
     mut request: Request,
@@ -465,8 +486,15 @@ pub async fn require_user(
         }
         authenticate(&app, token).await?
     };
+    let (session, role) = (user.session, user.role);
     request.extensions_mut().insert(user);
-    Ok(next.run(request).await)
+    let check = async move {
+        match app.db.read(move |connection| role_of(connection, session)).await? {
+            Role::Listener if role == Role::Admin => Err(Error::Forbidden),
+            _ => Ok(()),
+        }
+    };
+    Ok(body::then(request, next, check).await)
 }
 
 /// Placed inside `require_user`.
@@ -648,7 +676,7 @@ async fn sign_in(
     headers: HeaderMap,
     Json(form): Json<SignIn>,
 ) -> Result<Response> {
-    let replaced = replaced(&headers);
+    let replaced = replaced(&headers, form.app);
     let token = match (form.password, form.passkey) {
         (Some(password), None) => {
             let known = check_credentials(&app, &form.name, password).await?;
@@ -709,32 +737,39 @@ pub async fn check_credentials(app: &App, name: &str, password: String) -> Resul
         .db
         .read(move |c| Ok(c.prepare_cached(sql)?.query_row([wanted], Checked::read).optional()?))
         .await?;
-    let checked = verify(app, found, password).await?;
+    let checked = verify(app, &app.gate.strangers, found, password).await?;
     app.gate.strangers.forget(&key);
     Ok(checked)
 }
 
-async fn verify(app: &App, found: Option<Checked>, password: String) -> Result<Checked> {
+async fn verify(
+    app: &App,
+    who: &Tries,
+    found: Option<Checked>,
+    password: String,
+) -> Result<Checked> {
     // An account without a password is like no account at all.
     let found = found.filter(|found| !found.hash.is_empty());
     let hash = found.as_ref().map_or_else(no_one, |found| found.hash.clone());
-    let right = password.len() <= MAX_PASSWORD && app.gate.verify(password, hash).await?;
+    let right = password.len() <= MAX_PASSWORD && app.gate.verify(who, password, hash).await?;
     found.filter(|_| right).ok_or(Error::WrongPassword)
 }
 
+/// A page gets a cookie, and an application its token. One that keeps cookies too
+/// would lose there the first of its accounts when it signs in to the second.
 async fn signed_in(
     app: &App,
     headers: &HeaderMap,
     token: String,
-    reveal: bool,
+    is_app: bool,
 ) -> Result<Response> {
     let user = authenticate(app, &token).await?;
-    let cookie = set_cookie(headers, &token, SESSION_MS / 1000);
-    let mut body = serde_json::json!({ "user": user });
-    if reveal {
-        body["token"] = token.into();
+    if is_app {
+        return Ok(Json(serde_json::json!({ "user": user, "token": token })).into_response());
     }
-    Ok(([(header::SET_COOKIE, cookie)], Json(body)).into_response())
+    let cookie = set_cookie(headers, &token, SESSION_MS / 1000);
+    let body = Json(serde_json::json!({ "user": user }));
+    Ok(([(header::SET_COOKIE, cookie)], body).into_response())
 }
 
 fn set_cookie(headers: &HeaderMap, value: &str, seconds: i64) -> String {
@@ -762,7 +797,7 @@ async fn check_own_password(app: &App, user: &User, password: String) -> Result<
     app.gate.owners.count(&owner)?;
     let sql = "select id, password from user where id = ?1";
     let found = app.db.read(move |c| Ok(c.query_row(sql, [id], Checked::read).optional()?)).await?;
-    let known = verify(app, found, password).await?;
+    let known = verify(app, &app.gate.owners, found, password).await?;
     app.gate.owners.forget(&owner);
     Ok(known)
 }

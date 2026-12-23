@@ -66,6 +66,7 @@ use super::{
 };
 use crate::{
     Error, Result,
+    accounts::{User, still_admin},
     app::App,
     jobs::{self, Stop, Task},
 };
@@ -797,6 +798,8 @@ async fn unless_stopped<T>(stop: &Stop, work: impl Future<Output = T>) -> Result
 /// A login that a person confirms on the site of TorBox, so that nobody copies a
 /// key. Whoever knows this code receives the key: it stays here.
 pub(super) struct Login {
+    /// Anybody else who checks it would take the account of this person for their own.
+    session: i64,
     code: Secret,
     until: Instant,
 }
@@ -811,7 +814,11 @@ pub(super) struct LoginPage {
     remaining_ms: i64,
 }
 
-pub(super) async fn start_login(AppState(app): AppState<App>) -> Result<Json<LoginPage>> {
+/// The last one who starts takes the place of the others.
+pub(super) async fn start_login(
+    AppState(app): AppState<App>,
+    admin: User,
+) -> Result<Json<LoginPage>> {
     let api = Api::new(&app, None)?;
     let params = StartDeviceCodeAuthorizationProcessParams { app: Some("Chapiton".to_owned()) };
     let call = start_device_code_authorization_process(&api.config, params);
@@ -824,8 +831,10 @@ pub(super) async fn start_login(AppState(app): AppState<App>) -> Result<Json<Log
     };
     let remaining = data.expires_in.unwrap_or(600.0).clamp(1.0, 3600.0);
     let until = Instant::now() + Duration::from_secs_f64(remaining);
-    let login = Login { code: Secret::new(device_code), until };
-    *app.outside.0.torbox.lock().await = Some(login);
+    let login = Login { session: admin.session, code: Secret::new(device_code), until };
+    let mut place = app.outside.0.torbox.lock().await;
+    app.db.read(move |connection| still_admin(connection, admin.session)).await?;
+    *place = Some(login);
     Ok(Json(LoginPage {
         code: short(&data.code.unwrap_or_default(), 40),
         url: url.into(),
@@ -840,24 +849,28 @@ pub(super) enum LoginState {
     Waiting,
     /// The key is stored.
     Done,
-    /// Or nobody started one.
+    /// Or this person did not start one, or somebody else did since.
     Expired,
 }
 
-pub(super) async fn check_login(AppState(app): AppState<App>) -> Result<Json<LoginState>> {
+pub(super) async fn check_login(
+    AppState(app): AppState<App>,
+    admin: User,
+) -> Result<Json<LoginState>> {
     let mut login = app.outside.0.torbox.lock().await;
-    let Some(code) = login.as_ref().filter(|login| login.until > Instant::now()) else {
-        *login = None;
+    let is_theirs = |login: &&Login| login.session == admin.session && login.until > Instant::now();
+    let Some(known) = login.as_ref().filter(is_theirs) else {
         return Ok(Json(LoginState::Expired));
     };
     let api = Api::new(&app, None)?;
-    let device_token_schema = DeviceTokenSchema { device_code: code.code.reveal().to_owned() };
+    let device_token_schema = DeviceTokenSchema { device_code: known.code.reveal().to_owned() };
     let params = GetTokenFromDeviceCodeProcessParams { device_token_schema };
     let answer = api.send(get_token_from_device_code_process(&api.config, params)).await;
     match answer {
         Ok(answer) => {
             let key = answer.data.and_then(|data| data.access_token);
-            save_key(&app, SERVICE, Secret::new(key.ok_or(problem(Problem::Failed))?)).await?;
+            let key = Secret::new(key.ok_or(problem(Problem::Failed))?);
+            save_key(&app, admin, SERVICE, key).await?;
             *login = None;
             Ok(Json(LoginState::Done))
         }

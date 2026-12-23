@@ -13,7 +13,12 @@ use rusqlite::{Connection, Transaction};
 use serde::{Deserialize, Serialize, Serializer};
 
 use super::{Problem, Service, audible, prowlarr, qbittorrent, torbox};
-use crate::{Error, Result, app::App, settings};
+use crate::{
+    Error, Result,
+    accounts::{User, still_admin},
+    app::App,
+    settings,
+};
 
 const MAX_ADDRESS: usize = 300;
 const MAX_NAME: usize = 100;
@@ -220,9 +225,15 @@ pub fn is_known(connection: &Connection, service: Service) -> Result<bool> {
 }
 
 /// The key that TorBox gave at the end of its login.
-pub(super) async fn save_key(app: &App, service: Service, key: Secret) -> Result<()> {
+pub(super) async fn save_key(app: &App, admin: User, service: Service, key: Secret) -> Result<()> {
     let change = Change { key: Some(key), ..Change::default() };
-    app.db.write(move |t| write(t, service, &Access::changed(None, service, change)?)).await
+    app.db
+        .write(move |t| {
+            // One question to TorBox waits for the others, so this one may be old.
+            still_admin(t, admin.session)?;
+            write(t, service, &Access::changed(None, service, change)?)
+        })
+        .await
 }
 
 pub(super) async fn all(State(app): State<App>) -> Result<Json<Vec<Shown>>> {

@@ -4,6 +4,7 @@ pub mod access;
 pub mod accounts;
 pub mod app;
 pub mod backup;
+pub mod body;
 pub mod browse;
 pub mod catalog;
 pub mod config;

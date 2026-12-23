@@ -38,8 +38,10 @@ library, and that a small home machine does not notice.
   a session. A test reads the addresses in the code and tries each one without an account.
 - An address that everyone reads and only an administrator changes is in both, each time with its own methods.
 - The first administrator proves that they can read the log of the server, where the setup code is.
-- The page gets a cookie that no script can read. The apps get a token. The database only has its hash.
-- Hashing a password takes 7 MiB, so one at a time.
+- The page gets a cookie that no script can read. The apps get a token, and no cookie: one app may hold two accounts,
+  and the cookie of the second would take the place of the first. The database only has the hash.
+- Hashing a password takes 7 MiB, so one at a time. 16 strangers may wait for their turn, and apart from them 16 people
+  who showed a session or a code. So a stranger who keeps all the places only prevents the sign-ins with a password.
 - An account has a password, passkeys, or both. Without a password its hash is an empty text: no password is right, and
   the answer takes as long as any other. The last way in cannot be removed.
 - **The whole origin of a passkey is kept, with its port**, and a sign-in must come from exactly there. Another program
@@ -54,14 +56,24 @@ library, and that a small home machine does not notice.
 - **What opens an account for good needs a proof less than ten minutes old on this device** (`recent_proof`): a new
   passkey, a first password, a password or an invitation for the account of somebody else, a new administrator, the
   account of one that is opened again. Whoever finds an open page cannot make a way in for themselves.
-- **What opens the server is allowed once more in the transaction** (`still_admin`). A client sends the end of its
-  request when it wants, so an administrator whose account was just closed could open it again.
+- **A client sends the end of its request when it wants.** So the rights are asked before the body is read, then once
+  more when all of it is there (`require_user`): whoever was signed out or lost their rights meanwhile changes nothing.
+  A new address has nothing to do for it, only a line to add in `tests/bodies.rs` if it reads a body.
+- **A body has 30 seconds, and one more for each KiB that came** (`body::in_time`), whoever sends it. So a phone on a
+  bad network and a backup of several GB have the time that they need. Two minutes without a byte end it too. The answer
+  is 408: nothing was done, and the same request may be sent again.
+- A file of audio is sent as slowly as it is played. So who listens is looked at again each minute, and the file stops
+  for whoever was signed out. A backup that is already on its way is sent to its end.
+- **What opens the server is allowed once more in the transaction** (`still_admin`), because a request may still wait
+  for others after its body. So is what an administrator changes after another program was asked, which may take a
+  minute: a rule for a tracker, the login of TorBox, an import.
 - **Administrators are made in one place** (`create_user_for`), which asks for the rights and for the proof by itself.
   An address that is written later cannot forget them. Only the first one is made without a proof.
 - **The file of a backup is worth as much as the server.** It holds the hashes of the passwords and the keys of the
   services, and one that comes back brings its accounts. So a download, a file that is sent and a restore need the
   same proof, and so does an import. It is asked before the body is read (`Proven`).
-- A restore may wait behind another one, so it looks again at who asked once it is alone.
+- A restore and a file that was sent may wait behind other copies, so they look again at who asked before they change
+  anything.
 - **One device has one session.** Whoever comes in where somebody is signed in ends that session, in the same
   transaction. The new cookie takes the place of the old one, and nobody could end that session from there any more.
 - A key that could never sign in is refused when it is made. Later is too late: the person already relies on it. One

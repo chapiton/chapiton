@@ -12,6 +12,7 @@ use super::{
 };
 use crate::{
     Error, Result, access,
+    accounts::{User, still_admin},
     app::App,
     services::{
         Program,
@@ -317,6 +318,7 @@ pub struct Change {
 /// stands before the server may read the address in its own way.
 pub async fn change_tracker(
     AppState(app): AppState<App>,
+    admin: User,
     Json(Change { name, rule }): Json<Change>,
 ) -> Result<StatusCode> {
     if let Some(Rule { programs, .. }) = &rule
@@ -333,6 +335,8 @@ pub async fn change_tracker(
     };
     app.db
         .write(move |t| {
+            // Prowlarr may have taken a minute.
+            still_admin(t, admin.session)?;
             let id = listed.iter().find(|one| one.name == name).map(|one| one.id);
             let id = id.or(gone(t, &listed)?.get(&name).map(|site| site.id));
             let id = id.ok_or(unknown)?;
