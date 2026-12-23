@@ -146,6 +146,8 @@ struct Programs {
     queries: Vec<String>,
     torrents: Vec<Value>,
     items: Vec<Value>,
+    /// How many files TorBox began to give.
+    sent: usize,
     /// Where qBittorrent has its files, on this machine.
     disk: PathBuf,
 }
@@ -218,6 +220,7 @@ fn respond(state: &mut Programs, seen: &Seen) -> Response {
         return if is_down("torbox") { refused(503) } else { torbox(state, path, seen) };
     }
     if let Some(file) = path.strip_prefix("/file/") {
+        state.sent += 1;
         let (item, file) = file.split_once('/').unwrap();
         let hash = state.item(item.parse().unwrap())["hash"].as_str().unwrap().to_owned();
         return state.files(&hash)[file.parse::<usize>().unwrap()].1.clone().into_response();
@@ -405,6 +408,7 @@ fn torbox(state: &mut Programs, path: &str, seen: &Seen) -> Response {
             state.items.remove(at);
             said(json!(null))
         }
+        "queued/getqueued" => refused(404),
         "torrents/requestdl" => said(json!(format!(
             "http://{}/file/{}/{}?key=hush",
             seen.headers["host"].to_str().unwrap(),
@@ -1141,6 +1145,26 @@ async fn a_permission_that_is_withdrawn_meanwhile_is_not_used() {
     world.programs(|programs| programs.held = "");
     world.until("(select detail like '%private_torrent%' from request)").await;
     assert_eq!(world.adds(), 0);
+
+    // Or while the program before TorBox takes its time to say no.
+    let mut private = known("Good one", 'a');
+    private.indexer = 2;
+    let world = World::with(&ALL_PROGRAMS, vec![private]).await;
+    let path = "/requests/trackers/2";
+    let rule = json!({ "programs": ["qbittorrent", "torbox"], "private_to_torbox": true });
+    world.admin(Method::PUT, path, rule).await;
+    world.programs(|programs| {
+        let theirs = json!({ "hash": hash('a'), "category": "films", "state": "stalledUP",
+            "progress": 1.0, "size": 4000, "eta": 90, "save_path": "/downloads" });
+        programs.torrents.push(theirs);
+        programs.held = "torrents/info";
+    });
+    world.ask(SALT).await;
+    world.until("exists (select 1 from download where program = 'qbittorrent')").await;
+    world.admin(Method::DELETE, path, Value::Null).await;
+    world.programs(|programs| programs.held = "");
+    world.until_reason("nothing").await;
+    assert_eq!(world.adds(), 0);
 }
 
 // --------------------------------------------------------------- Search
@@ -1697,6 +1721,14 @@ async fn a_date_from_a_clock_that_was_ahead_holds_nothing_back() {
     });
     world.server.app.jobs.wake();
     world.until_state("done").await;
+
+    // The same for one that nobody wants, and that is not there any more.
+    world.programs(|programs| programs.torrents.clear());
+    let key = json!({ "key": hash('a'), "remove_files": true });
+    world.change("delete from item").await;
+    world.post(&format!("/requests/{}/next", world.first().await["id"]), key).await;
+    world.change("update download set doubt_at = seen_at + 315360000000").await;
+    world.until("(select doubt_at < seen_at + 60000 from download)").await;
 }
 
 /// The others are looked at as often as before, and it goes once it can.
@@ -1719,6 +1751,32 @@ async fn a_folder_that_cannot_be_removed_holds_nobody_back() {
     fs::remove_file(place).unwrap();
     world.change(later).await;
     world.until("not exists (select 1 from download)").await;
+}
+
+/// TorBox may need hours for the files. What an administrator says meanwhile is
+/// what counts.
+#[tokio::test]
+async fn a_book_that_is_refused_while_its_files_come_stays_out_of_the_library() {
+    let mut one = known("Good one", 'a');
+    one.files.pop();
+    let world = World::with(&["prowlarr", "torbox"], vec![one]).await;
+    let id = world.ask(SALT).await;
+    world.until_downloading('a').await;
+    world.programs(|programs| {
+        programs.held = "/file/50/0";
+        programs.finish_item(50);
+    });
+    while world.programs(|programs| programs.sent) == 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // Nothing takes the files away before they are whole.
+    world.programs(|programs| programs.down.push("torbox"));
+    world.post(&format!("/requests/{id}/refuse"), json!({})).await;
+    world.programs(|programs| programs.held = "");
+    let sql = "not exists (select 1 from job where state = 'running' and kind = 'request.shelve')";
+    world.until(sql).await;
+    assert_eq!(world.first().await["state"], "refused");
+    assert_eq!(world.one::<i64>("select count(*) from item").await, 0);
 }
 
 /// The person reads why it waits, and not any more once it works on it for hours.

@@ -687,7 +687,7 @@ fn store(t: &Transaction, id: i64, ranked: &[super::choose::Ranked]) -> Result<(
 }
 
 /// The rule of the tracker of a release, and those of its programs that are set.
-async fn programs(app: &App, found: &Found) -> Result<(Rule, Vec<Program>)> {
+async fn programs_of(app: &App, found: &Found) -> Result<(Rule, Vec<Program>)> {
     let rule = settings::rule(app, &found.indexer, found.indexer_id, found.private).await?;
     let mut programs = Vec::new();
     for program in rule.programs.iter().copied() {
@@ -704,7 +704,7 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
         let service = rule.programs.last().map_or(Service::Qbittorrent, |one| one.service());
         Ok(Step::Unusable((service, Problem::NotSet)))
     };
-    let (rule, set) = programs(app, &found).await?;
+    let (rule, set) = programs_of(app, &found).await?;
     if set.is_empty() {
         return not_set(&rule);
     }
@@ -718,12 +718,12 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
     // Prowlarr may take a minute, and so may the turn of this release: only what an
     // administrator says now counts.
     let turn = app.requests.0.programs.lock().await;
-    let (rule, mut programs) = programs(app, &found).await?;
+    let (rule, mut programs) = programs_of(app, &found).await?;
     if programs.is_empty() {
         return not_set(&rule);
     }
-    let private = private_to_torbox(&rule);
-    if (torrent.is_private() || found.private) && private == PrivateToTorbox::Refused {
+    let is_private = torrent.is_private() || found.private;
+    if is_private && private_to_torbox(&rule) == PrivateToTorbox::Refused {
         programs.retain(|program| *program != Program::Torbox);
     }
     // Those before the one that was asked said no. If TorBox was asked and may
@@ -736,6 +736,11 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
     };
     let mut refusal = None;
     for program in programs {
+        // The one before may have taken a minute to say no.
+        let private = private_to_torbox(&programs_of(app, &found).await?.0);
+        if program == Program::Torbox && is_private && private == PrivateToTorbox::Refused {
+            continue;
+        }
         match add(app, request, &found, program, &torrent, private).await? {
             Added::Ended => return Ok(Step::Ended),
             Added::No { service, problem, tries } => {
@@ -751,7 +756,7 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
     drop(turn);
     match refusal {
         Some((service, problem)) => blame(app, request, &found, service, problem).await,
-        None => Ok(Step::Ended),
+        None => Ok(Step::Unusable((Service::Torbox, Problem::PrivateTorrent))),
     }
 }
 
@@ -1218,7 +1223,8 @@ async fn leave(app: &App, one: Followed) -> Result<()> {
         if one.doubt_at.is_some_and(|since| now - since >= DOUBT_MS) {
             return forget(app, one, fetched).await;
         }
-        let sql = "update download set doubt_at = coalesce(doubt_at, ?2) where id = ?1";
+        // The clock may have been ahead.
+        let sql = "update download set doubt_at = min(coalesce(doubt_at, ?2), ?2) where id = ?1";
         app.db.write(move |t| Ok(t.execute(sql, [id, now]).map(drop)?)).await?;
         return Ok(());
     };
@@ -1329,6 +1335,8 @@ enum Put {
     Shelved(Shelved),
     /// Chapiton does not see the folder of qBittorrent.
     Nowhere,
+    /// The request does not want these files any more.
+    Over,
 }
 
 async fn shelve(app: &App, task: &Task) -> Result<()> {
@@ -1448,9 +1456,16 @@ async fn put_away(app: &App, task: &Task, request: &Request, fetched: &Fetched) 
             place
         }
     };
+    // TorBox may have needed hours: only what an administrator says now counts, and
+    // the book may be in the library since.
+    let id = request.id;
+    let now = app.db.write(move |t| open_shelving(t, id)).await?;
+    let Some((_, now)) = now.filter(|(_, now)| now.id == fetched.id) else {
+        return Ok(Put::Over);
+    };
     let shelve = app.requests.rules().shelve;
-    let (book, folder) = (&request.book, fetched.library_folder);
-    Ok(Put::Shelved(shelve(app, task, &source, book, folder, fetched.trust).await?))
+    let (book, folder) = (&request.book, now.library_folder);
+    Ok(Put::Shelved(shelve(app, task, &source, book, folder, now.trust).await?))
 }
 
 fn library_folders(connection: &Connection) -> Result<Vec<PathBuf>> {
@@ -1483,6 +1498,7 @@ fn settle_shelving(
         Ok(Put::Shelved(Shelved::Doubtful(reason))) => {
             return stop(t, request.id, "to_check", &json!({ "reason": reason }));
         }
+        Ok(Put::Over) => return Ok(()),
         // A share that is not mounted yet looks the same as a wrong setup.
         Ok(Put::Nowhere) => {
             let detail = json!({ "path": fetched.folder });
