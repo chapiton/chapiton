@@ -249,7 +249,7 @@ only `Good` is taken without a person.
   that nothing explains is a doubt here too. But a file has other tags, so the author and the language may be missing in
   an album. Another language is a doubt, whatever the duration is: a translation is often as long. The start of a title
   alone, "Tides" for "Tides: Low Water", is enough with the right duration, and so is "Tides (Abridged)". The exact
-  title of the catalogue is never the one of another book.
+  title of the catalogue is never the one of another book. An album with nothing but a year is a doubt: "1984" is one.
 - **A doubt is not the fault of the release.** The files are whole and may be the book, so a person decides, and nothing
   is deleted. What a person accepts goes in as it is, all the files in their order, unless one of them is broken. After
   a refusal, the next release may be better.

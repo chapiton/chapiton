@@ -25,6 +25,7 @@ type Name = Vec<String>;
 pub struct Known {
     book: Book,
     title: String,
+    year: String,
     asin: String,
     authors: Vec<Name>,
     /// Those who may be named where the author is expected.
@@ -41,6 +42,7 @@ impl Known {
         Self {
             book: Book::new(wanted),
             title: key(&book.title),
+            year: book.year.map(|year| year.to_string()).unwrap_or_default(),
             asin: book.asin.as_deref().unwrap_or_default().trim().to_lowercase(),
             authors: names(&book.authors),
             others,
@@ -62,7 +64,21 @@ impl Known {
         }
         let says = choose::says(name, &self.book);
         // Whatever the title is made of, the same words are never those of another book.
-        if key(name) == self.title { says.min(Says::Less) } else { says }
+        if key(name) == self.title {
+            return says.min(Says::Less);
+        }
+        if says == Says::Nothing && self.may_be_a_title(name) { Says::Doubt } else { says }
+    }
+
+    /// "1984" and "61 Hours" are also books. Beside a title, they say how a release was made.
+    fn may_be_a_title(&self, name: &str) -> bool {
+        let words = words(name);
+        let mut next = words.iter().skip(1);
+        words.iter().any(|word| {
+            let is_time = next.next().is_some_and(|unit| matches!(&**unit, "hours" | "heures"));
+            let is_number = word.bytes().all(|byte| byte.is_ascii_digit());
+            is_number && (is_time || word.len() == 4 && *word != self.year)
+        })
     }
 
     /// Whether these people are none of those of the book. The narrator is often where the author
@@ -154,6 +170,11 @@ mod tests {
                     "Les Marées, tome 1",
                     "Tome 2",
                     "Partie 1",
+                    // Any of them may be the title of another book.
+                    "1984",
+                    "Zoé Durand - 1984 (Unabridged)",
+                    "61 Hours",
+                    "Autobiography",
                 ],
             ),
             (

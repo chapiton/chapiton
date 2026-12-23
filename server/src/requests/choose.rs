@@ -134,12 +134,14 @@ pub(super) fn says(name: &str, book: &Book) -> Says {
         matches!(*reason, "other_title" | "title_cut" | "maybe_incomplete" | "abridged")
     };
     let is_only_less = reading.parts.is_empty() && opinion.reasons.iter().all(is_less);
+    // "Autobiography" is a title when nothing else is.
+    let is_nothing = is_only_less && !reading.senses.contains(&Sense::Genre);
     let is_another_volume = opinion.reasons.contains(&"other_volume");
     match (reading.title, opinion.verdict) {
         (_, Verdict::Good) => Says::ThisBook,
         (Title::Missing, _) if reading.has_series && is_another_volume => Says::AnotherVolume,
         (Title::Missing, _) if reading.is_unclear => Says::AnotherTitle,
-        (Title::Missing, _) if is_only_less && !reading.has_series => Says::Nothing,
+        (Title::Missing, _) if is_nothing && !reading.has_series => Says::Nothing,
         (Title::Missing, _) => Says::Doubt,
         (_, Verdict::Wrong) => Says::AnotherTitle,
         (_, Verdict::Doubtful) if is_only_less => Says::Less,
