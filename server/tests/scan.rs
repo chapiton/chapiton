@@ -1364,9 +1364,15 @@ async fn better_rules_reach_the_books_that_nobody_touched() {
     }
     home.add("a/cover.jpg", picture(20, 20));
     home.add("a/bruit.mp3", "this is not a sound");
+    let new = mp3(&[("TIT2", "Un format que ce serveur sait lire")]);
+    home.add("b/03 - Fin.mp3", vec![b'?'; new.len()]);
     home.add("b/cover.jpg", "this is not a picture");
-    let broken = pairs(&[("a/bruit.mp3", "file_broken"), ("b/cover.jpg", "cover_broken")]);
-    assert_eq!(problems(&home, &home.scan().await), broken);
+    let mut broken = vec![
+        ("a/bruit.mp3", "file_broken"),
+        ("b/03 - Fin.mp3", "file_broken"),
+        ("b/cover.jpg", "cover_broken"),
+    ];
+    assert_eq!(problems(&home, &home.scan().await), pairs(&broken));
     let (a, b) = (home.id("a").await, home.id("b").await);
     let write = home.server.app.db.write(move |t| {
         for id in [a, b] {
@@ -1393,7 +1399,14 @@ async fn better_rules_reach_the_books_that_nobody_touched() {
     assert_eq!(names(&before["chapters"], "title"), ["", ""]);
     assert_eq!(names(&before["authors"], "name"), ["Zoé Petit - traductrice", "Anne Durand"]);
 
-    // Of each book, only the file that says what it is.
+    let read = home.root.join("b/03 - Fin.mp3");
+    let before_it = date(&read);
+    fs::write(&read, new).unwrap();
+    set_date(&read, before_it);
+    broken.remove(1);
+    let broken = pairs(&broken);
+
+    // Of each book, only the file that says what it is, and those that no one could read.
     for path in ["a/02 - Le port.mp3", "a/cover.jpg", "b/02 - Le port.mp3"] {
         poison(&home.root.join(path));
     }

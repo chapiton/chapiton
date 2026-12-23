@@ -507,7 +507,7 @@ impl<'a> Scan<'a> {
         let place = Problem::new(&self.root, &book.path, Reason::FileBroken).path;
         let known = self.before.broken.get(&place) == Some(&mark(book));
         if known {
-            self.repeat_problems(book);
+            self.repeat_problems(book, Reason::is_in_a_file);
             self.remember_broken(book);
         }
         known
@@ -521,9 +521,9 @@ impl<'a> Scan<'a> {
     }
 
     /// Its files were not opened, so what was wrong with them still is.
-    fn repeat_problems(&mut self, book: &Book) {
+    fn repeat_problems(&mut self, book: &Book, is_still_there: fn(Reason) -> bool) {
         let place = Problem::new(&self.root, &book.path, Reason::FileBroken).path;
-        for problem in self.before.outcome.problems.iter().filter(|p| p.reason.is_in_a_file()) {
+        for problem in self.before.outcome.problems.iter().filter(|p| is_still_there(p.reason)) {
             if walk::is_inside(&problem.path, &place) {
                 self.outcome.add_problem(problem.clone());
             }
@@ -597,7 +597,8 @@ impl<'a> Scan<'a> {
             if known.is_current() {
                 return self.unchanged(known, &book).await;
             }
-            self.repeat_problems(&book);
+            // Everything else that was wrong is read again.
+            self.repeat_problems(&book, |reason| reason == Reason::CoverBroken);
         }
 
         // The files say which book it is, more than their folder: two volumes
@@ -670,7 +671,7 @@ impl<'a> Scan<'a> {
             self.app.db.write(move |t| Ok(t.execute(sql, [id])?)).await?;
             self.outcome.changed += 1;
         }
-        self.repeat_problems(book);
+        self.repeat_problems(book, Reason::is_in_a_file);
         Ok(())
     }
 
