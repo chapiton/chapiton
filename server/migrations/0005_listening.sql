@@ -39,7 +39,7 @@ create index listening_by_item on listening (user_id, item_id, updated_at);
 create index listening_of_item on listening (item_id);
 
 create table bookmark (
-    id          integer primary key,
+    id          integer primary key autoincrement,
     user_id     integer not null references user (id) on delete cascade,
     item_id     integer not null references item (id) on delete cascade,
     position_ms integer not null,
@@ -52,7 +52,7 @@ create index bookmark_of_item on bookmark (item_id);
 
 -- Lists that people make themselves.
 create table list (
-    id         integer primary key,
+    id         integer primary key autoincrement,
     user_id    integer not null references user (id) on delete cascade,
     name       text    not null,
     -- Everyone sees a shared list. Only its owner changes it.

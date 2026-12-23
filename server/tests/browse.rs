@@ -272,15 +272,45 @@ async fn a_book_is_only_removed_when_nothing_is_lost_by_mistake() {
     run(
         &server,
         "update item set missing_at = 1 where id = 5;
-         insert into progress (user_id, item_id, position_ms, listened_at, started_at)
-         values (2, 5, 1, 1, 1)",
+         insert into list (id, user_id, name, created_at, updated_at) values (1, 2, 'Le soir', 0, 0)",
     )
     .await;
-    let (_, refused) = server.call(&server.admin, Method::DELETE, uri, None).await;
-    assert_eq!(refused["error"], "people have a position in this book");
+    // Each of these is enough, and one of another book is nothing.
+    for (add, remove) in [
+        (
+            "insert into progress (user_id, item_id, position_ms, listened_at, started_at)
+                 values (2, 5, 1, 1, 1), (2, 4, 1, 1, 1)",
+            "delete from progress where item_id = 5",
+        ),
+        (
+            "insert into listening (user_id, item_id, started_at, updated_at, from_ms, to_ms)
+                 values (2, 5, 1, 1, 1, 1), (2, 4, 1, 1, 1, 1)",
+            "delete from listening where item_id = 5",
+        ),
+        (
+            "insert into bookmark (user_id, item_id, position_ms, created_at)
+                 values (2, 5, 1, 1), (2, 4, 1, 1)",
+            "delete from bookmark where item_id = 5",
+        ),
+        (
+            "insert into list_item (list_id, item_id, position) values (1, 5, 1), (1, 4, 2)",
+            "delete from list_item where item_id = 5",
+        ),
+    ] {
+        run(&server, add).await;
+        let (status, refused) = server.call(&server.admin, Method::DELETE, uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{add}: {refused}");
+        assert!(refused["error"].as_str().unwrap().starts_with("people would lose"), "{refused}");
+        run(&server, remove).await;
+    }
+    run(&server, "insert into list_item (list_id, item_id, position) values (1, 5, 3)").await;
     let sure = format!("{uri}?lose_positions=true");
     assert_eq!(admin(&server, Method::DELETE, &sure, None).await, StatusCode::NO_CONTENT);
     assert_eq!(admin(&server, Method::DELETE, &sure, None).await, StatusCode::NOT_FOUND);
+    // One that nobody ever opened needs no such word.
+    run(&server, "update item set missing_at = 1 where id = 6").await;
+    let removed = admin(&server, Method::DELETE, "/api/v1/items/6", None).await;
+    assert_eq!(removed, StatusCode::NO_CONTENT);
     assert_eq!(one(&server, "select count(*) from person where name = 'Jean Dupont'").await, 0);
     let (_, found) = server.get("/api/v1/search?q=nuit").await;
     assert!(!all(&found["books"], "id").contains(&&json!(5)));

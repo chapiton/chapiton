@@ -26,6 +26,7 @@ use common::{ADMIN, LISTENER, Server};
 use futures_util::StreamExt;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 const SECOND: i64 = 1000;
 const MINUTE: i64 = 60 * SECOND;
@@ -53,6 +54,8 @@ enum Trouble {
     Endless,
     /// The same path on another server.
     Elsewhere(String),
+    /// Says that it was asked, then waits before it answers this.
+    Held(Value, Arc<[Notify; 2]>),
 }
 
 #[derive(Default)]
@@ -141,6 +144,15 @@ async fn answer(State(shelf): State<Arc<Mutex<Shelf>>>, request: Request) -> Res
                 Ok::<_, std::convert::Infallible>(piece)
             });
             return Body::from_stream(pieces).into_response();
+        }
+        Some(Trouble::Held(answer, signs)) => {
+            let (answer, signs) = (answer.to_string(), Arc::clone(signs));
+            return Body::from_stream(futures_util::stream::once(async move {
+                signs[0].notify_one();
+                signs[1].notified().await;
+                Ok::<_, std::convert::Infallible>(answer)
+            }))
+            .into_response();
         }
         Some(Trouble::Elsewhere(address)) => {
             return Redirect::temporary(&format!("{address}{path}")).into_response();
@@ -1196,9 +1208,11 @@ async fn an_account_removed_meanwhile_does_not_stop_the_others() {
     run(&server, "insert into user values (3, 'max', 'max', '', 'listener', 0, 0)").await;
     let people = json!([{ "id": "max", "account": 3 }, { "id": "zoe", "account": LISTENER }]);
     assert_eq!(start_import(&server, fake.form(people)).await.0, StatusCode::CREATED);
-    // The next account gets the same number.
+    // Another one comes, even in the same millisecond.
     run(&server, "delete from user where id = 3").await;
-    run(&server, "insert into user values (3, 'nina', 'nina', '', 'listener', 0, 1)").await;
+    let nina = "insert into user (name, key, password, role, created_at)
+         values ('nina', 'nina', '', 'listener', 0)";
+    run(&server, nina).await;
     assert!(run_job(&server, Stop::default()).await.is_err());
     let done = last(&server).await;
     assert_eq!(done["state"], "failed");
@@ -1208,7 +1222,46 @@ async fn an_account_removed_meanwhile_does_not_stop_the_others() {
         (&json!(1), &json!(""))
     );
     assert_eq!(progress(&server, 1).await["position_ms"], MINUTE);
-    assert!(!dump(&server).iter().any(|row| row.starts_with("3/1/")), "it is not theirs");
+    let theirs = |row: &String| row.contains("/1/60000/") && !row.starts_with("2/");
+    assert!(!dump(&server).iter().any(theirs), "somebody else got a position");
+}
+
+/// The import has already found which book is which.
+#[tokio::test]
+async fn a_book_removed_meanwhile_gives_nothing_to_the_next_one() {
+    let server = start().await;
+    let titles = ["Le phare", "La digue"];
+    for (id, title) in (1..).zip(titles) {
+        here(&server, id, title, title).await;
+    }
+    let books = [("a", titles[0]), ("b", titles[1])].map(|(id, title)| there(id, title, json!({})));
+    let fake = Fake::start(books.to_vec()).await;
+    let positions = json!([at("a", 60.0, day(1)), at("b", 60.0, day(1))]);
+    fake.add_person("zoe", "Zoé", positions, json!([mark("a", 5, "ici"), mark("b", 5, "là")]));
+    let signs = Arc::new([const { Notify::const_new() }; 2]);
+    let zoe = fake.change(|shelf| shelf.people[0].clone());
+    let form = fake.form(json!([{ "id": "zoe", "account": LISTENER }]));
+    assert_eq!(start_import(&server, form).await.0, StatusCode::CREATED);
+    fake.trouble("/api/users/zoe", Trouble::Held(zoe, Arc::clone(&signs)));
+
+    let change = async {
+        signs[0].notified().await;
+        run(&server, "delete from item where id = 2").await;
+        let new = "insert into item (library_id, folder_id, path, title, sort_title, added_at,
+             duration_ms) values (1, 1, 'Le givre', 'Le givre', '', 0, 36000000)";
+        run(&server, new).await;
+        signs[1].notify_one();
+    };
+    let (outcome, ()) = tokio::join!(run_job(&server, Stop::default()), change);
+    outcome.unwrap();
+    let person = &last(&server).await["people"][0];
+    assert_eq!((&person["positions"], &person["bookmarks"]), (&json!(1), &json!(1)), "{person}");
+    let connection = Connection::open(server.dir.path().join("test.db")).unwrap();
+    for table in ["progress", "listening", "bookmark"] {
+        let sql = format!("select group_concat(item_id) from {table}");
+        let items: String = connection.query_row(&sql, [], |row| row.get(0)).unwrap();
+        assert_eq!(items, "1", "{table}");
+    }
 }
 
 #[tokio::test]
