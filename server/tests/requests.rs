@@ -1691,11 +1691,16 @@ async fn what_its_program_never_removes_is_for_an_administrator() {
             let (_, kept) = world.admin(Method::GET, "/requests/files", Value::Null).await;
             kept["items"].clone()
         };
-        // Not after one answer. The clock may have been ahead.
+        // The clock may have been ahead.
         world.change("update download set stuck_at = stuck_at + 315360000000").await;
         world.until("(select stuck_at < seen_at + 60000 from download)").await;
+        // Not before a day, however many times it is asked.
+        world.change(&format!("update download set stuck_at = stuck_at - {}", 23 * HOUR)).await;
+        let last = format!("(select max(id) from job where kind = '{}')", WATCH.name);
+        let looks = world.one::<i64>(&format!("select {last}")).await;
+        world.until(&format!("{last} >= {looks} + 2")).await;
         assert_eq!(kept().await, json!([]), "{fault}");
-        world.change(&format!("update download set stuck_at = stuck_at - {}", 24 * HOUR)).await;
+        world.change(&format!("update download set stuck_at = stuck_at - {HOUR}")).await;
         world.until("not exists (select 1 from download)").await;
         let kept = &kept().await[0];
         let folder = match program {
