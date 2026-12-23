@@ -27,6 +27,7 @@ mod covers;
 pub(crate) mod flac;
 mod frames;
 pub(crate) mod id3;
+pub(crate) mod identity;
 pub(crate) mod json;
 mod libraries;
 pub(crate) mod names;
@@ -158,7 +159,10 @@ pub enum Reason {
     CoverBroken,
     FileBroken,
     FileUnreadable,
+    /// Its disk may be away. An administrator can accept the folder as it is.
     FolderEmpty,
+    /// Another disk may be in the place of its own. The same is possible.
+    FolderUnknown,
     FolderUnreadable,
     FormatNotSupported,
     JsonBroken,
@@ -195,6 +199,7 @@ pub fn admin_routes() -> Router<App> {
             get(libraries::show).patch(libraries::change).delete(libraries::remove),
         )
         .route("/libraries/{id}/scan", get(libraries::last_scan).post(libraries::scan))
+        .route("/libraries/{id}/accept", post(libraries::accept))
         .route("/folders", get(libraries::folders))
         .route("/items/{id}/scan", post(libraries::scan_book))
         .layer(DefaultBodyLimit::max(MAX_BODY))

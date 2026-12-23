@@ -1,0 +1,202 @@
+//! The small hidden file by which a folder of a library is recognised.
+//!
+//! A disk that left shows the empty folder under it, or another disk takes its place. Nothing may
+//! be written there then, and no book is missing. The number in the file is also in the database.
+
+use std::{
+    fs::{self, File},
+    io::{self, ErrorKind, Read, Write},
+    path::Path,
+};
+
+use rusqlite::{Connection, Transaction};
+
+use super::{Reason, walk};
+use crate::{Error, Result, settings};
+
+pub const NAME: &str = ".chapiton-library";
+const MAX_SIZE: u64 = 1024;
+
+/// What the database knows about a folder.
+#[derive(Debug, Default)]
+pub struct Known {
+    /// `None` if Chapiton never wrote there.
+    pub number: Option<u64>,
+    /// Some are not missing.
+    pub has_books: bool,
+}
+
+fn setting(folder: i64) -> String {
+    format!("folder.{folder}")
+}
+
+pub fn known(c: &Connection, folder: i64) -> Result<Known> {
+    let sql = "select exists (select 1 from item where folder_id = ?1 and missing_at is null)";
+    let has_books = c.prepare_cached(sql)?.query_row([folder], |row| row.get(0))?;
+    Ok(Known { number: settings::get(c, &setting(folder))?, has_books })
+}
+
+/// Only after the file is written: a number without a file is a disk that left.
+pub fn remember(t: &Transaction, folder: i64, number: Option<u64>) -> Result<()> {
+    match number {
+        Some(number) => settings::set(t, &setting(folder), &number),
+        None => {
+            t.execute("delete from setting where key = ?1", [setting(folder)])?;
+            Ok(())
+        }
+    }
+}
+
+/// The number that is in this folder, or why it may not be the one that is known.
+pub fn look(root: &Path, known: &Known) -> io::Result<std::result::Result<Option<u64>, Reason>> {
+    let number = read(root)?;
+    let is_right = match known.number {
+        Some(known) => number == Some(known),
+        // A number that is not known yet is learned: an old backup of the database came back, or
+        // the folder left its library and returned.
+        None => number.is_some() || !known.has_books || walk::has_files(root)?,
+    };
+    Ok(match is_right {
+        true => Ok(number),
+        false if number.is_none() && !walk::has_files(root)? => Err(Reason::FolderEmpty),
+        false => Err(Reason::FolderUnknown),
+    })
+}
+
+/// An administrator says that this is the right folder, whatever is in it now. Gives its number,
+/// or `None` where nothing can be written: only an empty folder is a doubt there.
+pub fn accept(root: &Path) -> Result<Option<u64>> {
+    if let Some(number) = read(root)? {
+        return Ok(Some(number));
+    }
+    match write(root) {
+        Err(Error::Io(error)) if is_refused(&error) => match walk::has_files(root)? {
+            true => Ok(None),
+            false => Err(Error::Conflict(
+                "this folder is empty and nothing can be written in it: its disk may be away",
+            )),
+        },
+        number => number.map(Some),
+    }
+}
+
+/// `None` without a whole number: a power cut may have left the start of one.
+fn read(root: &Path) -> io::Result<Option<u64>> {
+    use ErrorKind::{InvalidData, IsADirectory, NotADirectory, NotFound};
+    let mut text = String::new();
+    let file = File::open(root.join(NAME));
+    match file.and_then(|file| file.take(MAX_SIZE).read_to_string(&mut text)) {
+        Ok(_) => Ok(text.split_once('\n').and_then(|(number, _)| number.trim().parse().ok())),
+        Err(error) if is_refused(&error) => Ok(None),
+        Err(error) => match error.kind() {
+            NotFound | NotADirectory | IsADirectory | InvalidData => Ok(None),
+            _ => Err(error),
+        },
+    }
+}
+
+/// In place of one that says nothing.
+pub fn write(root: &Path) -> Result<u64> {
+    let mut bytes = [0; 8];
+    getrandom::fill(&mut bytes).map_err(|_| Error::Interrupted)?;
+    let number = u64::from_le_bytes(bytes);
+    let path = root.join(NAME);
+    match fs::remove_file(&path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
+    let mut file = File::create_new(path)?;
+    writeln!(
+        file,
+        "{number}\nChapiton recognises this library by this file. Please leave it here."
+    )?;
+    file.sync_all()?;
+    // Some shares cannot, and the name is there all the same.
+    let _ = File::open(root).and_then(|folder| folder.sync_all());
+    Ok(number)
+}
+
+fn is_refused(error: &io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn which_folder_is_the_right_one() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = |name: &str, number: &str, has_files: bool| {
+            let root = home.path().join(name);
+            fs::create_dir(&root).unwrap();
+            // It says nothing about the disk.
+            fs::write(root.join(".hidden"), "").unwrap();
+            if !number.is_empty() {
+                fs::write(root.join(NAME), number).unwrap();
+            }
+            if has_files {
+                fs::create_dir(root.join("Le Phare")).unwrap();
+            }
+            root
+        };
+        let [empty, plain, ours, ours_empty, other, other_empty, cut, not_text] = [
+            folder("empty", "", false),
+            folder("plain", "", true),
+            folder("ours", "7\n", true),
+            folder("ours, empty", "7\nwords", false),
+            folder("other", "8\n", true),
+            folder("other, empty", "8\r\n", false),
+            // The start of a number is another number.
+            folder("cut", "7", true),
+            folder("not text", "seven\n", false),
+        ];
+        let look =
+            |root: &Path, number, has_books| look(root, &Known { number, has_books }).unwrap();
+        for has_books in [false, true] {
+            // Nothing but the number counts, once there is one.
+            for (root, expected) in [
+                (&ours, Ok(Some(7))),
+                (&ours_empty, Ok(Some(7))),
+                (&empty, Err(Reason::FolderEmpty)),
+                (&not_text, Err(Reason::FolderEmpty)),
+                (&plain, Err(Reason::FolderUnknown)),
+                (&other, Err(Reason::FolderUnknown)),
+                (&other_empty, Err(Reason::FolderUnknown)),
+                (&cut, Err(Reason::FolderUnknown)),
+            ] {
+                assert_eq!(look(root, Some(7), has_books), expected, "{}", root.display());
+            }
+            for (root, number) in [(&plain, None), (&cut, None), (&other, Some(8))] {
+                assert_eq!(look(root, None, has_books), Ok(number), "{}", root.display());
+            }
+            assert_eq!(look(&other_empty, None, has_books), Ok(Some(8)));
+        }
+        // Chapiton never wrote there: an empty folder is the only sign.
+        assert_eq!(look(&empty, None, false), Ok(None));
+        assert_eq!(look(&empty, None, true), Err(Reason::FolderEmpty));
+        assert!(super::look(&home.path().join("nowhere"), &Known::default()).unwrap().is_ok());
+        for known in
+            [Known { number: Some(7), has_books: false }, Known { number: None, has_books: true }]
+        {
+            super::look(&home.path().join("nowhere"), &known).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn a_folder_keeps_the_number_that_it_has() {
+        let home = tempfile::tempdir().unwrap();
+        let first = write(home.path()).unwrap();
+        assert_eq!(read(home.path()).unwrap(), Some(first));
+        assert_eq!(accept(home.path()).unwrap(), Some(first));
+        // What a power cut left is replaced.
+        for left in [&b""[..], b"12", b"\0\0\0\0", b"\n", b"\xff\xfe7\n"] {
+            fs::write(home.path().join(NAME), left).unwrap();
+            let next = accept(home.path()).unwrap();
+            assert!(next.is_some() && next != Some(first), "{left:?}");
+            assert_eq!(read(home.path()).unwrap(), next);
+        }
+        assert!(matches!(accept(&home.path().join("nowhere")), Err(Error::Io(_))));
+    }
+}

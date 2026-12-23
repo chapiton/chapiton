@@ -112,6 +112,16 @@ library, and that a small home machine does not notice.
   ISBN, or another title with another duration. That one is new, and the old one is missing with its positions. **Titles
   are compared as a whole.** No rule tells a note, "(version longue)", from what makes another book, "(1 of 5)".
 - **A scan never deletes a book.** Without its files it is missing, and it waits for them.
+- **A folder of a library is recognised, not guessed.** `shelve` leaves a hidden file with a number in it,
+  `.chapiton-library`, before the first book that it writes. The scan puts this number in the database (`folder.{id}` in
+  `setting`), always after the file, so that a crash never leaves a number without its file. From then on the folder is
+  the right one if it has the number, even with nothing else in it. If not, its disk is away or is another one: no book
+  is missing, and nothing is written (`scan/identity.rs`).
+- The file goes with the folder to a new disk. A number that the database does not know is learned, for a backup from
+  before it. A folder without a number, because Chapiton only reads it, has one sign: empty, its disk may be away.
+- The scan then says `folder_empty` or `folder_unknown`. After a copy without the hidden files, or when somebody emptied
+  the folder, an administrator accepts it as it is with `POST /libraries/{id}/accept`. It takes the number of the folder,
+  or writes one. A mistake loses nothing: the books are missing until the right disk is back and is accepted.
 - **A refusal of the disk says nothing about a file.** What is known stays, and the next scan reads it again. The
   readers of tags take an error for the end of the file, so they read through `Source`, which remembers it.
 - **A folder is left alone while it changes.** Dates of less than a minute, of its files or of the folder itself, put it
