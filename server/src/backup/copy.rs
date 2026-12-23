@@ -18,10 +18,14 @@ use crate::{Error, Result, accounts, app::now_ms, db, jobs::Stop, scan};
 const BROKEN: Error = Error::BadRequest("this file is not a whole backup of Chapiton");
 /// Two connections work together during a copy: a small cache is enough.
 const CACHE_KIB: i64 = 512;
-/// More rows than the server ever adds to a table in a millisecond.
+/// More rows than the server adds to a table in a millisecond, on average since
+/// its last restore. One large transaction may add more.
 const NUMBERS_PER_MS: i64 = 16;
-/// A web page reads a number exactly up to the double of this one.
-const MAX_NUMBER: i64 = 1 << 52;
+/// A web page reads no higher one exactly.
+const MAX_NUMBER: i64 = (1 << 53) - 1;
+/// No restore goes further. As many numbers are left after it, and they are given
+/// one by one: a server never makes a backup that is refused for its numbers.
+const MAX_START: i64 = 1 << 52;
 
 /// A file that is being written. It disappears unless it is kept.
 pub struct Part(PathBuf);
@@ -284,7 +288,7 @@ fn check_numbers(connection: &Connection) -> Result<()> {
 
 /// A phone that was offline may still use a number that was given after this
 /// backup. Nobody can tell which ones were, because the database that knows may
-/// be lost. But no number is ever higher than the date: the next ones start there.
+/// be lost. But numbers grow more slowly than the date: the next ones start there.
 fn skip_given_numbers(t: &Transaction) -> Result<()> {
     // A table that never had a row is not counted yet.
     t.execute(
@@ -296,13 +300,16 @@ fn skip_given_numbers(t: &Transaction) -> Result<()> {
     )?;
     let date = now_ms() * NUMBERS_PER_MS;
     // One that is above the date already comes from a clock that was wrong once,
-    // or is now. It goes much further than people fill a table, and each time by
-    // another distance: the same backup may be restored again.
+    // or is now, or from many rows just after a restore. It goes much further than
+    // people fill a table, and each time by another distance: the same backup may
+    // be restored again. After thousands of restores it is at the end, and there a
+    // number may come back: this is better than a backup that is refused.
     let mut random = [0; 5];
     getrandom::fill(&mut random).map_err(|_| Error::Interrupted)?;
     let far = random.iter().fold(1, |far, &byte| far << 8 | i64::from(byte));
-    let sql = "update sqlite_sequence set seq = iif(seq < ?1, ?1, seq + ?2)";
-    t.execute(sql, [date, far])?;
+    let sql = "update sqlite_sequence
+         set seq = max(seq, min(iif(seq < ?1, ?1, seq + ?2), ?3))";
+    t.execute(sql, [date, far, MAX_START])?;
     Ok(())
 }
 

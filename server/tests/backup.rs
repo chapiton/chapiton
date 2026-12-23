@@ -803,6 +803,35 @@ async fn numbers_above_the_date_do_not_come_back_either() {
     }
 }
 
+/// As after thousands of restores with a wrong clock. A server whose own backups
+/// are all refused has lost everything.
+#[tokio::test]
+async fn a_server_can_always_restore_its_own_backups() {
+    let server = library().await;
+    let name = back_up(&server).await;
+    let backup = server.dir.path().join("far.db");
+    let data = server.dir.path().join("another place");
+    for start in ["(1 << 52) - (1 << 39)", "1 << 52", "(1 << 52) + 1000"] {
+        let far = forged(&server, &name, &format!("update sqlite_sequence set seq = {start}"));
+        fs::write(&backup, far).unwrap();
+        let mut last = 0;
+        for turn in 0..3 {
+            let output = command(&data, &backup);
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{start}, restore {turn}: {error}");
+            let database = Db::connect(&data.join("chapiton.db")).unwrap();
+            let sql = "insert into item (library_id, title, sort_title, added_at)
+                       values (1, '', '', 0) returning id";
+            let new: i64 = database.query_row(sql, [], |row| row.get(0)).unwrap();
+            // A web page reads it exactly.
+            assert!(new > last && new < 1 << 53, "{start}: {new} after {last}");
+            last = new;
+            fs::remove_file(&backup).unwrap();
+            database.execute("vacuum into ?1", [backup.to_str().unwrap()]).unwrap();
+        }
+    }
+}
+
 /// Made before the numbers were counted, or changed by hand.
 #[tokio::test]
 async fn a_backup_that_does_not_know_which_numbers_were_given_is_restored() {
@@ -860,7 +889,7 @@ fn wrong_files(server: &Server, name: &str) -> Vec<(&'static str, Vec<u8>)> {
                      values (9223372036854775807, 1, '', '', 0)",
             ),
         ),
-        ("more than a page can read", changed("update sqlite_sequence set seq = (1 << 52) + 1")),
+        ("more than a page can read", changed("update sqlite_sequence set seq = 1 << 53")),
         (
             "a number that is a word",
             changed("update sqlite_sequence set seq = 'x' where name = 'session'"),

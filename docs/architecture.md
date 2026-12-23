@@ -57,9 +57,13 @@ library, and that a small home machine does not notice.
   folders, books, files, bookmarks, lists, jobs, requests and downloads have `autoincrement`. People, series and
   sittings do not: nothing is changed by their number. A test asks for this choice for each new table.
 - **After a restore the next numbers start above the date**, in milliseconds, times 16. The backup does not know what
-  was given after it, and the database that knows may be lost. The server never gives 16 numbers in a millisecond, so
-  none is ever higher than the date. A web page still reads these numbers exactly. If the clock was wrong once, a number
-  may be above the date: then the next ones start much further, each time at another distance.
+  was given after it, and the database that knows may be lost. On average the server gives far less than 16 numbers in a
+  millisecond, so they stay below the date. Inside one large transaction it may give more.
+- A number can be above the date all the same, mostly because the clock was wrong once. Then the next ones start much
+  further, each time at another distance, but never above 2^52: a web page reads numbers exactly up to 2^53, and a
+  backup with higher ones is refused.
+- Numbers cannot help with a backup of another server, or with a server that starts empty without a restore: there, a
+  number that a phone kept may be another book.
 - An insert with `on conflict` takes a number even if it adds nothing. This does no harm, but it writes: work that
   comes back looks first (`jobs::enqueue`).
 
