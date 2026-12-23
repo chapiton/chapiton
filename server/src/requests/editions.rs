@@ -8,6 +8,7 @@ use crate::{
     Result,
     import::matching::same_duration,
     metadata::{self, Metadata},
+    scan::names::writers,
     services::audible,
     text::key,
 };
@@ -90,7 +91,9 @@ fn same_book(there: &Wanted, book: &Wanted, title: &str) -> bool {
 }
 
 fn same_author(one: &Metadata, other: &Metadata) -> bool {
-    one.authors.iter().any(|name| other.authors.iter().any(|other| same_name(name, other)))
+    // The catalogue also names the translator, who may have a book of this title too.
+    let [one, other] = [one, other].map(|book| writers(&book.authors));
+    one.iter().any(|name| other.iter().any(|other| same_name(name, other)))
 }
 
 /// Only when both say it in the same way: tags write "French", "fra" or "fr".
@@ -160,6 +163,17 @@ mod tests {
             let title = key(&there.metadata.title);
             assert_eq!(same_book(&there, &wanted, &title), expected, "{there:?}");
         }
+
+        let by = |names: &[&str]| {
+            let authors = names.iter().map(|name| (*name).to_owned()).collect();
+            Metadata { authors, ..Metadata::default() }
+        };
+        let translated = by(&["Zoé Petit - traductrice", "Ada Fields"]);
+        assert!(same_author(&by(&["Fields, Ada"]), &translated));
+        assert!(same_author(&translated, &translated));
+        assert!(same_author(&by(&["Zoé Petit"]), &by(&["Petit, Zoé - traductrice"])));
+        // She also writes books of her own.
+        assert!(!same_author(&by(&["Zoé Petit"]), &translated));
     }
 
     #[test]

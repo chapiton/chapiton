@@ -20,6 +20,9 @@ Cases that were found by trying to break the server, and that are still there. M
 - A network share does not say what changes: new books are only seen by the next scan, every 6 hours or when an
   administrator starts it. In a library of more than about 2,000 folders, so are new files in the folder of a book that
   is already there.
+- A translator or an illustrator is not an author: the page does not show them, and the search does not find them. Their
+  names stay in the files.
+- The scan may still read a strange name of a chapter or a person wrong. Correct the book by hand: every scan keeps it.
 - FLAC inside Ogg is reported as broken. Chapters in the comments of Opus, Ogg and FLAC files are not read.
 - One picture inside a file can take the whole server to about 40 MiB for a moment.
 

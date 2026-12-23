@@ -307,10 +307,14 @@ fn catalogue(asin: &str) -> Response {
     };
     let (language, author) =
         if asin == ATLAS { ("french", "Zoé Durand") } else { ("english", "Ada Fields") };
+    let mut authors = vec![json!({ "asin": "B0AUTHOR00", "name": author })];
+    if asin == SALT {
+        authors.insert(0, json!({ "name": "Zoé Petit - translator" }));
+    }
     answer(json!({ "product": {
         "asin": asin, "title": title, "language": language, "runtime_length_min": 90,
         "content_delivery_type": "SinglePartBook", "release_date": "2023-04-05",
-        "authors": [{ "asin": "B0AUTHOR00", "name": author }],
+        "authors": authors,
         "product_images": { "500": "https://img.example/1.jpg" },
         "series": (asin == TIDES).then(|| json!([{ "title": "The Tides", "sequence": "1" }])),
     } }))

@@ -30,6 +30,7 @@ use crate::{
     app::{App, now_ms},
     jobs::{self, Kind, Task},
     metadata::Metadata,
+    scan::names::writers,
     services::{
         Download, Link, Pause, Place, PrivateToTorbox, Problem, Program, Removed, Service,
         State as Progress, Torrent, is_known, is_set,
@@ -802,7 +803,8 @@ fn queries(book: &Metadata) -> Vec<String> {
     };
     let short = book.title.split([':', '(', '[']).next().unwrap_or_default();
     let title = words(if short.trim().is_empty() { &book.title } else { short });
-    let author = book.authors.first().map(|name| words(name)).unwrap_or_default();
+    let authors = writers(&book.authors);
+    let author = authors.first().map(|name| words(name)).unwrap_or_default();
     if author.is_empty() { vec![title] } else { vec![format!("{title} {author}"), title] }
 }
 
@@ -1982,5 +1984,9 @@ mod tests {
         for (title, author, expected) in expected {
             assert_eq!(queries(title, author), expected, "{title}");
         }
+        // A catalogue may name the translator first.
+        let authors = ["Zoé Petit - traductrice", "Ada Fields"].map(str::to_owned).into();
+        let book = Metadata { title: "Tides".to_owned(), authors, ..Metadata::default() };
+        assert_eq!(super::queries(&book), ["tides ada fields", "tides"]);
     }
 }

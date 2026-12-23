@@ -15,6 +15,7 @@ use crate::{
     accounts::{Role, User},
     app::{App, now_ms},
     catalog::{BAD_CURSOR, Page, page_size, split_cursor},
+    scan::names::writers,
     services::{Problem, Service, audible, is_set},
     text::key,
 };
@@ -258,7 +259,7 @@ fn add(
             params![
                 metadata.asin,
                 metadata.title,
-                metadata.authors.join(", "),
+                writers(&metadata.authors).join(", "),
                 key(&metadata.title),
                 book.duration_ms,
                 serde_json::to_string(metadata)?,

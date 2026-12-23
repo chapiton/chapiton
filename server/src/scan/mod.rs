@@ -22,6 +22,7 @@ use crate::{
 
 pub mod audio;
 pub mod book;
+mod chapters;
 mod comments;
 pub mod cover;
 mod covers;
