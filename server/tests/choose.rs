@@ -1299,3 +1299,52 @@ fn the_first_volume_is_never_good_for_another_one() {
     }
     assert!(mistakes.is_empty(), "{}", mistakes.join("\n"));
 }
+
+/// The dictionary knows all of these titles. The second one is another book.
+const TECHNICAL: [(&str, &str, &str); 9] = [
+    ("en", "61 Hours", "24 Hours"),
+    ("fr", "24 heures", "48 heures"),
+    ("fr", "3 jours", "5 jours"),
+    ("en", "1793", "1794"),
+    ("fr", "1984", "1985"),
+    ("fr", "128 kbps", "64 kbps"),
+    ("fr", "700 Mo", "350 Mo"),
+    ("fr", "Thriller", "Policier"),
+    ("en", "English", "French"),
+];
+
+#[test]
+fn a_title_that_looks_like_something_technical() {
+    let mut mistakes = Vec::new();
+    for (language, title, other) in TECHNICAL {
+        for (series, rank, subtitle) in
+            [("", 1, ""), ("Marin", 1, "Roman"), ("Marin", 14, ""), ("Marin", 14, "Marin 14")]
+        {
+            for before in ["", "Marin : "] {
+                // This is "Marin", in English.
+                if !before.is_empty() && title == "English" {
+                    continue;
+                }
+                let whole = format!("{before}{title}");
+                let mut book = book(language, &whole, "Zoé Durand", &format!("{series}#{rank}"));
+                book.metadata.subtitle = subtitle.to_owned();
+                let mut judge = |title: &str, is_right: fn(Verdict) -> bool| {
+                    let ranked = judge(&book, at(language, title));
+                    if !is_right(ranked.verdict) {
+                        mistakes.push(mistake(&book, &ranked));
+                    }
+                };
+                for release in exact(language, &whole, series, rank) {
+                    judge(&release, |verdict| verdict == Good);
+                }
+                for release in exact(language, &format!("{before}{other}"), series, rank) {
+                    judge(&release, |verdict| verdict != Good);
+                }
+                judge(&format!("Zoé Durand - {title}"), |verdict| verdict != Wrong);
+                judge(&format!("Zoé Durand - {other}"), |verdict| verdict == Wrong);
+                judge(&format!("Zoé Durand - Marin {rank}"), |verdict| verdict != Good);
+            }
+        }
+    }
+    assert!(mistakes.is_empty(), "{}", mistakes.join("\n"));
+}

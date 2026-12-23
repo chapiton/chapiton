@@ -222,6 +222,8 @@ only `Good` is taken without a person.
 - A number is a volume, a part, or a doubt. The catalogue writes it in the title, in the subtitle or in the series:
   `Book` finds it in all three. Two years ("1939-1949") tell which book it is, one year does not. When the title of the
   catalogue has a number that is not 1, the release needs it too: "Le Phare" is how people write the first volume.
+- "61 Hours", "1793" and "128 kbps" are words like the others in the title of the catalogue. In a release, the title of
+  the book is looked for first, and what is left may say how the release was made.
 - A book that is several volumes is always a doubt: nobody writes in the same way which volumes it holds.
 - The language is what the title names, else the one of its technical words ("lu par"), else the one of the site. But
   Prowlarr says "en-US" for the sites that hold every language. There, what says nothing is in English, unless its title

@@ -340,7 +340,8 @@ impl Text {
         let mut names = VOLUMES.iter().chain(&PARTS).chain(&DISCS);
         let is_volume =
             at > 0 && self.is_unknown(at - 1) && names.any(|(name, _)| *name == self.text(at - 1));
-        if length == 0 || !self.is_unknown(at) || is_volume {
+        // "61 Hours" is the title of a book, and not how long it lasts.
+        if length == 0 || !self.is_unknown(at) || is_volume || self.is_of_book {
             return None;
         }
         let (number, glued) = text.split_at(length);
@@ -351,7 +352,7 @@ impl Text {
         }
         let number = digits(number)?;
         if self.is_year(at) {
-            if self.is_of_book || self.follows_year(at + 1) {
+            if self.follows_year(at + 1) {
                 return None;
             }
             self.set(at..at + 1, Role::Technical);
@@ -495,7 +496,12 @@ impl Text {
             _ => None,
         };
         let sides = [at.checked_sub(1).and_then(|at| self.role(at)), self.role(end)];
-        let is_beside = sides.iter().flatten().any(|role| role.is_name());
+        // "Zoé Marin : 3 jours" is not the third volume.
+        let starts_title = self.is_of_book
+            && self.breaks(at)
+            && !self.breaks(end)
+            && !sides[1].is_some_and(Role::is_name);
+        let is_beside = !starts_title && sides.iter().flatten().any(|role| role.is_name());
         // A release may end with any number, but "Les Nuits 2" is a second volume.
         let is_alone = self.breaks(end) && (self.breaks(at) || self.is_of_book);
         if !(is_named || total.is_some() || last > number || is_beside || is_alone) {
