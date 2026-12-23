@@ -13,8 +13,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DAY_MS, NewPasskey, Role, User, WayIn, check_name, close, create_session, create_user,
-    hash_token, random, recent_proof, signed_in, still_admin, webauthn::encode,
+    DAY_MS, NewPasskey, Object, Role, User, WayIn, check_name, close, create_user, hash_token,
+    random, recent_proof, replace_session, replaced, signed_in, still_admin, webauthn::encode,
 };
 use crate::{
     Error, Result,
@@ -177,7 +177,7 @@ pub struct Acceptance {
     #[serde(default)]
     name: String,
     password: Option<String>,
-    passkey: Option<NewPasskey>,
+    passkey: Option<Object<NewPasskey>>,
     #[serde(default)]
     device: String,
     #[serde(default)]
@@ -196,6 +196,7 @@ pub async fn accept(
     }
     let way_in = WayIn::new(&app, &headers, form.password, form.passkey).await?;
     let gate = Arc::clone(&app.gate);
+    let replaced = replaced(&headers);
     let (user, token) = app
         .db
         .write(move |t| {
@@ -210,7 +211,7 @@ pub async fn accept(
                 }
                 None => create_user(t, &form.name, "", Role::Listener)?,
             };
-            let token = create_session(t, user, &form.device)?;
+            let token = replace_session(t, replaced, user, &form.device)?;
             way_in.give(t, &gate, user)?;
             Ok((user, token))
         })

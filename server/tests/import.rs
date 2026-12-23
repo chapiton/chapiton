@@ -23,10 +23,11 @@ use chapiton::{
     metadata::{self, Metadata, Volume},
 };
 use common::{ADMIN, LISTENER, Server};
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
+use tower::ServiceExt;
 
 const SECOND: i64 = 1000;
 const MINUTE: i64 = 60 * SECOND;
@@ -1251,6 +1252,71 @@ async fn an_administrator_who_lost_their_rights_meanwhile_makes_no_account() {
         assert_eq!((status, answer), (StatusCode::FORBIDDEN, json!({ "error": "not allowed" })));
         assert_eq!(dump(&server).len(), 2, "{lost}: {:?}", dump(&server));
     }
+}
+
+/// It may make administrators, with passwords that whoever asks knows.
+#[tokio::test]
+async fn an_import_needs_a_recent_proof() {
+    let server = start().await;
+    let fake = Fake::start(Vec::new()).await;
+    fake.add_person("zoe", "Zoé", json!([]), json!([]));
+    let old = "update session set proved_at = 0";
+    let recent = "update session set proved_at = unixepoch() * 1000 where user_id = 1";
+    let refused = json!({ "error": "prove first that it is you", "reason": "proof" });
+    let asked = || fake.change(|shelf| shelf.asked.len());
+
+    // Before the body is read.
+    run(&server, old).await;
+    let read = Arc::new(Notify::new());
+    let reading = Arc::clone(&read);
+    let body = futures_util::stream::poll_fn(move |_| {
+        reading.notify_one();
+        std::task::Poll::<Option<Result<Bytes>>>::Pending
+    });
+    let request = Request::post(IMPORT)
+        .header("host", "127.0.0.1")
+        .header("authorization", format!("Bearer {}", server.admin))
+        .header("content-type", "application/json")
+        .body(Body::from_stream(body))
+        .unwrap();
+    let router = chapiton::http::router(server.app.clone(), Vec::new());
+    let answer = tokio::time::timeout(Duration::from_secs(5), router.oneshot(request)).await;
+    let answer = answer.expect("the body is read first").unwrap();
+    assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+    assert!(read.notified().now_or_never().is_none());
+
+    // It may end while the other server answers, even for an account that has no rights.
+    let signs = Arc::new([const { Notify::const_new() }; 2]);
+    let people = json!({ "users": fake.change(|shelf| shelf.people.clone()) });
+    let new = json!({ "name": "Zoé", "password": "a good password", "role": "listener" });
+    let form = fake.form(json!([{ "id": "zoe", "new": new }]));
+    let before = asked();
+    assert_eq!(start_import(&server, form.clone()).await, (StatusCode::FORBIDDEN, refused.clone()));
+    assert_eq!(asked(), before, "the other server is not asked");
+    run(&server, recent).await;
+    fake.trouble("/api/users", Trouble::Held(people, Arc::clone(&signs)));
+    let change = async {
+        signs[0].notified().await;
+        run(&server, old).await;
+        signs[1].notify_one();
+    };
+    let (answer, ()) = tokio::join!(start_import(&server, form.clone()), change);
+    assert_eq!(answer, (StatusCode::FORBIDDEN, refused));
+    assert_eq!(dump(&server).len(), 2, "{:?}", dump(&server));
+    let jobs = server
+        .app
+        .db
+        .read(|c| Ok(c.query_row("select count(*) from job", [], |row| row.get::<_, i64>(0))?));
+    assert_eq!(jobs.await.unwrap(), 0);
+
+    // To look, it is not needed.
+    signs[1].notify_one();
+    let look = json!({ "address": fake.address, "token": TOKEN });
+    let looked = server.call(&server.admin, Method::POST, LOOK, Some(look)).await;
+    assert_eq!(looked.0, StatusCode::OK, "{}", looked.1);
+    run(&server, recent).await;
+    signs[1].notify_one();
+    assert_eq!(start_import(&server, form).await.0, StatusCode::CREATED);
 }
 
 /// The import has already found which book is which.

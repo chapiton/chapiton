@@ -32,11 +32,12 @@ use crate::{
     text,
 };
 
+mod ed25519;
 mod invitations;
 pub mod passkeys;
 mod webauthn;
 
-use webauthn::{Assertion, Challenges, NewPasskey, Registered};
+use webauthn::{Assertion, Challenges, NewPasskey, Object, Registered};
 
 const COOKIE: &str = "chapiton";
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -106,6 +107,21 @@ impl<S: Sync> FromRequestParts<S> for User {
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self> {
         parts.extensions.get().cloned().ok_or(Error::Unauthorized)
+    }
+}
+
+/// The same, with a recent proof that it is them. As an argument it comes before
+/// the one that reads the body, so nobody sends a file for nothing.
+pub(crate) struct Proven(pub User);
+
+impl FromRequestParts<App> for Proven {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self> {
+        let user = User::from_request_parts(parts, app).await?;
+        let session = user.session;
+        app.db.read(move |connection| recent_proof(connection, session)).await?;
+        Ok(Self(user))
     }
 }
 
@@ -318,8 +334,32 @@ pub fn reset_password(connection: &mut Connection, name: &str) -> Result<Reset> 
     Ok(Reset { password, passkeys })
 }
 
-/// With an empty hash the account has no password.
+/// For a listener, or for the first administrator. With an empty hash the account
+/// has no password.
 pub fn create_user(t: &Transaction, name: &str, hash: &str, role: Role) -> Result<i64> {
+    create_user_for(t, None, name, hash, role)
+}
+
+/// The only place that makes an account. `asker` is the session of the
+/// administrator who wants it, and what they need for it is asked here, so that no
+/// address can forget it.
+pub(crate) fn create_user_for(
+    t: &Transaction,
+    asker: Option<i64>,
+    name: &str,
+    hash: &str,
+    role: Role,
+) -> Result<i64> {
+    if let Some(session) = asker {
+        still_admin(t, session)?;
+    }
+    if role == Role::Admin {
+        match asker {
+            Some(session) => recent_proof(t, session)?,
+            None if setup_needed(t)? => {}
+            None => return Err(Error::Proof),
+        }
+    }
     let (name, key) = check_name(name)?;
     let taken: bool =
         t.query_row("select exists (select 1 from user where key = ?1)", [&key], |r| r.get(0))?;
@@ -347,6 +387,23 @@ pub fn create_session(t: &Transaction, user: i64, device: &str) -> Result<String
         params![hash_token(&token), user, device, now, now + SESSION_MS],
     )?;
     Ok(token)
+}
+
+/// The session that the browser has already, for `replace_session`.
+fn replaced(headers: &HeaderMap) -> Option<Vec<u8>> {
+    cookie(headers).map(hash_token)
+}
+
+/// `create_session` for an answer that replaces the cookie of the browser. The
+/// session that was there ends: nobody could use it or end it from there any more.
+fn replace_session(
+    t: &Transaction,
+    replaced: Option<Vec<u8>>,
+    user: i64,
+    device: &str,
+) -> Result<String> {
+    t.execute("delete from session where token_hash = ?1", [replaced])?;
+    create_session(t, user, device)
 }
 
 /// Finds the account of a token, in the database each time: signing a device
@@ -466,7 +523,7 @@ pub fn routes() -> Router<App> {
         .route("/session", delete(sign_out))
         .route("/me", get(me))
         .route("/me/password", post(change_password))
-        .route("/me/proof", post(prove))
+        .route("/me/proof", get(proof).post(prove))
         .route("/me/passkeys", get(passkeys::list).post(passkeys::add))
         .route("/me/passkeys/challenge", post(passkeys::challenge))
         .route("/me/passkeys/{id}", patch(passkeys::rename).delete(passkeys::remove))
@@ -500,14 +557,14 @@ impl WayIn {
         app: &App,
         headers: &HeaderMap,
         password: Option<String>,
-        passkey: Option<NewPasskey>,
+        passkey: Option<Object<NewPasskey>>,
     ) -> Result<Self> {
         match (password, passkey) {
             (Some(password), None) => {
                 check_password(&password)?;
                 Ok(Self::Password { hash: app.gate.hash(password).await? })
             }
-            (None, Some(passkey)) => {
+            (None, Some(Object(passkey))) => {
                 Ok(Self::Passkey(passkey.check(&app.gate.challenges, headers, None)?))
             }
             _ => Err(Error::BadRequest("choose a password or a passkey")),
@@ -531,7 +588,7 @@ struct Setup {
     code: String,
     name: String,
     password: Option<String>,
-    passkey: Option<NewPasskey>,
+    passkey: Option<Object<NewPasskey>>,
     #[serde(default)]
     device: String,
     #[serde(default)]
@@ -578,7 +635,7 @@ struct SignIn {
     #[serde(default)]
     name: String,
     password: Option<String>,
-    passkey: Option<Assertion>,
+    passkey: Option<Object<Assertion>>,
     #[serde(default)]
     device: String,
     /// The phone apps ask for the token itself. The page only gets a cookie,
@@ -592,20 +649,21 @@ async fn sign_in(
     headers: HeaderMap,
     Json(form): Json<SignIn>,
 ) -> Result<Response> {
+    let replaced = replaced(&headers);
     let token = match (form.password, form.passkey) {
         (Some(password), None) => {
             let known = check_credentials(&app, &form.name, password).await?;
             let sign_in = move |t: &Transaction| {
                 known.still_right(t)?;
-                create_session(t, known.user, &form.device)
+                replace_session(t, replaced, known.user, &form.device)
             };
             app.db.write(sign_in).await?
         }
-        (None, Some(passkey)) => {
+        (None, Some(Object(passkey))) => {
             let known = passkeys::recognise(&app, passkey, None).await?;
             let gate = Arc::clone(&app.gate);
             let sign_in = move |t: &Transaction| {
-                let token = create_session(t, known.user, &form.device)?;
+                let token = replace_session(t, replaced, known.user, &form.device)?;
                 known.still_right(t, &gate)?;
                 Ok(token)
             };
@@ -713,7 +771,7 @@ async fn check_own_password(app: &App, user: &User, password: String) -> Result<
 #[derive(Deserialize)]
 struct Proof {
     password: Option<String>,
-    passkey: Option<Assertion>,
+    passkey: Option<Object<Assertion>>,
 }
 
 /// Before something that opens the account for good, whoever holds a device that
@@ -729,7 +787,7 @@ async fn prove(State(app): State<App>, user: User, Json(form): Json<Proof>) -> R
             };
             app.db.write(write).await?;
         }
-        (None, Some(passkey)) => {
+        (None, Some(Object(passkey))) => {
             let known = passkeys::recognise(&app, passkey, Some(user.session)).await?;
             if known.user != user.id {
                 return Err(Error::Passkey);
@@ -746,15 +804,24 @@ async fn prove(State(app): State<App>, user: User, Json(form): Json<Proof>) -> R
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn recent_proof(t: &Transaction, session: i64) -> Result<()> {
+/// Until when the last proof of this session is good, if it still is.
+fn proved_until(connection: &Connection, session: i64) -> Result<Option<i64>> {
     let now = now_ms();
     // Not after now either: the clock may have been ahead once.
-    let recent: bool = t.query_row(
-        "select exists (select 1 from session where id = ?1 and proved_at > ?2 and proved_at <= ?3)",
-        [session, now - PROOF_MS, now],
-        |row| row.get(0),
-    )?;
-    if recent { Ok(()) } else { Err(Error::Proof) }
+    let sql = "select proved_at + ?2 from session
+                   where id = ?1 and proved_at > ?3 - ?2 and proved_at <= ?3";
+    Ok(connection.query_row(sql, [session, PROOF_MS, now], |row| row.get(0)).optional()?)
+}
+
+pub(crate) fn recent_proof(connection: &Connection, session: i64) -> Result<()> {
+    proved_until(connection, session)?.map(drop).ok_or(Error::Proof)
+}
+
+/// The page asks before what cannot be asked again: a passkey that the device has
+/// just made, or a download, whose refusal it cannot read.
+async fn proof(State(app): State<App>, user: User) -> Result<Response> {
+    let until = app.db.read(move |connection| proved_until(connection, user.session)).await?;
+    Ok(Json(serde_json::json!({ "until": until })).into_response())
 }
 
 #[derive(Deserialize)]
@@ -906,8 +973,8 @@ pub(crate) fn check_new(name: &str, password: &str) -> Result<()> {
 /// administrator when the request came, but a client sends the end of it as late
 /// as it wants, and other programs answer it slowly: they may have lost their
 /// rights since.
-pub(crate) fn still_admin(t: &Transaction, session: i64) -> Result<()> {
-    let right: bool = t.query_row(
+pub(crate) fn still_admin(connection: &Connection, session: i64) -> Result<()> {
+    let right: bool = connection.query_row(
         "select exists (select 1 from session join user on user.id = user_id
              where session.id = ?1 and role = 'admin' and disabled = 0)",
         [session],
@@ -926,11 +993,7 @@ async fn add_user(
     let mut created = app
         .db
         .write(move |t| {
-            still_admin(t, admin.session)?;
-            if form.role == Role::Admin {
-                recent_proof(t, admin.session)?;
-            }
-            let id = create_user(t, &form.name, &hash, form.role)?;
+            let id = create_user_for(t, Some(admin.session), &form.name, &hash, form.role)?;
             account(t, Some(id))
         })
         .await?;
@@ -964,10 +1027,7 @@ async fn change_user(
         .db
         .write(move |t| {
             still_admin(t, admin.session)?;
-            // Each opens the server to somebody for good.
-            if hash.is_some() || change.role == Some(Role::Admin) {
-                recent_proof(t, admin.session)?;
-            }
+            let had_rights = has_rights(t, id)?;
             if let Some((name, key)) = name {
                 let sql = "select exists (select 1 from user where key = ?1 and id <> ?2)";
                 if t.query_row(sql, params![key, id], |row| row.get(0))? {
@@ -987,6 +1047,10 @@ async fn change_user(
                      password = coalesce(?4, password) where id = ?1",
                 params![id, change.role.map(Role::name), change.disabled, hash],
             )?;
+            // Each opens the server to somebody for good.
+            if hash.is_some() || (!had_rights && has_rights(t, id)?) {
+                recent_proof(t, admin.session)?;
+            }
             if hash.is_some() || change.disabled == Some(true) {
                 t.execute("delete from session where user_id = ?1", [id])?;
             }
@@ -1010,6 +1074,13 @@ async fn remove_user(State(app): State<App>, Path(id): Path<i64>) -> Result<Stat
         })
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Whether this is an administrator who can sign in.
+fn has_rights(t: &Transaction, id: i64) -> Result<bool> {
+    let sql = "select exists (select 1 from user
+                   where id = ?1 and role = 'admin' and disabled = 0)";
+    Ok(t.query_row(sql, [id], |row| row.get(0))?)
 }
 
 /// Called at the end of a change: an error undoes the whole of it.

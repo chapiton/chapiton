@@ -43,10 +43,12 @@ create table invitation (
 -- Here, so that no code can forget it, and for good: nothing brings back an invitation of an
 -- administrator who was one again later. Those that an account made also end when its password is
 -- replaced: whoever knew the old one may have made them. A first password replaces nothing. One for
--- an account ends when this account is closed, or got a password in another way.
+-- an account ends when this account is closed, got a password in another way, or became the one of an
+-- administrator: it was made to open less than that.
 create trigger invitation_ends after update of password, role, disabled on user begin
     delete from invitation
     where (created_by = new.id and (new.role <> 'admin' or new.disabled <> 0
             or (old.password <> '' and new.password <> old.password)))
-        or (user_id = new.id and (new.disabled <> 0 or new.password <> old.password));
+        or (user_id = new.id and (new.disabled <> 0 or new.password <> old.password
+            or (new.role = 'admin' and old.role <> 'admin')));
 end;

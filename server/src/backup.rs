@@ -31,7 +31,8 @@ use tokio::{
 use tower_http::services::ServeFile;
 
 use crate::{
-    Error, Result, accounts,
+    Error, Result,
+    accounts::{self, Proven},
     app::{App, now_ms},
     catalog::MAX_PAGE,
     db,
@@ -369,8 +370,10 @@ async fn find(app: &App, name: &str) -> Result<PathBuf> {
     if tokio::fs::try_exists(&path).await? { Ok(path) } else { Err(Error::NotFound) }
 }
 
+/// It holds the hashes of the passwords and the keys of the services.
 async fn download(
     State(app): State<App>,
+    _: Proven,
     Address(name): Address<String>,
     request: Request,
 ) -> Result<Response> {
@@ -393,6 +396,7 @@ async fn remove(State(app): State<App>, Address(name): Address<String>) -> Resul
 /// one here, or the next cleaning could delete what a person has just brought.
 async fn bring(
     State(app): State<App>,
+    _: Proven,
     Address(name): Address<String>,
     request: Request,
 ) -> Result<Response> {
@@ -445,16 +449,20 @@ struct Restored {
     signed_out: bool,
 }
 
-async fn restore(State(app): State<App>, Address(name): Address<String>) -> Result<Json<Restored>> {
+async fn restore(
+    State(app): State<App>,
+    Proven(admin): Proven,
+    Address(name): Address<String>,
+) -> Result<Json<Restored>> {
     let path = find(&app, &name).await?;
     // Apart from the request: a client that leaves does not stop it half-way.
-    let work = tokio::spawn(async move { put_back(&app, path).await });
+    let work = tokio::spawn(async move { put_back(&app, admin.session, path).await });
     work.await.map_err(|_| Error::Interrupted)?.map(Json)
 }
 
 /// All that may fail is done on a copy first. Then the database changes in one
 /// transaction, while no request and no job runs.
-async fn put_back(app: &App, path: PathBuf) -> Result<Restored> {
+async fn put_back(app: &App, session: i64, path: PathBuf) -> Result<Restored> {
     let folder = folder(&app.data_dir);
     let place = folder.clone();
     let ready = blocking(move || copy::prepare(&path, &place)).await?;
@@ -464,6 +472,9 @@ async fn put_back(app: &App, path: PathBuf) -> Result<Restored> {
         app.backups.requests.write(),
         async { app.backups.leave.notify_waiters() },
     );
+    // From here on nobody changes an account. They may have lost their rights since
+    // they asked, or another restore was before this one.
+    app.db.read(move |connection| accounts::still_admin(connection, session)).await?;
     // The jobs go back to the queue, and are saved there with the rest.
     let jobs = app.jobs.halt().await;
     if !jobs.ended {

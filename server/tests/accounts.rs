@@ -8,7 +8,12 @@ use axum::{
     body::Body,
     http::{Method, Request, StatusCode},
 };
-use chapiton::{accounts, db::Db, http};
+use chapiton::{
+    Error,
+    accounts::{self, Role},
+    db::Db,
+    http,
+};
 use common::{ADMIN, LISTENER, Server};
 use futures_util::{future::join_all, stream};
 use http_body_util::BodyExt;
@@ -387,6 +392,17 @@ async fn an_administrator_who_lost_their_rights_meanwhile_changes_nothing() {
             assert_eq!(users().await, (2, left), "{lost}, {uri}");
         }
     }
+}
+
+/// An address that is written later, and forgets to ask for it, still makes none.
+#[tokio::test]
+async fn only_the_first_administrator_is_made_without_a_proof() {
+    let server = Server::start().await;
+    let make = async |name: &'static str, role| {
+        server.app.db.write(move |t| accounts::create_user(t, name, "", role)).await
+    };
+    assert!(matches!(make("Zoé", Role::Admin).await, Err(Error::Proof)));
+    assert!(make("Max", Role::Listener).await.is_ok());
 }
 
 /// Trying names must not fill the memory.

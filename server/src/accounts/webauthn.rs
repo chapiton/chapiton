@@ -6,6 +6,8 @@
 
 use std::{
     collections::BTreeMap,
+    fmt,
+    marker::PhantomData,
     sync::{Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
@@ -21,10 +23,13 @@ use aws_lc_rs::{
 use axum::http::{HeaderMap, header};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::Url;
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{MapAccess, Visitor, value::MapAccessDeserializer},
+};
 use sha2::{Digest, Sha256};
 
-use super::random;
+use super::{ed25519, random};
 use crate::{Error, Result};
 
 pub const CHALLENGE: Duration = Duration::from_secs(5 * 60);
@@ -45,6 +50,7 @@ const MAX_KEY: usize = 1100;
 const MAX_SIGNATURE: usize = 1024;
 
 const RSA_BITS: std::ops::RangeInclusive<u32> = 2048..=8192;
+const EDDSA: i64 = -8;
 const RSA: i64 = -257;
 
 // The flags of an authenticator.
@@ -154,6 +160,31 @@ impl Challenges {
     }
 }
 
+/// What is written with its names, `{"type": …}`. The library also reads a list of
+/// the values in the order of the code, that no browser writes and that another
+/// program may read as something else.
+pub struct Object<T>(pub T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
+        from.deserialize_map(Names(PhantomData))
+    }
+}
+
+struct Names<T>(PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for Names<T> {
+    type Value = Object<T>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<Self::Value, A::Error> {
+        T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+    }
+}
+
 #[derive(Deserialize)]
 struct ClientData {
     #[serde(rename = "type")]
@@ -171,7 +202,7 @@ impl ClientData {
     /// tells a signature from a new key: neither can be used as the other.
     fn read(bytes: &[u8], kind: &str) -> Option<Self> {
         let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-        let data: Self = serde_json::from_slice(text).ok()?;
+        let Object(data): Object<Self> = serde_json::from_slice(text).ok()?;
         (data.kind == kind && !data.cross_origin && data.top_origin.is_none()).then_some(data)
     }
 }
@@ -210,7 +241,7 @@ fn new_id(authenticator_data: &[u8]) -> Option<&[u8]> {
 
 fn parse_key(algorithm: i64, key: &[u8]) -> Option<ParsedPublicKey> {
     let algorithm: &'static dyn VerificationAlgorithm = match algorithm {
-        -8 => &ED25519,
+        EDDSA => &ED25519,
         -7 => &ECDSA_P256_SHA256_ASN1,
         RSA => &RSA_PKCS1_2048_8192_SHA256,
         _ => return None,
@@ -224,6 +255,10 @@ fn parse_key(algorithm: i64, key: &[u8]) -> Option<ParsedPublicKey> {
 fn is_good_key(algorithm: i64, key: &[u8]) -> bool {
     let is_whole = |der: PublicKeyX509Der| der.as_ref() == key;
     let Some(parsed) = parse_key(algorithm, key) else { return false };
+    // The library looks for the point of the other curve by itself.
+    if algorithm == EDDSA && !key.last_chunk().is_some_and(|key| ed25519::is_good(*key)) {
+        return false;
+    }
     if algorithm != RSA {
         return parsed.as_der().is_ok_and(is_whole);
     }

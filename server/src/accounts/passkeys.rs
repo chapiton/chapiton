@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Gate, User, recent_proof,
-    webauthn::{Assertion, CHALLENGE, Challenge, NewPasskey, Registered, encode, short_name},
+    webauthn::{
+        Assertion, CHALLENGE, Challenge, NewPasskey, Object, Registered, encode, short_name,
+    },
 };
 use crate::{
     Error, Result,
@@ -192,7 +194,7 @@ pub async fn add(
     State(app): State<App>,
     user: User,
     headers: HeaderMap,
-    Json(form): Json<NewPasskey>,
+    Json(Object(form)): Json<Object<NewPasskey>>,
 ) -> Result<Response> {
     let key = form.check(&app.gate.challenges, &headers, Some(user.session))?;
     let gate = Arc::clone(&app.gate);

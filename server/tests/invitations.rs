@@ -297,6 +297,52 @@ async fn a_new_way_in_leaves_nothing_of_the_old_ones() {
     assert_eq!(sign_in_with(&server, &of_admin).await.status, StatusCode::OK, "nobody else");
 }
 
+/// The one who shows it may have opened it on their own device first.
+#[tokio::test]
+async fn an_invitation_ends_the_session_of_the_device_that_uses_it() {
+    let server = Server::start().await;
+    let cookie = format!("chapiton={}", server.admin);
+    let headers = [("host", "books.example.org"), ("origin", ORIGIN), ("cookie", cookie.as_str())];
+    let known = Key::new(ED25519);
+    let first = invite(&server, json!({ "name": "Max" })).await;
+    assert_eq!(accept_with(&server, &first, "Max", &known).await.status, StatusCode::OK);
+    let admin = json!(server.admin);
+
+    let code = invite(&server, json!({ "name": "Zoé" })).await;
+    let uri = "/api/v1/passkeys/challenge";
+    let given = call(&server, "", Method::POST, uri, json!({})).await.json();
+    let passkey = known.create(&given["challenge"]);
+    let form = json!({ "code": code, "name": "Zoé", "passkey": passkey });
+    let refused = server.send(Method::POST, INVITATION, &headers, Some(form)).await;
+    assert_eq!(refused.json()["reason"], "known");
+    assert_eq!(me(&server, &admin).await.status, StatusCode::OK, "nobody came in");
+
+    let form = json!({ "code": code, "name": "Zoé", "password": PASSWORD, "app": true });
+    let answer = server.send(Method::POST, INVITATION, &headers, Some(form)).await;
+    assert_eq!(me(&server, &answer.json()["token"]).await.json()["name"], "Zoé");
+    assert_eq!(me(&server, &admin).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(me(&server, &json!(server.listener)).await.status, StatusCode::OK);
+}
+
+/// It was made for somebody who could do less.
+#[tokio::test]
+async fn an_invitation_does_not_open_an_account_that_became_an_administrator() {
+    let server = Server::start().await;
+    let uri = format!("/api/v1/users/{LISTENER}");
+    let role = async |role: &str| {
+        let answer = as_admin(&server, Method::PATCH, &uri, json!({ "role": role })).await;
+        assert_eq!(answer.status, StatusCode::OK);
+    };
+    let code = invite(&server, json!({ "user": LISTENER })).await;
+    role("admin").await;
+    assert!(!works(&server, &code).await);
+    let code = invite(&server, json!({ "user": LISTENER })).await;
+    role("admin").await;
+    assert!(works(&server, &code).await, "they were one when it was made");
+    role("listener").await;
+    assert!(works(&server, &code).await, "it opens less than it did");
+}
+
 /// Whoever took the account of an administrator may have made some, to come back.
 #[tokio::test]
 async fn the_invitations_of_an_account_end_with_its_old_way_in() {

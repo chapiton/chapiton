@@ -326,6 +326,7 @@ async fn a_key_that_could_never_sign_in_is_refused_at_once() {
     let mut nowhere = p256.public.clone();
     *nowhere.last_mut().unwrap() ^= 1;
     let short = rsa::PublicKey::from_der(&rsa_key.public).unwrap();
+    let number = |number| [&ed25519.public[..12], &[number], &[0; 31]].concat();
     let wrong = [
         ("another algorithm", -37, rsa_key.public.clone()),
         ("another algorithm", -35, p384.public_key().as_der().unwrap().as_ref().to_vec()),
@@ -336,6 +337,8 @@ async fn a_key_that_could_never_sign_in_is_refused_at_once() {
         ("the key of another algorithm", P256, rsa_key.public.clone()),
         ("another curve", P256, p384.public_key().as_der().unwrap().as_ref().to_vec()),
         ("a point beside the curve", P256, nowhere),
+        ("a number that is no point", ED25519, number(2)),
+        ("a point for which everybody can sign", ED25519, number(1)),
         ("only a point", P256, p256.public[26..].to_vec()),
         ("32 bytes", ED25519, raw.public_key().as_ref().to_vec()),
         ("something behind it", ED25519, [&ed25519.public[..], &[0]].concat()),
@@ -444,6 +447,43 @@ async fn a_sign_in_is_refused_for_each_thing_that_is_wrong() {
     let data = decode(&key.get_as(&copied)["authenticator_data"]);
     let marked = format!("\u{feff}{client}");
     assert_eq!(sign_in(&server, key.sign(marked.as_bytes(), &data)).await.status, StatusCode::OK);
+}
+
+/// The library that reads JSON also takes the values of an object without their names.
+#[tokio::test]
+async fn a_list_is_not_read_as_an_object() {
+    fn list(object: &Value, names: &[&str]) -> Value {
+        names.iter().map(|name| object[name].clone()).collect()
+    }
+    const CLIENT: [&str; 5] = ["type", "challenge", "origin", "crossOrigin", "topOrigin"];
+    const SIGNED: [&str; 4] = ["credential_id", "client_data", "authenticator_data", "signature"];
+    const NEW: [&str; 6] =
+        ["credential_id", "client_data", "authenticator_data", "public_key", "algorithm", "name"];
+
+    let server = Server::start().await;
+    let key = Key::new(P256);
+    let given = own_challenge(&server, &server.listener).await;
+    let mut said = Said::create(&given, ORIGIN);
+    said.client = list(&said.client, &CLIENT);
+    for passkey in [list(&key.create(&given), &NEW), key.create_as(&said)] {
+        let answer = add(&server, &server.listener, passkey).await;
+        assert!(answer.status.is_client_error(), "{}", answer.status);
+    }
+    let added = add(&server, &server.listener, key.create(&given)).await;
+    assert_eq!(added.status, StatusCode::CREATED);
+
+    let given = challenge(&server).await;
+    let mut said = Said::get(&given, ORIGIN);
+    said.client = list(&said.client, &CLIENT);
+    for assertion in [list(&key.get(&given), &SIGNED), key.get_as(&said)] {
+        let answer = sign_in(&server, assertion).await;
+        assert!(answer.status.is_client_error(), "{}", answer.status);
+    }
+    assert_eq!(sign_in(&server, key.get(&given)).await.status, StatusCode::OK);
+    let own = own_challenge(&server, &server.listener).await;
+    let proof = json!({ "passkey": list(&key.get(&own), &SIGNED) });
+    let proof = call(&server, &server.listener, Method::POST, PROOF, proof).await;
+    assert!(proof.status.is_client_error(), "{}", proof.status);
 }
 
 #[tokio::test]
@@ -598,6 +638,64 @@ async fn a_new_passkey_needs_a_recent_proof() {
         let proof = call(&server, token, Method::POST, PROOF, body).await;
         assert_eq!(proof.status, StatusCode::BAD_REQUEST);
     }
+}
+
+/// The page asks before what cannot be asked again.
+#[tokio::test]
+async fn a_device_knows_until_when_its_proof_is_good() {
+    let server = Server::start().await;
+    let until = async |token: &str| {
+        let answer = call(&server, token, Method::GET, PROOF, json!({})).await;
+        assert_eq!(answer.status, StatusCode::OK);
+        answer.json()
+    };
+    let (now, ten_minutes) = (now(), 10 * 60 * 1000);
+    change(&server, "update session set proved_at = 0").await;
+    for (at, good) in
+        [(now, true), (now - HOUR / 10, true), (now - ten_minutes, false), (now + HOUR, false)]
+    {
+        let set = "update session set proved_at = ?1 where user_id = 2";
+        server.app.db.write(move |t| Ok(t.execute(set, [at])?)).await.unwrap();
+        let expected = json!({ "until": good.then_some(at + ten_minutes) });
+        assert_eq!(until(&server.listener).await, expected);
+        assert_eq!(until(&server.admin).await, json!({ "until": null }), "another device");
+    }
+}
+
+/// The new cookie takes the place of the old one: from this device nobody could use that session
+/// any more, nor end it.
+#[tokio::test]
+async fn whoever_comes_in_ends_the_session_of_this_device() {
+    let server = Server::start().await;
+    let key = new_key(&server, &server.listener, ED25519).await;
+    let new = json!({ "new": PASSWORD });
+    let set = call(&server, &server.admin, Method::POST, "/api/v1/me/password", new).await;
+    assert_eq!(set.status, StatusCode::NO_CONTENT);
+    let come_in = async |there: &str, form: &Value| {
+        let cookie = format!("a=b; chapiton={there}");
+        let headers =
+            [("host", "books.example.org"), ("origin", ORIGIN), ("cookie", cookie.as_str())];
+        server.send(Method::POST, SESSION, &headers, Some(form.clone())).await
+    };
+    let is_in = async |token: &str| {
+        call(&server, token, Method::GET, "/api/v1/me", json!({})).await.status == StatusCode::OK
+    };
+    let token = |answer: &Answer| answer.json()["token"].as_str().unwrap().to_owned();
+    let password = |password: &str| json!({ "name": "admin", "password": password, "app": true });
+    let passkey = async || json!({ "passkey": key.get(&challenge(&server).await), "app": true });
+
+    let used = passkey().await;
+    let first = token(&come_in("", &used).await);
+    assert!(is_in(&server.admin).await && is_in(&server.listener).await, "nobody was there");
+    for form in [password("wrong password"), used] {
+        assert_eq!(come_in(&first, &form).await.status, StatusCode::UNAUTHORIZED);
+        assert!(is_in(&first).await, "the new one is refused");
+    }
+    let second = token(&come_in(&first, &password(PASSWORD)).await);
+    assert!(!is_in(&first).await && is_in(&second).await);
+    let third = token(&come_in(&second, &passkey().await).await);
+    assert!(!is_in(&second).await && is_in(&third).await);
+    assert!(is_in(&server.admin).await && is_in(&server.listener).await, "the other devices stay");
 }
 
 #[tokio::test]
@@ -759,6 +857,8 @@ async fn what_opens_the_server_for_good_needs_a_recent_proof() {
     let server = Server::start().await;
     let key = new_key(&server, &server.admin, ED25519).await;
     let users = "/api/v1/users";
+    let closed = "insert into user values (3, 'Old', 'old', '', 'admin', 1, 0)";
+    change(&server, closed).await;
     let listener = format!("{users}/{LISTENER}");
     let new =
         |role: &str| json!({ "name": format!("New {role}"), "password": PASSWORD, "role": role });
@@ -768,6 +868,8 @@ async fn what_opens_the_server_for_good_needs_a_recent_proof() {
     let guarded = [
         (Method::PATCH, listener.as_str(), json!({ "password": PASSWORD })),
         (Method::PATCH, &listener, json!({ "role": "admin" })),
+        (Method::PATCH, "/api/v1/users/3", json!({ "disabled": false })),
+        (Method::PATCH, "/api/v1/users/3", json!({ "disabled": false, "role": "admin" })),
         (Method::POST, users, new("admin")),
     ];
     change(&server, "update session set proved_at = 0").await;
@@ -777,14 +879,20 @@ async fn what_opens_the_server_for_good_needs_a_recent_proof() {
         assert_eq!(answer.json()["reason"], "proof");
     }
     let (_, list) = server.call(&server.admin, Method::GET, users, None).await;
-    assert_eq!((list.as_array().unwrap().len(), &list[1]["role"]), (2, &json!("listener")));
-    assert_eq!(list[1]["has_password"], false);
+    assert_eq!((list.as_array().unwrap().len(), &list[1]["role"]), (3, &json!("listener")));
+    assert_eq!((&list[1]["has_password"], &list[2]["disabled"]), (&json!(false), &json!(true)));
 
-    // The rest does not.
-    for body in
-        [json!({ "name": "Zoé" }), json!({ "disabled": true }), json!({ "disabled": false })]
-    {
-        assert_eq!(send(Method::PATCH, &listener, body).await.status, StatusCode::OK);
+    // The rest does not: nobody gets rights that they did not have.
+    let own = format!("{users}/{ADMIN}");
+    for (uri, body) in [
+        (listener.as_str(), json!({ "name": "Zoé" })),
+        (&listener, json!({ "disabled": true })),
+        (&listener, json!({ "disabled": false })),
+        (&own, json!({ "role": "admin", "disabled": false })),
+        ("/api/v1/users/3", json!({ "role": "listener" })),
+        ("/api/v1/users/3", json!({ "role": "admin" })),
+    ] {
+        assert_eq!(send(Method::PATCH, uri, body.clone()).await.status, StatusCode::OK, "{body}");
     }
     assert_eq!(send(Method::POST, users, new("listener")).await.status, StatusCode::CREATED);
 
