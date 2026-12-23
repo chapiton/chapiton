@@ -414,7 +414,10 @@ impl<'a> Scan<'a> {
         if !watch::RECURSIVE {
             is_whole = folders.len() + self.shelves.len() <= MAX_WATCHED;
             folders.append(&mut self.shelves);
-            folders.append(&mut self.leaves);
+            // All of them or none: each costs 700 bytes, and nobody can rely on some of them.
+            if folders.len() + self.leaves.len() <= MAX_WATCHED {
+                folders.append(&mut self.leaves);
+            }
             folders.truncate(MAX_WATCHED);
         }
         let folders = folders.into_iter().collect();

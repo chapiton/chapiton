@@ -26,8 +26,8 @@ const IGNORED: [&str; 7] = [
 ];
 /// Files that another program is still writing.
 const UNFINISHED: [&str; 6] = [".tmp", ".part", ".partial", ".!qb", ".crdownload", ".download"];
-/// Watching a folder costs memory. Beyond this number, the regular scan is
-/// enough for those that only hold one book.
+/// Watching a folder costs memory. If a library has more, those that only hold
+/// one book are not watched: the regular scan is enough for them.
 pub const MAX_WATCHED: usize = 2000;
 /// A library that is all wrong must not fill the memory with reasons.
 const MAX_PROBLEMS: usize = 1000;
