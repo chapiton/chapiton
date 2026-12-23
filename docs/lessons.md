@@ -15,10 +15,10 @@ when a test would fail if the problem came back.
 | A stuck download blocks the queue for ever ([ABS #4116](https://github.com/advplyr/audiobookshelf/issues/4116)) | Time limit and number of tries on every job | **done** |
 | Two progress entries for one book ([ABS #3845](https://github.com/advplyr/audiobookshelf/issues/3845)) | A unique key on user and book | **done** |
 | The same series created several times ([ABS #2106](https://github.com/advplyr/audiobookshelf/issues/2106)) | A unique key on the normalised name | **done** |
-| Files damaged by writing their tags ([ABS #1085](https://github.com/advplyr/audiobookshelf/issues/1085), [RMAB #511](https://github.com/kikootwo/ReadMeABook/issues/511)) | New file, check, rename | to do |
+| Files damaged by writing their tags ([ABS #1085](https://github.com/advplyr/audiobookshelf/issues/1085), [RMAB #511](https://github.com/kikootwo/ReadMeABook/issues/511)) | No tag is ever written: what we know is in the database, and in a `metadata.json` beside the files | **done** |
 | 22 ffmpeg merges at once instead of 2 ([RMAB #629](https://github.com/kikootwo/ReadMeABook/issues/629)) | One limit for the whole server | **done** |
-| Books already owned downloaded again ([RMAB #287](https://github.com/kikootwo/ReadMeABook/issues/287), [#628](https://github.com/kikootwo/ReadMeABook/issues/628)) | One database, checked before the search, for every edition | to do |
-| The same dead release downloaded over and over ([RMAB #312](https://github.com/kikootwo/ReadMeABook/issues/312)) | Refused releases outlive the request | to do |
+| Books already owned downloaded again ([RMAB #287](https://github.com/kikootwo/ReadMeABook/issues/287), [#628](https://github.com/kikootwo/ReadMeABook/issues/628)) | One database, checked before the search, for every edition | **done** |
+| The same dead release downloaded over and over ([RMAB #312](https://github.com/kikootwo/ReadMeABook/issues/312)) | Refused releases outlive the request | **done** |
 | Discs of a book in the wrong order ([RMAB #331](https://github.com/kikootwo/ReadMeABook/issues/331)) | Order by disc, then by track | **done** |
 | A book read while it is still being copied | Nothing is read before it was quiet for a minute | **done** |
 | A disk that is not mounted empties the library | An empty or absent folder changes nothing, and is reported | **done** |

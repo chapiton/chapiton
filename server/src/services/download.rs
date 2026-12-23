@@ -61,6 +61,21 @@ pub struct Download {
     pub folder: String,
 }
 
+/// What a program says of one download. It may fail on one, and not on the others.
+pub type Said = std::result::Result<Download, Problem>;
+
+/// What became of a download that Chapiton does not want any more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Removed {
+    /// It is gone already, or Chapiton never added it.
+    Nothing,
+    Done,
+    /// Its files were to go too, and something else may need them. Nothing looks
+    /// at them again: an administrator must know this folder, which is named as
+    /// in `Download`.
+    FilesKept(String),
+}
+
 impl Download {
     pub(super) fn gone(id: &str) -> Self {
         let (id, folder) = (id.to_owned(), String::new());
@@ -92,6 +107,14 @@ impl Program {
         }
     }
 
+    /// The id that `add` will give, if the program does not choose it.
+    pub fn known_id(self, torrent: &Torrent) -> Option<String> {
+        match self {
+            Self::Qbittorrent => Some(qbittorrent::id_of(torrent)),
+            Self::Torbox => None,
+        }
+    }
+
     /// Starts a download, and gives the id by which to ask for it. The same
     /// torrent gives the same id again, and is downloaded once.
     ///
@@ -109,7 +132,7 @@ impl Program {
     }
 
     /// Gives one answer for each id, in the same order.
-    pub async fn states(self, app: &App, ids: &[String]) -> Result<Vec<Download>> {
+    pub async fn states(self, app: &App, ids: &[String]) -> Result<Vec<Said>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -136,12 +159,11 @@ impl Program {
         Ok(files)
     }
 
-    /// Forgets a download. What was never added by Chapiton is left alone. Gives
-    /// `false` for it, as for what is gone already.
+    /// Forgets a download. What was never added by Chapiton is left alone.
     ///
-    /// qBittorrent keeps the files, even `with_files`, if they are not in a
-    /// folder of their own. TorBox always removes them: they are on its side.
-    pub async fn remove(self, app: &App, id: &str, with_files: bool) -> Result<bool> {
+    /// qBittorrent keeps the files, even `with_files`, unless it is certain that
+    /// they serve nothing else. TorBox always removes them: they are on its side.
+    pub async fn remove(self, app: &App, id: &str, with_files: bool) -> Result<Removed> {
         match self {
             Self::Qbittorrent => qbittorrent::remove(app, id, with_files).await,
             Self::Torbox => torbox::remove(app, id).await,

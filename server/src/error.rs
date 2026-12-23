@@ -28,6 +28,9 @@ pub enum Error {
     Forbidden,
     #[error("{0}")]
     Conflict(&'static str),
+    /// The same, with a word that the page turns into a sentence.
+    #[error("{text}")]
+    Blocked { reason: &'static str, text: &'static str },
     #[error("unknown host name: declare it in CHAPITON_HOSTS")]
     UnknownHost,
     /// Another program refused, or did not answer. The client reads this text:
@@ -104,7 +107,7 @@ impl IntoResponse for Error {
             Self::Unauthorized | Self::WrongPassword => StatusCode::UNAUTHORIZED,
             Self::TooManyTries => StatusCode::TOO_MANY_REQUESTS,
             Self::Forbidden | Self::UnknownHost => StatusCode::FORBIDDEN,
-            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Conflict(_) | Self::Blocked { .. } => StatusCode::CONFLICT,
             Self::Service(_) | Self::Outside(..) => StatusCode::BAD_GATEWAY,
             Self::DiskFull => {
                 tracing::error!("the disk is full");
@@ -123,6 +126,9 @@ impl IntoResponse for Error {
             message = format!("{message}. {places}");
         }
         let mut body = json!({ "error": message });
+        if let Self::Blocked { reason, .. } = self {
+            body["reason"] = json!(reason);
+        }
         if let Self::Outside(service, problem) = self {
             body["service"] = json!(service);
             body["problem"] = json!(problem);
