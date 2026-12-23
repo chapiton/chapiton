@@ -254,6 +254,7 @@ pub const DICTIONARY: &[Entry] = &[
         &[
             "ai",
             "ia",
+            "synthese vocale",
             "synthetic voice",
             "text to speech",
             "tts",

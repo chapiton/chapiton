@@ -240,7 +240,8 @@ impl Book {
         let is_small = |word: &&Word| {
             [&ARTICLES[..], &JOINERS, &LINKS].iter().any(|list| list.contains(&word.text.as_str()))
         };
-        let small = words[after_series..].iter().take_while(is_small).count();
+        // "et à la" is as long as it gets.
+        let small = words[after_series..].iter().take(3).take_while(is_small).count();
         let starts = (after_series..=after_series + small).filter(|at| *at < words.len());
         Phrase {
             whole: join(words),

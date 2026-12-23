@@ -1,5 +1,7 @@
 //! Which release is taken for a book. Every title and every name is invented.
 
+use std::time::{Duration, Instant};
+
 use chapiton::{
     metadata::{Metadata, Volume},
     requests::{
@@ -384,6 +386,7 @@ fn a_title_that_goes_on_after_the_name_of_its_series() {
             ("Anne Durand - Zoé Marin tome 1 - Une école des vents", Wrong, "other_title"),
             // Without the series, it may be another book.
             ("Anne Durand - L'école des vents", Wrong, "other_title"),
+            ("Anne Durand - L'école des vents de Zoé Marin", Wrong, "other_title"),
         ],
     );
     let gold = book("en", "Tides and the Cup of Gold", "Ada Fields", "Tides#4");
@@ -396,6 +399,32 @@ fn a_title_that_goes_on_after_the_name_of_its_series() {
             ("Ada Fields - Tides 4 - The Cup and Gold", Wrong, "other_title"),
         ],
     );
+}
+
+/// A small word joins the name of the series to the title, unless it is its
+/// article.
+#[test]
+fn a_title_that_goes_on_with_the_name_of_its_series() {
+    let day = book("fr", "Le Jour", "Anne Durand", "Les chroniques des Vents#1");
+    check(
+        &day,
+        &[
+            ("Anne Durand - Le Jour des Vents", Wrong, "other_title"),
+            ("Anne Durand - Le Jour et les Vents", Wrong, "other_title"),
+            ("Anne Durand - Le Jour (chroniques des Vents 1)", Good, ""),
+            ("Anne.Durand.Le.Jour.Les.Vents.1.FRENCH", Good, ""),
+            ("Anne Durand Les Vents 1 Le Jour", Good, ""),
+        ],
+    );
+}
+
+#[test]
+fn a_catalogue_that_never_ends_a_title_is_not_slow() {
+    let title = format!("Zoé {}nuit", "&".repeat(490));
+    let start = Instant::now();
+    let endless = book("fr", &title, "Anne Durand", "Zoé#1");
+    rank(&endless, vec![release(&title[..490]); 40]);
+    assert!(start.elapsed() < Duration::from_secs(15), "{:?}", start.elapsed());
 }
 
 /// The ways of a catalogue to write a title.
@@ -439,6 +468,16 @@ fn what_the_catalogue_adds_to_a_title() {
         &[
             ("Anne Durand - Sel - Une histoire des mers", Good, ""),
             ("Anne Durand - Sel, livre audio", Doubtful, "title_cut"),
+        ],
+    );
+    // The genre is all that tells it from the others.
+    let horror = book("fr", "Contes de sel : Horreur", "Anne Durand", "");
+    check(
+        &horror,
+        &[
+            ("Anne Durand - Contes de sel : Horreur", Good, ""),
+            ("Anne Durand - Contes de sel : Policier", Doubtful, "title_cut"),
+            ("Anne Durand - Contes de sel", Doubtful, "title_cut"),
         ],
     );
     let whole = book("fr", "Les Royaumes - L'intégrale", "Anne Durand", "");
@@ -581,6 +620,7 @@ fn a_play_or_a_machine_is_not_a_reader() {
                 (" (fiction radiophonique)", "dramatized"),
                 (" [MP3-GraphicAudio]", "dramatized"),
                 (", lu par une IA", "machine_voice"),
+                (", lu par synthèse vocale", "machine_voice"),
                 (" (voix de synthèse)", "machine_voice"),
             ],
         ),
@@ -593,6 +633,7 @@ fn a_play_or_a_machine_is_not_a_reader() {
                 (", read by Full Cast", "dramatized"),
                 (", read by a full cast", "dramatized"),
                 (", read by AI", "machine_voice"),
+                (", narrated by Virtual Voice", "machine_voice"),
             ],
         ),
     ] {

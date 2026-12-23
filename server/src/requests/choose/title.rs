@@ -268,8 +268,10 @@ impl Text {
         let entries = DICTIONARY.iter().filter_map(|(sense, languages, words)| {
             let is_alone = |length: &usize| self.breaks(at) && self.breaks(at + length);
             let lengths = words.iter().filter_map(|words| starts(words));
+            // "Contes noirs : Horreur" is not "Contes noirs : Policier".
+            let is_label = |length: &usize| !self.is_of_book && is_alone(length);
             let length =
-                lengths.filter(|length| *sense != Sense::Label || is_alone(length)).max()?;
+                lengths.filter(|length| *sense != Sense::Label || is_label(length)).max()?;
             Some((length, *sense, *languages))
         });
         let (length, sense, languages) = entries.max_by_key(|entry| entry.0)?;
@@ -686,7 +688,14 @@ impl Text {
             let is_led = (start..name.start).any(|at| says(self, at));
             let is_after_number = start > 0 && self.role(start - 1) == Some(Role::Number);
             let is_title = self.role(name.start) == Some(Role::Title);
-            if is_led || is_after_number || (name.start - start == 1 && !is_title) {
+            // "Le Jour des Royaumes" and "Le Jour et les Royaumes" are not "Le Jour".
+            let is_linked = start > 0
+                && !self.breaks(start)
+                && (self.words[start - 1].is_sign
+                    || self.role(start - 1) == Some(Role::Title)
+                        && JOINERS.contains(&self.text(start)));
+            let is_article = name.start - start == 1 && !is_title && !is_linked;
+            if is_led || is_after_number || is_article {
                 self.set(start..name.start, Role::Known);
             }
             let is_followed =
