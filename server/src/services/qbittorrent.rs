@@ -400,10 +400,6 @@ async fn is_alone(app: &App, row: &Row) -> Result<bool> {
     let (Some(first), Some(second)) = (places(app).await?, places(app).await?) else {
         return Ok(false);
     };
-    // Some systems do not tell "A" from "a", nor "/" from "\".
-    let path = |folder: &str| {
-        folder.to_lowercase().replace('\\', "/").trim_end_matches('/').to_owned() + "/"
-    };
     let folder = path(&row.save_path);
     // A torrent that was made of our folder is one level above it, like all those
     // of the usual folder: only its content tells it.
@@ -413,7 +409,33 @@ async fn is_alone(app: &App, row: &Row) -> Result<bool> {
         *hash != row.hash
             && (place.starts_with(&folder) || content.starts_with(&folder) || holds_ours)
     };
-    Ok(first == second && !second.iter().any(is_near))
+    if first != second || second.iter().any(is_near) {
+        return Ok(false);
+    }
+    for (hash, place, content) in &second {
+        let is_above = path(content) == path(place) && folder.starts_with(&path(place));
+        if *hash != row.hash && is_above && may_hold(app, hash, place, &folder).await {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether a torrent has files in this folder. One without a folder of its own
+/// only says that they are somewhere below its place.
+async fn may_hold(app: &App, hash: &str, place: &str, folder: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Raw {
+        name: String,
+    }
+    let files: Result<Vec<Raw>> = read(app, "torrents/files", &[("hash", hash)]).await;
+    let is_inside = |file: &Raw| path(&format!("{place}/{}", file.name)).starts_with(folder);
+    files.map_or(true, |files| files.iter().any(is_inside))
+}
+
+/// Some systems do not tell "A" from "a", nor "/" from "\".
+fn path(folder: &str) -> String {
+    folder.to_lowercase().replace('\\', "/").trim_end_matches('/').to_owned() + "/"
 }
 
 /// The number of every torrent, where it is, and where its content is.

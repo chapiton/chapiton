@@ -188,9 +188,11 @@ What must stay true:
 - **Each download of qBittorrent has a folder of its own**, `chapiton/{info hash}` in its usual folder. A torrent
   that is elsewhere is never removed, whatever its category says: it was there before, or somebody moved it. The files
   are only removed with the torrent if no other one has its files in this folder, or was made of it. The list of all
-  the torrents comes in pages, so it is read twice: if the two are not the same, the files stay.
+  the torrents comes in pages, so it is read twice: if the two are not the same, the files stay. A torrent without a
+  folder of its own only says where it is, so its files are read too.
 - **A private torrent does not go to TorBox**, whose servers would use the account of the person on the tracker. The
   caller of `add` has to say that an administrator allowed it, for the tracker of this very torrent.
+- **What waits in the queue of TorBox is only removed if it was not there before**: a person may have put it there.
 - **What TorBox receives gets its tag, or is taken back**, whatever fails in between and even if nobody waits any more.
   What cannot be taken back at once is tried again by the next `add`, until the server stops.
 - **An address that a stranger wrote only leads to the Internet**: a redirection, or a link in an answer. `public::ask`
@@ -275,8 +277,10 @@ into the library. `people.rs` and `admin.rs` are the addresses.
   whole or not, and in `kept_files`. The rest goes on from the backup. At worst a book is fetched twice.
 - **A restore takes back every permission to send private torrents to TorBox** (`settings::take_permissions_back`): it
   may have been withdrawn since, and the owner can lose their account for ever. What TorBox has is only followed.
-- **The rule of a tracker is read once a release has its turn**, not before Prowlarr gave its torrent, which may take a
-  minute: a permission that is withdrawn meanwhile is not used.
+- **The rule of a tracker is read just before TorBox is asked**, not before Prowlarr gave the torrent or while
+  qBittorrent says no, which may take minutes: a permission that is withdrawn meanwhile is not used.
+- **A download is asked for again once its files are there**: TorBox may need hours. What was refused meanwhile does not
+  go into the library, nor does a book that somebody else brought.
 - **The folder of qBittorrent is found by its end**, because another container names it in another way (`folders.rs`).
   The own folder of a torrent needs both of its names. If somebody moved a torrent, only its own files are taken. A
   folder that others share, or two that match, need a person.

@@ -16,7 +16,10 @@ use ::torbox::{
         self,
         configuration::Configuration,
         downloads_api::{GetDownloadListParams, get_download_list},
-        queued_api::{ControlQueuedDownloadsParams, control_queued_downloads},
+        queued_api::{
+            ControlQueuedDownloadsParams, GetQueuedDownloadsParams, control_queued_downloads,
+            get_queued_downloads,
+        },
         torrents_api::{
             ControlTorrentParams, CreateTorrentParams, EditTorrentItemParams,
             GetTorrentCachedAvailabilityBatchParams, GetTorrentParams,
@@ -197,6 +200,21 @@ impl Api {
         }
     }
 
+    /// What waits for a place in the account, or `None` if nobody knows.
+    async fn queued(&self) -> Option<Vec<i64>> {
+        let params = GetQueuedDownloadsParams {
+            r#type: Some("torrent".to_owned()),
+            bypass_cache: Some(true),
+            ..Default::default()
+        };
+        let list = match self.send(get_queued_downloads(&self.config, params)).await {
+            Ok(answer) => answer.data.flatten()?,
+            Err(refusal) if refusal.code == "ITEM_NOT_FOUND" => return Some(Vec::new()),
+            Err(_) => return None,
+        };
+        list.as_array()?.iter().map(|one| one["id"].as_i64()).collect()
+    }
+
     async fn delete_queued(&self, id: i64) -> Result<()> {
         let control_queued_download = ControlQueuedDownload {
             operation: "delete".to_owned(),
@@ -309,6 +327,7 @@ async fn add_and_tag(app: &App, torrent: &Torrent) -> Result<String> {
     let api = Api::of(app).await?;
     take_back(&api, &mut left).await;
     let before = api.list(&[], 1).await?.pop().map(|item| (item.created_at, item.id));
+    let queued = api.queued().await;
     let created = match create(app, &api, torrent).await {
         // It may have the torrent even so.
         Err(error @ Error::Outside(_, Problem::NoAnswer | Problem::Failed)) => {
@@ -318,8 +337,10 @@ async fn add_and_tag(app: &App, torrent: &Torrent) -> Result<String> {
     }?;
     let Some(id) = created.torrent_id else {
         // All the places of the plan are taken. The queue of TorBox changes the
-        // id later: we would lose it, so we come back instead.
-        left.extend(created.queued_id.map(Left::Queued));
+        // id later: we would lose it, so we come back instead. A person may have
+        // put the same torrent there before: it stays theirs.
+        let is_new = |id: &i64| queued.is_some_and(|queued| !queued.contains(id));
+        left.extend(created.queued_id.filter(is_new).map(Left::Queued));
         take_back(&api, &mut left).await;
         return Err(problem(Problem::Busy));
     };

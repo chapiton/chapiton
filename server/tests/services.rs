@@ -1177,6 +1177,7 @@ async fn files_that_serve_somebody_else_stay() {
     ];
     let (tested, fake, state) = with_qbittorrent(vec![]).await;
     let app = &tested.server.app;
+    state.lock().unwrap().files = json!([{ "name": "Moon/1.mp3" }]);
     for (place, content, is_alone) in cases {
         for with_files in [true, false] {
             let (ours, mut theirs) = (row(&hash('a'), "chapiton"), row(&hash('f'), "films"));
@@ -1190,6 +1191,29 @@ async fn files_that_serve_somebody_else_stay() {
             assert_eq!(removed, if with_files && !is_alone { kept } else { Removed::Done });
             assert_eq!(sent["deleteFiles"], deleted, "{place} {content} {with_files}");
         }
+    }
+}
+
+/// A torrent without a folder of its own only says that its files are somewhere
+/// below the place where many others are.
+#[tokio::test]
+async fn files_stay_if_a_torrent_without_a_folder_has_them() {
+    let (tested, fake, state) = with_qbittorrent(vec![]).await;
+    let app = &tested.server.app;
+    let ours = format!("Chapiton/{}/Salt/1.mp3", hash('a'));
+    for (files, is_alone) in [
+        (json!([{ "name": "Moon/1.mp3" }, { "name": "chapiton 2/1.mp3" }]), true),
+        (json!([{ "name": "Moon/1.mp3" }, { "name": ours }]), false),
+        // It does not say it.
+        (json!("hush"), false),
+    ] {
+        let mut theirs = row(&hash('f'), "films");
+        theirs["content_path"] = theirs["save_path"].clone();
+        state.lock().unwrap().rows = vec![row(&hash('a'), "chapiton"), theirs];
+        state.lock().unwrap().files = files.clone();
+        DOWNLOAD.remove(app, &hash('a'), true).await.unwrap();
+        let sent = fake.seen().pop().unwrap().form();
+        assert_eq!(sent["deleteFiles"], is_alone.to_string(), "{files}");
     }
 }
 
@@ -1450,6 +1474,8 @@ struct Torbox {
     fails: Vec<&'static str>,
     /// It adds a torrent, and its answer does not come.
     loses: bool,
+    /// What waits for a place already.
+    queued: Vec<i64>,
     /// Its list is some seconds old, and does not have this one yet.
     late: i64,
     links: usize,
@@ -1526,6 +1552,13 @@ fn torbox_program(state: &Shared<Torbox>, seen: &Seen) -> Response {
             let at = find(&state, seen.json()["torrent_id"].as_i64().unwrap()).unwrap();
             state.items.remove(at);
             said(json!(null))
+        }
+        "queued/getqueued" => {
+            assert_eq!(seen.query("type"), "torrent");
+            if state.queued.is_empty() {
+                return refused(404, "ITEM_NOT_FOUND");
+            }
+            said(state.queued.iter().map(|id| json!({ "id": id, "type": "torrent" })).collect())
         }
         "queued/controlqueued" => said(json!(null)),
         "torrents/checkcached" => {
@@ -1647,6 +1680,13 @@ async fn a_torrent_that_could_not_get_its_tag_does_not_stay() {
     set(&["queued/controlqueued"]);
     let removals = || fake.count("/v1/api/queued/controlqueued");
     assert_eq!((problem(add().await), removals()), (Problem::Busy, 1));
+    assert_eq!((problem(add().await), removals()), (Problem::Busy, 3));
+
+    // The person had put it there already, or nobody knows.
+    state.lock().unwrap().queued = vec![4, 5];
+    assert_eq!((problem(add().await), removals()), (Problem::Busy, 3));
+    state.lock().unwrap().queued.clear();
+    set(&["queued/getqueued"]);
     assert_eq!((problem(add().await), removals()), (Problem::Busy, 3));
     tested.no_secret_came_out();
 }
