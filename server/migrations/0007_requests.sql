@@ -46,8 +46,9 @@ create table request (
     created_at  integer not null,
     updated_at  integer not null,
     -- When it last went on: to another step, or with more of its download. If it
-    -- stands still for too long, an administrator has to look at it.
-    moved_at    integer not null,
+    -- stands still for too long, or if nobody wrote it, an administrator has to
+    -- look at it.
+    moved_at    integer not null default 0,
     -- Since when nobody wants it any more. It stays for an hour, and nobody sees
     -- it: if it is wanted again, it goes on where it was, without a new search.
     left_at     integer
