@@ -24,11 +24,16 @@
 		if (navigating.to) return wait();
 	});
 
-	afterNavigate(({ type, to }) => {
-		if (type !== 'enter') focusTitle();
+	afterNavigate((done) => {
+		if (done.type !== 'enter') focusTitle();
+		if (done.type !== 'popstate' || done.to?.url.href === location.href) return;
 		// The way back to a page that sends elsewhere, such as the sign-in, leaves the
 		// old address in the browser.
-		if (type === 'popstate') history.replaceState(history.state, '', to?.url);
+		history.replaceState(history.state, '', done.to?.url);
+		// It sent them to where they were: this press of Back would show nothing. But it
+		// does not lead out of Chapiton by itself.
+		const isSame = done.from?.url.href === done.to?.url.href;
+		if (isSame && done.delta < 0 && window.navigation?.canGoBack) history.back();
 	});
 
 	/** A page that the browser kept whole may belong to somebody who has left since. */

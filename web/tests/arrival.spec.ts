@@ -124,8 +124,7 @@ for (const to of ['//example.org/', '/%5Cexample.org/', '/%09/example.org/']) {
 test('what somebody typed is not there for the next name', async ({ page, chapiton }) => {
 	await setUp(page, chapiton);
 	await page.goto('/');
-	await page.getByRole('button', { name: 'Zoé' }).click();
-	await page.getByRole('button', { name: 'Se déconnecter' }).click();
+	await signOut(page, 'Zoé');
 	await page.getByRole('button', { name: 'Zoé' }).click();
 	const field = page.getByLabel('Mot de passe', { exact: true });
 	await field.fill('pas celui-là');
@@ -223,8 +222,6 @@ test('after the sign-in, the address says which page this is', async ({ page, ch
 	await page.getByLabel('Mot de passe', { exact: true }).fill(password);
 	await page.getByRole('button', { name: 'Se connecter' }).click();
 	await expect(page.getByRole('heading', { name: 'Romans' })).toBeVisible();
-	await goBack(page);
-	await expect(page.getByRole('heading', { name: 'Romans' })).toBeVisible();
 	await expect(page).toHaveURL('/library/1');
 
 	const recent = page.getByRole('link', { name: 'Ajoutés récemment' });
@@ -233,6 +230,13 @@ test('after the sign-in, the address says which page this is', async ({ page, ch
 	await recent.click();
 	await expect(recent).toHaveAttribute('aria-current', 'true');
 	await expect(page.getByRole('heading', { name: 'Romans' })).toBeVisible();
+	await goBack(page);
+	await expect(page).toHaveURL('/library/1');
+
+	// Behind the names of this sign-in, there is the page of the one before.
+	await page.goBack();
+	await expect(page.getByRole('heading', { name: 'Accueil' })).toBeVisible();
+	await expect(page).toHaveURL('/');
 });
 
 test('Back and Forward show the page of the address', async ({ page, chapiton }) => {
@@ -256,8 +260,7 @@ test('Back and Forward show the page of the address', async ({ page, chapiton })
 		await expect(title).toHaveText(text);
 		await expect(page).toHaveURL(path);
 	};
-	// The names were there: whoever is in goes on to the first page.
-	await move('back', '/', 'Accueil');
+	// The names were in between: whoever is in does not see the same page once more.
 	await move('back', '/requests', 'Demandes');
 	await move('back', '/', 'Accueil');
 	await move('forward', '/requests', 'Demandes');
@@ -265,6 +268,25 @@ test('Back and Forward show the page of the address', async ({ page, chapiton })
 	await move('forward', '/', 'Accueil');
 	await move('back', '/', 'Accueil');
 	await move('back', '/requests', 'Demandes');
+});
+
+test('Back does not lead out of Chapiton by itself', async ({ page, chapiton }) => {
+	await setUp(page, chapiton);
+	await page.goto('/');
+	await signOut(page, 'Zoé');
+	// The names are the first thing that this tab shows.
+	const tab = await page.context().newPage();
+	await tab.goto('/sign-in');
+	await tab.getByRole('button', { name: 'Zoé' }).click();
+	await tab.getByLabel('Mot de passe', { exact: true }).fill(password);
+	await tab.getByRole('button', { name: 'Se connecter' }).click();
+	await expect(tab.getByRole('heading', { name: 'Accueil' })).toBeVisible();
+	await tab.evaluate(() => {
+		history.back = () => (document.body.dataset.left = 'yes');
+	});
+	await goBack(tab);
+	await expect(tab).toHaveURL('/');
+	await expect(tab.locator('body')).not.toHaveAttribute('data-left');
 });
 
 test('a name is taken off this device, and nothing else', async ({ page, chapiton }) => {
@@ -356,9 +378,17 @@ test('another tab lets somebody else in', async ({ page, chapiton }) => {
 	await expect(page.locator('body')).toHaveAttribute('data-same', 'yes');
 	// The first page after a password.
 	await other.goto('/passkey');
+	let loads = 0;
+	page.on('load', () => loads++);
+	other.on('load', () => loads++);
 	await expect(jeanne).toBeVisible();
 	await expect(zoe).toBeHidden();
 	await expect(page).toHaveURL('/requests');
+	// Both go on without a word to each other.
+	await other.goto('/requests');
+	await expect(other.getByRole('button', { name: 'Jeanne' })).toBeVisible();
+	await page.evaluate(() => fetch('/api/v1/me').then((answer) => answer.text()));
+	expect(loads).toBeLessThanOrEqual(2);
 });
 
 test('without a name, not a word about passkeys', async ({ page, chapiton }) => {
