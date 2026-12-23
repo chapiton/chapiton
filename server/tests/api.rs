@@ -10,7 +10,7 @@ use chapiton::{
     catalog::{self, Sort},
     db::Db,
 };
-use common::Server;
+use common::{NUMBERED, Server, one_of_each};
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
 
@@ -138,6 +138,41 @@ async fn listing_a_library_only_walks_its_index() {
         assert_eq!(plan.len(), 1, "{plan:?}");
         assert!(plan[0].starts_with(&format!("SEARCH item USING INDEX {index} ")), "{plan:?}");
     }
+}
+
+/// A phone that was offline, or a page that stayed open, may still use the number
+/// of what was removed.
+#[tokio::test]
+async fn a_number_is_never_given_twice() {
+    let server = Server::start().await;
+    let db = &server.app.db;
+    seed(db).await;
+    let numbers = db.write(|t| {
+        let first = one_of_each(t)?;
+        for ((table, _), id) in NUMBERED.iter().zip(&first) {
+            t.execute(&format!("delete from {table} where id = ?1"), [id])?;
+        }
+        Ok((first, one_of_each(t)?))
+    });
+    let (first, second) = numbers.await.unwrap();
+    for (((table, _), first), second) in NUMBERED.iter().zip(first).zip(second) {
+        assert!(second > first, "{table}: {second} after {first}");
+    }
+
+    // Whoever adds a table has to choose. These numbers only show something.
+    let shown = ["listening", "person", "series"];
+    let with_numbers =
+        "select name from pragma_table_list as t where schema = 'main' and type = 'table'
+         and exists (select 1 from pragma_table_info(t.name) where name = 'id' and pk = 1)
+         order by name";
+    let read = db.read(move |c| {
+        let mut statement = c.prepare(with_numbers)?;
+        let names = statement.query_map([], |row| row.get(0))?;
+        Ok(names.collect::<rusqlite::Result<Vec<String>>>()?)
+    });
+    let mut known: Vec<_> = NUMBERED.iter().map(|(table, _)| *table).chain(shown).collect();
+    known.sort_unstable();
+    assert_eq!(read.await.unwrap(), known);
 }
 
 #[tokio::test]

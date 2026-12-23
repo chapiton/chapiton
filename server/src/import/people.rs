@@ -119,14 +119,6 @@ fn date(milliseconds: f64, now: i64) -> Option<i64> {
     (date > 0 && date <= now + MINUTE_MS).then_some(date)
 }
 
-/// An account here. The number of one that is removed goes to the next one, who
-/// must not get the places of somebody else: the date tells them apart.
-#[derive(Clone, Copy, Serialize, Deserialize)]
-pub struct Owner {
-    pub id: i64,
-    pub created_at: i64,
-}
-
 /// How much of `Found` was written, and how much was here already, or older
 /// than what the person did here.
 #[derive(Default, Serialize, Deserialize)]
@@ -140,14 +132,14 @@ pub struct Written {
 pub async fn write(
     app: &App,
     task: &Task,
-    owner: Owner,
+    account: i64,
     found: Found,
     written: &mut Written,
 ) -> Result<()> {
     for batch in found.positions.chunks(BATCH) {
         task.stop.check()?;
         let positions = batch.to_vec();
-        let new = in_account(app, owner, move |t, user| {
+        let new = in_account(app, account, move |t, user| {
             count(&positions, |position| write_position(t, user, position))
         })
         .await?;
@@ -157,7 +149,7 @@ pub async fn write(
     for batch in found.bookmarks.chunks(BATCH) {
         task.stop.check()?;
         let bookmarks = batch.to_vec();
-        let new = in_account(app, owner, move |t, user| {
+        let new = in_account(app, account, move |t, user| {
             count(&bookmarks, |bookmark| write_bookmark(t, user, bookmark))
         })
         .await?;
@@ -169,15 +161,14 @@ pub async fn write(
 
 async fn in_account<T: Send + 'static>(
     app: &App,
-    owner: Owner,
+    account: i64,
     work: impl FnOnce(&Transaction, &User) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     app.db
         .write(move |t| {
-            let sql = "select id, name, role = 'admin' from user
-                 where id = ?1 and created_at = ?2";
+            let sql = "select id, name, role = 'admin' from user where id = ?1";
             let user = t
-                .query_row(sql, [owner.id, owner.created_at], |row| {
+                .query_row(sql, [account], |row| {
                     Ok(User {
                         id: row.get(0)?,
                         name: row.get(1)?,

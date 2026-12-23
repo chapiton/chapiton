@@ -30,6 +30,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0004_books.sql"),
     include_str!("../migrations/0005_listening.sql"),
     include_str!("../migrations/0006_jobs.sql"),
+    include_str!("../migrations/0007_requests.sql"),
 ];
 /// Of the tables, as this version of the server expects them.
 pub const VERSION: u32 = MIGRATIONS.len() as u32;

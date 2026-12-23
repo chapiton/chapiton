@@ -25,6 +25,7 @@ use super::{
 use crate::{
     Error, Result,
     app::{App, now_ms},
+    catalog::Removal,
     db::Db,
     jobs, metadata, settings, text,
 };
@@ -243,14 +244,6 @@ fn clean_path(path: &str) -> Result<String> {
     Ok(parts.as_path().to_string_lossy().into_owned())
 }
 
-#[derive(Deserialize)]
-pub struct Removal {
-    /// The person who asks knows that others lose their place in the books,
-    /// what they listened to, their bookmarks, and these books in their lists.
-    #[serde(default)]
-    lose_positions: bool,
-}
-
 pub async fn remove(
     State(app): State<App>,
     Path(id): Path<i64>,
@@ -260,16 +253,7 @@ pub async fn remove(
     app.db
         .write(move |t| {
             Library::read(t, id)?;
-            let sql = "select exists (select 1 from item where library_id = ?1 and
-                 (exists (select 1 from progress where item_id = item.id)
-                     or exists (select 1 from listening where item_id = item.id)
-                     or exists (select 1 from bookmark where item_id = item.id)
-                     or exists (select 1 from list_item where item_id = item.id)))";
-            if !removal.lose_positions && t.query_row(sql, [id], |row| row.get(0))? {
-                return Err(Error::Conflict(
-                    "people have positions, bookmarks or lists with books of this library",
-                ));
-            }
+            removal.check(t, "library_id", id)?;
             // A scan that is running can add nothing any more.
             t.execute("delete from library_folder where library_id = ?1", [id])?;
             t.execute("delete from setting where key = ?1", [run::setting(id)])?;
