@@ -18,6 +18,8 @@ const SECTIONS: [&str; 6] = ["chapter", "chapitre", "kapitel", "part", "partie",
 const MARKS: [char; 7] = ['-', '–', '—', '.', '_', ')', ']'];
 /// Before the number of a file.
 const TRACKS: [&str; 2] = ["track", "piste"];
+/// Between a word and its number: "Lettre n°1".
+const SIGNS: [&str; 3] = ["n°", "no", "no."];
 /// How far a duration in a title may be from the one of the chapter.
 const TOLERANCE_MS: u64 = 2000;
 
@@ -110,20 +112,38 @@ fn only_count(names: &[&str], has_spaces: bool, book: &Metadata) -> bool {
     {
         return false;
     }
-    let (before, after) = first.split_at(start_of_number(&names));
-    // Another program wrote "ph_01", and "_" is a space here.
-    let before = if has_spaces { before } else { before.trim_end() };
-    let is_tied = before.rsplit(' ').next().is_some_and(|word| word.contains(char::is_alphabetic));
-    is_tied || is_the_book(before, book) && is_the_book(after, book)
+    let mut names: Vec<_> = names.iter().map(String::as_str).collect();
+    let is_digit = |c: char| c.is_ascii_digit();
+    loop {
+        let start = start_of_number(&names);
+        let (before, after) = names[0].split_at(start);
+        // Another program wrote "ph_01", and "_" is a space here.
+        let before = if has_spaces { before } else { before.trim_end() };
+        let word = before.rsplit(' ').next().unwrap_or_default();
+        // "Lettre n°1" is "Lettre 1".
+        let sign = if SIGNS.contains(&word) { word.len() } else { 0 };
+        let before = &before[..before.len() - sign];
+        let is_tied = sign == 0
+            && word.contains(char::is_alphabetic)
+            && names.iter().all(|name| name[start..].starts_with(is_digit));
+        if !is_tied {
+            return is_the_book(before, book) && is_the_book(after, book);
+        }
+        // Another number may come later, with a name: "PH01 - Jour 1".
+        names.iter_mut().for_each(|name| *name = name[start..].trim_start_matches(is_digit));
+        if names.iter().all(|name| *name == names[0]) {
+            return true;
+        }
+    }
 }
 
 /// Where the first number starts that is not the same in all of them.
-fn start_of_number(names: &[String]) -> usize {
+fn start_of_number(names: &[&str]) -> usize {
     let shared = |one: &str, other: &str| {
         let same = one.char_indices().zip(other.chars()).find(|((_, a), b)| a != b);
         same.map_or(one.len().min(other.len()), |((at, _), _)| at)
     };
-    let first = &names[0];
+    let first = names[0];
     let end = names.iter().fold(first.len(), |end, name| shared(&first[..end], name));
     first[..end].trim_end_matches(|c: char| c.is_ascii_digit()).len()
 }
@@ -360,6 +380,8 @@ mod tests {
             ["01 - Saga - 1", "02 - Saga - 2"],
             ["Le Phare (1 sur 2)", "Le Phare (2 sur 2)"],
             ["Plage 1", "Plage 2"],
+            ["File 1", "File 2"],
+            ["Fichier 1", "Fichier 2"],
         ] {
             assert_eq!(named_by_files(files), ["", ""], "{files:?}");
         }
@@ -377,6 +399,8 @@ mod tests {
             ["ph_01", "ph_02"],
             ["01_ph_01", "02_ph_02"],
             ["PartieUnLu1 fin", "PartieUnLu2 fin"],
+            ["D1T09", "D2T01"],
+            ["n°1", "n°2"],
             // The names of the book and of its people.
             ["LePhare 01", "LePhare 02"],
             ["Le Phare T1 01", "Le Phare T1 02"],
@@ -385,6 +409,9 @@ mod tests {
             ["Durand 1", "Durand 2"],
             ["Marées 2 Luc Petit 1", "Marées 2 Luc Petit 2"],
             ["Zoé Durand, Le Phare 1", "Zoé Durand, Le Phare 2"],
+            ["PH01 - Le Phare 1", "PH02 - Le Phare 2"],
+            ["Le Phare T 1-01", "Le Phare T 1-02"],
+            ["Durand", "Durand 2"],
         ] {
             assert_eq!(named_by_files(files), ["", ""], "{files:?}");
             let tags = files.map(|tag| (tag, "01 - Le Phare"));
@@ -399,6 +426,11 @@ mod tests {
             ["Le Phare, jour 1", "Le Phare, jour 2"],
             ["Jour 1 (1-3)", "Jour 2 (4-6)"],
             ["1h du matin", "2h du matin"],
+            ["Lettre n°1", "Lettre n°2"],
+            ["La mer", "La mer 2"],
+            // The name is after the number of the file.
+            ["PH01 - Jour 1", "PH02 - Jour 2"],
+            ["CD1-01 Jour 1", "CD1-02 Jour 2"],
             ["Partie 12", "Partie 13"],
             // The page would write another number.
             ["Chapitre12", "Chapitre13"],
