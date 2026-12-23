@@ -12,6 +12,7 @@ use serde_json::Value;
 use super::{
     State, flow,
     people::{Shown, request_columns},
+    settings,
 };
 use crate::{
     Error, Result,
@@ -21,13 +22,14 @@ use crate::{
 
 /// Of what the administrator says to the people who asked.
 const MAX_WORD: usize = 500;
+const HOUR: i64 = 60 * 60 * 1000;
 
 macro_rules! list_sql {
     ($rest:literal) => {
         concat!(
             "select ",
             request_columns!("word"),
-            ", detail, searches, release_key from request ",
+            ", detail, searches, release_key, moved_at from request ",
             $rest
         )
     };
@@ -42,8 +44,14 @@ pub const BY_STATE: &str = list_sql!(
 );
 
 /// Those that wait for an administrator. A doubt is looked for again by itself.
+/// What stood still for too long is there whatever the reason: since before ?4, or
+/// after ?5 if the clock was ahead. One that a job works on may need hours, and
+/// has no date.
 pub const TO_DO: &str = list_sql!(
-    "where (state in ('asked', 'stopped') or reason = 'doubtful')
+    "where state not in ('done', 'refused')
+         and (state in ('asked', 'stopped') or reason = 'doubtful'
+             or (state = 'downloading' or next_at is not null)
+                 and moved_at not between ?4 and ?5)
          and (updated_at, id) < (?1, ?2) order by updated_at desc, id desc limit ?3"
 );
 
@@ -60,6 +68,8 @@ pub struct Full {
     searches: i64,
     /// The one that was fetched last, or empty. Names it to say what it is.
     release_key: String,
+    /// When it last went on: to another step, or with more of its download.
+    moved_at: i64,
     people: Vec<Person>,
     download: Option<Fetched>,
 }
@@ -115,6 +125,7 @@ fn read_full(connection: &Connection, row: &Row) -> rusqlite::Result<Full> {
         detail: serde_json::from_str(detail).unwrap_or_default(),
         searches: row.get(Shown::COLUMNS + 1)?,
         release_key: row.get(Shown::COLUMNS + 2)?,
+        moved_at: row.get(Shown::COLUMNS + 3)?,
         people: people.collect::<rusqlite::Result<_>>()?,
         download,
     })
@@ -148,15 +159,19 @@ fn page(connection: &Connection, wish: &Wish) -> Result<Page<Full>> {
     let limit = page_size(wish.limit);
     let count = limit as i64 + 1;
     // With the column of the date that each list follows.
-    let (sql, state, column) = match (wish.to_do, wish.state) {
-        (true, _) => (TO_DO, None, 12),
-        (false, Some(state)) => (BY_STATE, Some(state), 12),
-        (false, None) => (ALL, None, 11),
+    let (sql, column) = match (wish.to_do, wish.state) {
+        (true, _) => (TO_DO, 12),
+        (false, Some(_)) => (BY_STATE, 12),
+        (false, None) => (ALL, 11),
     };
     let mut statement = connection.prepare_cached(sql)?;
-    let rows = match state {
-        Some(state) => statement.query(params![date, id, count, state])?,
-        None => statement.query([date, id, count])?,
+    let rows = match (wish.to_do, wish.state) {
+        (true, _) => {
+            let (now, stalled) = (now_ms(), settings::read(connection)?.stalled_hours);
+            statement.query([date, id, count, now - stalled * HOUR, now + HOUR])?
+        }
+        (false, Some(state)) => statement.query(params![date, id, count, state])?,
+        (false, None) => statement.query([date, id, count])?,
     };
     let cursor =
         |row: &Row| Ok(format!("{}:{}", row.get::<_, i64>(0)?, row.get::<_, i64>(column)?));

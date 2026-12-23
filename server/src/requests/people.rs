@@ -219,14 +219,14 @@ fn add(
     let id: i64 = t
         .prepare_cached(
             "insert into request (asin, title, author, match_key, duration_ms, metadata, cover_url,
-                 state, created_at, updated_at)
-             values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+                 state, created_at, updated_at, moved_at)
+             values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?9)
              on conflict (asin) do update set title = excluded.title, author = excluded.author,
                  match_key = excluded.match_key, duration_ms = excluded.duration_ms,
                  metadata = excluded.metadata, cover_url = excluded.cover_url,
                  state = excluded.state, reason = '', detail = 'null', word = '', searches = 0,
                  looked_at = 0, failures = 0, next_at = null, item_id = null,
-                 updated_at = excluded.updated_at
+                 updated_at = excluded.updated_at, moved_at = excluded.moved_at
              returning id",
         )?
         .query_row(

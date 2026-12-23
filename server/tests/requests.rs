@@ -706,6 +706,17 @@ impl World {
         json!({ "key": self.first().await["release_key"] })
     }
 
+    /// What waits for an administrator.
+    async fn to_do(&self) -> Vec<Value> {
+        let (_, all) = self.admin(Method::GET, "/requests/all?to_do=true", Value::Null).await;
+        all["items"].as_array().unwrap().clone()
+    }
+
+    async fn a_day_passes(&self) {
+        let sql = format!("update request set moved_at = moved_at - {}", 24 * HOUR);
+        self.change(&sql).await;
+    }
+
     async fn post(&self, path: &str, body: Value) {
         let (status, body) = self.admin(Method::POST, path, body).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{path} {body}");
@@ -2463,6 +2474,94 @@ async fn a_person_sees_their_own_requests_and_nobody_else() {
     }
 }
 
+/// Nobody waits for ever without an administrator who knows it.
+#[tokio::test]
+async fn what_stands_still_is_for_an_administrator() {
+    // The program was taken away. The person cannot even take their request back.
+    let world = World::start(vec![known("Good one", 'a')]).await;
+    let id = world.ask(SALT).await;
+    world.until_downloading('a').await;
+    world.admin(Method::DELETE, "/services/qbittorrent", Value::Null).await;
+    world.until_reason("service").await;
+    assert!(world.to_do().await.is_empty());
+    world.a_day_passes().await;
+    let one = &world.to_do().await[0];
+    assert_eq!((&one["state"], &one["reason"]), (&json!("downloading"), &json!("service")));
+    assert_eq!(one["detail"], json!({ "service": "qbittorrent", "problem": "not_set" }));
+    // Another program has it once somebody says so.
+    world.set("torbox").await;
+    world.post(&format!("/requests/{id}/retry"), Value::Null).await;
+    world
+        .until("exists (select 1 from download where state = 'active' and program = 'torbox')")
+        .await;
+    assert!(world.to_do().await.is_empty());
+    world.until("(select count(*) = 1 from download)").await;
+
+    // It never has its turn.
+    let world = World::start(vec![known("Good one", 'a')]).await;
+    let id = world.ask(SALT).await;
+    world.until_downloading('a').await;
+    world.programs(|programs| programs.row(&hash('a'))["state"] = json!("queuedDL"));
+    world.until_reason("queued").await;
+    assert!(world.to_do().await.is_empty());
+    world.a_day_passes().await;
+    world.change("update download set moved_at = 0, seen_at = 0").await;
+    world.until("(select moved_at > 0 from download)").await;
+    let one = &world.to_do().await[0];
+    assert_eq!((&one["state"], &one["reason"]), (&json!("downloading"), &json!("queued")));
+    // Then it has.
+    world.programs(|programs| {
+        let row = programs.row(&hash('a'));
+        (row["state"], row["progress"]) = (json!("downloading"), json!(0.5));
+    });
+    world.until_reason("").await;
+    assert!(world.to_do().await.is_empty());
+    world.a_day_passes().await;
+    assert_eq!(world.to_do().await.len(), 1);
+    world.post(&format!("/requests/{id}/refuse"), json!({})).await;
+    assert!(world.to_do().await.is_empty());
+
+    // Nothing is found, or nobody can look for it.
+    for (down, reason) in [("", "nothing"), ("prowlarr", "service")] {
+        let world = World::start(vec![]).await;
+        world.programs(|programs| programs.down.push(down));
+        let id = world.ask(SALT).await;
+        world.until_reason(reason).await;
+        assert!(world.to_do().await.is_empty());
+        world.a_day_passes().await;
+        world.next_job().await;
+        world.until("not exists (select 1 from job where state = 'running')").await;
+        assert_eq!(world.to_do().await[0]["reason"], reason);
+        world.post(&format!("/requests/{id}/retry"), Value::Null).await;
+        world.until_reason(reason).await;
+        assert!(world.to_do().await.is_empty());
+        // The clock was ahead when it was written.
+        world.change("update request set moved_at = moved_at + 315360000000").await;
+        assert_eq!(world.to_do().await.len(), 1);
+    }
+}
+
+/// The library cannot take it, or its files are not where they should be.
+#[tokio::test]
+async fn a_book_that_never_reaches_the_library_is_for_an_administrator() {
+    let world = World::start(vec![known("Good one", 'a')]).await;
+    let id = world.ask(SALT).await;
+    world.until_downloading('a').await;
+    world.programs(|programs| {
+        programs.finish('a');
+        programs.down.push("qbittorrent");
+    });
+    world.until_reason("service").await;
+    assert!(world.to_do().await.is_empty());
+    world.a_day_passes().await;
+    assert_eq!(world.to_do().await.len(), 1);
+    world.programs(|programs| programs.down.clear());
+    world.post(&format!("/requests/{id}/retry"), Value::Null).await;
+    world.until_state("done").await;
+    world.a_day_passes().await;
+    assert!(world.to_do().await.is_empty());
+}
+
 /// It may name them.
 #[tokio::test]
 async fn the_word_of_a_refusal_is_for_those_who_had_asked() {
@@ -2620,15 +2719,14 @@ async fn a_long_list_comes_in_pages() {
         .change(
             "with recursive n (i) as (select 1 union all select i + 1 from n where i < 25)
              insert into request (id, asin, title, match_key, metadata, state, created_at,
-                 updated_at)
-             select 90000000000000 + i, 'A' || i, 'Title', 'title', '{}', 'refused', i / 4, i / 5
-             from n;
+                 updated_at, moved_at)
+             select 90000000000000 + i, 'A' || i, 'Title', 'title', '{}', 'stopped', i / 4, i / 5,
+                 0 from n;
              insert into request_person select 2, id, created_at, 0 from request;
              insert into kept_files (id, title, folder, reason, created_at)
              select id, title, '/x', 'unused', 0 from request",
         )
         .await;
-    world.change("update request set reason = 'doubtful'").await;
     let ids = |body: &Value| {
         let items = body["items"].as_array().unwrap();
         items.iter().map(|one| one["id"].as_i64().unwrap()).collect::<Vec<_>>()
@@ -2636,7 +2734,7 @@ async fn a_long_list_comes_in_pages() {
     for path in [
         "/requests",
         "/requests/all",
-        "/requests/all?state=refused",
+        "/requests/all?state=stopped",
         "/requests/all?to_do=true",
         "/requests/files",
     ] {
@@ -2665,7 +2763,7 @@ async fn every_list_reads_an_index() {
         (MINE, 4, "request_person_by_date"),
         (ALL, 3, "request_by_date"),
         (BY_STATE, 4, "request_by_state"),
-        (TO_DO, 3, "request_to_do"),
+        (TO_DO, 5, "request_to_do"),
         (KEPT, 2, "INTEGER PRIMARY KEY"),
         (IN_LIBRARY, 3, "item_by_match"),
         (IN_REQUESTS, 3, "request_by_match"),

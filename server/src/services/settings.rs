@@ -211,8 +211,12 @@ pub(super) async fn region(app: &App) -> Result<String> {
 
 /// Whether an administrator set it up. It says nothing about its answers.
 pub async fn is_set(app: &App, service: Service) -> Result<bool> {
-    let access = app.db.read(move |connection| read(connection, service)).await?;
-    Ok(Shown::new(service, access).set)
+    app.db.read(move |connection| is_known(connection, service)).await
+}
+
+/// The same, for a transaction.
+pub fn is_known(connection: &Connection, service: Service) -> Result<bool> {
+    Ok(Shown::new(service, read(connection, service)?).set)
 }
 
 /// The key that TorBox gave at the end of its login.

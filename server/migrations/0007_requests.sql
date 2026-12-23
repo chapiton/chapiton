@@ -44,14 +44,18 @@ create table request (
     release_key text    not null default '',
     item_id     integer references item (id) on delete set null,
     created_at  integer not null,
-    updated_at  integer not null
+    updated_at  integer not null,
+    -- When it last went on: to another step, or with more of its download. If it
+    -- stands still for too long, an administrator has to look at it.
+    moved_at    integer not null
 ) strict;
 
 create index request_by_state on request (state, updated_at, id);
 create index request_by_date on request (created_at, id);
--- Those that wait for an administrator, in the words of the query that uses it.
+-- Those that are not over, in the words of the query that finds what waits for an
+-- administrator.
 create index request_to_do on request (updated_at, id)
-    where state in ('asked', 'stopped') or reason = 'doubtful';
+    where state not in ('done', 'refused');
 create index request_by_match on request (match_key);
 create index request_of_item on request (item_id) where item_id is not null;
 

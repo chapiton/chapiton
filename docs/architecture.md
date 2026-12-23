@@ -293,6 +293,10 @@ into the library. `people.rs` and `admin.rs` are the addresses.
   could fill the disk with one book after the other.
 - **What an administrator says with a refusal is for those who had asked at that moment** (`reads_word`): it may name
   one of them. Somebody who asks later only reads that the book is refused.
+- **No request waits for ever without an administrator who knows it.** `moved_at` is when it last went on: to another
+  step, or with more of its download. What stands still for `stalled_hours` is in the list `to_do`, whatever the reason:
+  a program that was taken away, a torrent that never has its turn, or a book that nobody has. It goes on by itself all
+  the same. `retry` takes it to another program if its own is not set any more.
 - `reason` is a word that the page turns into a sentence. `detail` is only for an administrator.
 
 ## Moving in from Audiobookshelf

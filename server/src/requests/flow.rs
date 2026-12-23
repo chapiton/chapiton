@@ -30,7 +30,7 @@ use crate::{
     metadata::Metadata,
     services::{
         Download, Link, PrivateToTorbox, Problem, Program, Removed, Said, Service,
-        State as Progress, Torrent, is_set,
+        State as Progress, Torrent, is_known, is_set,
         prowlarr::{self, Release},
         torbox,
     },
@@ -162,7 +162,7 @@ pub fn plan(t: &Transaction) -> Result<()> {
 pub fn go(t: &Transaction, id: i64, state: State) -> Result<()> {
     t.prepare_cached(
         "update request set state = ?2, reason = '', detail = 'null', word = '', failures = 0,
-             next_at = null, updated_at = ?3
+             next_at = null, updated_at = ?3, moved_at = ?3
          where id = ?1",
     )?
     .execute(params![id, state, now_ms()])?;
@@ -341,17 +341,20 @@ pub fn resume(t: &Transaction, id: i64) -> Result<()> {
         "update download set doubt_at = null, moved_at = ?2 where request_id = ?1 and state = 'active'",
         [id, now_ms()],
     )?;
-    let state: Option<String> = t
-        .prepare_cached(
-            "select state from download where request_id = ?1 and state <> 'leaving'
-             order by id desc limit 1",
-        )?
-        .query_row([id], |row| row.get(0))
-        .optional()?;
-    let next = match state.as_deref() {
-        Some("active") => State::Downloading,
-        Some("done") => State::Shelving,
-        _ => State::Searching,
+    let mut statement = t.prepare_cached(
+        "select state = 'done', program from download
+         where request_id = ?1 and state in ('active', 'done') order by id desc limit 1",
+    )?;
+    let mut rows = statement.query([id])?;
+    let next = match rows.next()? {
+        None => State::Searching,
+        // An administrator took this program away. Another one may take it.
+        Some(row) if !is_known(t, program(row, 1)?.service())? => {
+            abandon(t, id, false)?;
+            State::Searching
+        }
+        Some(row) if row.get(0)? => State::Shelving,
+        Some(_) => State::Downloading,
     };
     t.execute("update found_release set failures = 0 where request_id = ?1", [id])?;
     t.execute("update request set searches = 0, looked_at = 0 where id = ?1", [id])?;
@@ -1136,6 +1139,11 @@ fn settle(t: &Transaction, one: &Followed, answer: &Download, stalled: i64) -> R
     };
     let is_there = answer.state != Progress::Gone;
     let state = if answer.state == Progress::Done { "done" } else { "active" };
+    // For the request only more of the download counts: one that never has its
+    // turn, or whose program is never there, needs an administrator.
+    let has_more = answer.progress > one.progress;
+    t.prepare_cached("update request set moved_at = ?2 where id = ?1 and (?3 or moved_at > ?2)")?
+        .execute(params![request, now, has_more])?;
     t.prepare_cached(
         "update download set state = ?2, seen_at = ?3, moved_at = ?4, doubt_at = ?5,
              progress = case when ?6 then ?7 else progress end,
@@ -1169,12 +1177,19 @@ fn settle(t: &Transaction, one: &Followed, answer: &Download, stalled: i64) -> R
         give_up(t, request, one, "stalled")?;
         return Ok(false);
     }
-    let is_slow = answer.state == Progress::Stuck || now - moved_at >= SLOW_MS;
+    let reason = match answer.state {
+        Progress::Waiting => "queued",
+        Progress::Stuck => "slow",
+        _ if now - moved_at >= SLOW_MS => "slow",
+        _ => "",
+    };
+    // One that was stopped goes on.
     t.prepare_cached(
-        "update request set state = ?2, reason = ?3, detail = 'null', updated_at = ?4
+        "update request set state = ?2, reason = ?3, detail = 'null', updated_at = ?4,
+             moved_at = iif(state = ?2, moved_at, ?4)
          where id = ?1 and (state <> ?2 or reason <> ?3)",
     )?
-    .execute(params![request, State::Downloading, if is_slow { "slow" } else { "" }, now])?;
+    .execute(params![request, State::Downloading, reason, now])?;
     Ok(now - moved_at < DOUBT_MS)
 }
 
