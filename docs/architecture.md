@@ -346,7 +346,8 @@ into the library. `people.rs` and `admin.rs` are the addresses.
 - **A restore takes back every permission to send private torrents to TorBox** (`settings::take_permissions_back`): it
   may have been withdrawn since, and the owner can lose their account for ever. What TorBox has is only followed.
 - **A restore forgets no private torrent**: `copy::carry_over` writes what `torrent_site` learned since the backup in
-  the content that comes back. Only a damaged database loses it.
+  the content that comes back, also from a damaged database that can still be read. If nothing can be read, or not
+  which torrent a site had, a warning says it: on the terminal for `chapiton restore`, else in the log.
 - **A torrent file is fetched once for all the attempts** (`requests/torrents.rs`), because a tracker counts each fetch
   and the owner is the one who is punished. Nothing is fetched while none of the programs that may have it answers, nor
   if the release is private and only TorBox is left without the permission. TorBox does not say how many places are
@@ -370,15 +371,25 @@ into the library. `people.rs` and `admin.rs` are the addresses.
   it, and TorBox gets it only if an administrator allowed it for each private one (`sites.rs`, the one place that
   decides). Once private stays private. The hashes of a torrent that was read are written too, because another site may
   have a magnet of it under another key.
-- **A site is the one that Prowlarr lists today** with the same number or the same name: an administrator may rename it
-  or add it again, and their permission is for what they see. If two sites fit, both must be allowed. If none does,
-  TorBox does not get this torrent, and another release is taken: a doubt is private. Only a public site that is gone
-  is forgotten, by the next search.
+- **A site is its name**, and so is its rule: Prowlarr gives the numbers again when it is installed again, to other
+  sites. After a new name the administrator is asked once more. A "no" also counts for the names that are gone and had
+  the same number, but a "yes" counts for one name only. Of several old rules for one name, all must say yes. Accepted:
+  another site that gets the same name in Prowlarr cannot be told from the first one.
+- **The number is only a sign of doubt.** If nobody has the name of a public site now and a private one has its number,
+  it may be the same site, and what it had is private from then on. What a public site had is never deleted, because
+  Prowlarr may be empty for a day.
+- **A site that is gone still holds its private torrents back**, and the administrator has a way out. The detail of the
+  request has the names of the sites that say no, in `trackers`. No listener ever gets them. `GET /requests/trackers`
+  lists each name that is gone and has a private torrent or a rule, with `gone`, and with `same_number`: the site that
+  has its number now. `PUT /requests/trackers` with `{"name": ..., "rule": ...}` sets the rule of a name, gone or
+  not, and `"rule": null` goes back to the usual one, even if Prowlarr does not answer. Only a name that Chapiton never
+  saw gets its error then: it may be the new name of a site. The name is not in the address, because it may hold a
+  slash.
 - **Prowlarr is asked just before TorBox gets a torrent**: a site may be private since the search, and a magnet never
   tells it. The permissions and what other searches found meanwhile are read in the transaction that writes the
   download, after that answer. If Prowlarr does not answer, the request waits.
-- **A site that is gone from Prowlarr holds no book back**: its release is passed, and a new search follows at once. The
-  same torrent under another number of the site is another release.
+- **The release of a site that is gone holds no book back**: it is passed, and a new search follows at once. A site with
+  another name is gone too. The same torrent under another number or name of the site is another release.
 - **Accepted: one release may be in both programs** if the server dies between the answer of TorBox and the database,
   and the permission for TorBox goes at that moment: qBittorrent is asked next. The one in TorBox stays there
   until the owner of the account removes it.

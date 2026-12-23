@@ -1351,6 +1351,37 @@ async fn the_command_line_restores_a_server_that_lost_its_database() {
     refused(&good, "stop it first");
 }
 
+/// Which torrents are private is known for ever, unless nothing of it can be read.
+#[tokio::test]
+async fn a_damaged_database_still_tells_which_torrents_are_private() {
+    let server = library().await;
+    let good = folder(&server).join(back_up(&server).await);
+    let data = server.dir.path().join("another place");
+    let database = data.join("chapiton.db");
+    for (place, expected) in [(Some(18), 1), (None, 1), (Some(47), 0)] {
+        assert!(command(&data, &good).status.success());
+        let live = Db::connect(&database).unwrap();
+        live.execute("insert into torrent_site values ('0', 2, 'Quiet Pier', 1)", []).unwrap();
+        drop(live);
+        damage(&database, "bookmark");
+        if let Some(place) = place {
+            let mut bytes = fs::read(&database).unwrap();
+            bytes[place] = 9;
+            fs::write(&database, bytes).unwrap();
+        }
+        let output = command(&data, &good);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{said}");
+        let is_lost = said.contains("is only known as in the backup");
+        let live = Db::connect(&database).unwrap();
+        let count = "select count(*) from torrent_site";
+        assert_eq!(live.query_row(count, [], |row| row.get::<_, i64>(0)).unwrap(), expected);
+        assert_eq!(is_lost, expected == 0, "{said}");
+        drop(live);
+        fs::remove_file(&database).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn a_restore_by_the_command_line_that_fails_keeps_a_copy() {
     let server = library().await;

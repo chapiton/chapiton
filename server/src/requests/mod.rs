@@ -27,7 +27,7 @@ use std::{
 
 use axum::{
     Router,
-    routing::{delete, get, post, put},
+    routing::{delete, get, post},
 };
 use rusqlite::{
     ToSql,
@@ -172,11 +172,7 @@ pub fn admin_routes() -> Router<App> {
         .route("/requests/{id}/next", post(admin::next))
         .route("/requests/{id}/releases", get(admin::releases).post(admin::take))
         .route("/requests/settings", get(settings::show).put(settings::change))
-        .route("/requests/trackers", get(settings::trackers))
-        .route(
-            "/requests/trackers/{id}",
-            put(settings::change_tracker).delete(settings::forget_tracker),
-        )
+        .route("/requests/trackers", get(settings::trackers).put(settings::change_tracker))
         .route("/requests/files", get(admin::kept))
         .route("/requests/files/{id}", delete(admin::forget_kept))
 }

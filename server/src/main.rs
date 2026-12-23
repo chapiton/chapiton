@@ -170,6 +170,7 @@ fn reset_password(name: Option<String>) -> Outcome {
 /// For a server that lost its database, or that cannot start with it.
 fn restore(file: Option<OsString>) -> Outcome {
     let file = file.ok_or("usage: chapiton restore FILE")?;
+    tracing_subscriber::fmt().with_writer(std::io::stderr).with_ansi(false).init();
     let data_dir = Config::from_env()?.data_dir;
     let _lock = lock(&data_dir)?;
     let places = backup::restore_file(&data_dir.join(DATABASE), Path::new(&file))

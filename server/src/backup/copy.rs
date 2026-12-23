@@ -383,6 +383,7 @@ pub fn restore_file(database: &Path, file: &Path) -> Result<Vec<PathBuf>> {
     if !database.exists() {
         return put();
     }
+    carry_over_what_is_left(database, ready.path())?;
     let copy = match save(database, &backups, false, &Stop::default()) {
         Err(error) if is_broken(&error) || is_unusable(&error) => return put(),
         copy => backups.join(copy?.to_string()),
@@ -407,13 +408,25 @@ pub fn carry_over(before: &Connection, ready: &Path) -> Result<()> {
     Ok(t.commit()?)
 }
 
+/// A damaged database may not tell it. The restore goes on all the same.
+fn carry_over_what_is_left(database: &Path, ready: &Path) -> Result<()> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let before = Connection::open_with_flags(database, flags).map_err(Error::from);
+    match before.and_then(|before| carry_over(&before, ready)) {
+        Err(error) if is_broken(&error) || is_unusable(&error) => {
+            tracing::warn!(%error, "which torrents are private is only known as in the backup");
+            Ok(())
+        }
+        carried => carried,
+    }
+}
+
 fn replace(database: &Path, ready: &Path) -> Result<()> {
     db::protect(database)?;
     let mut live = Connection::open(database)?;
     // As in the server. By default the log is synced once the whole change is in
     // it: if that fails there is an error, and a change that comes back later.
     live.pragma_update(None, "synchronous", "normal")?;
-    carry_over(&live, ready)?;
     db::replace_content(&mut live, ready)
 }
 

@@ -5,7 +5,7 @@
 //! them says nothing for the others, even if only that one has it now. The account
 //! is still there after the request, so what is known does not end with it.
 
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, Row, Transaction, params};
 use serde_json::json;
 
 use super::settings;
@@ -17,7 +17,9 @@ use crate::{
     },
 };
 
-/// The number, the name and what is known of it are never those of two sites.
+/// The number, the name and what is known of it are never those of two sites. The name
+/// says which one it is: Prowlarr gives the number to another one if it is installed
+/// again.
 #[derive(Clone)]
 pub struct Site {
     pub id: i64,
@@ -31,35 +33,33 @@ impl Site {
         Self { id: release.indexer_id, name: release.indexer.clone(), private }
     }
 
-    /// What Prowlarr lists today for it. A person may give a site another name, or add
-    /// it again, and then it has another number. If two sites of today share one of
-    /// them each, nobody knows which one it is: it is both.
-    fn today<'a>(&self, listed: &'a [Indexer]) -> Vec<&'a Indexer> {
-        let is_same = |one: &&Indexer| one.id == self.id && one.name == self.name;
-        if let Some(one) = listed.iter().find(is_same) {
-            return vec![one];
-        }
-        listed.iter().filter(|one| one.id == self.id || one.name == self.name).collect()
+    /// From its number, its name and whether it is private. One damaged byte in a name
+    /// must not hide what is known, nor stop every search.
+    fn read(row: &Row) -> rusqlite::Result<Self> {
+        let name = String::from_utf8_lossy(row.get_ref(1)?.as_bytes()?).into_owned();
+        Ok(Self { id: row.get(0)?, name, private: row.get(2)? })
+    }
+
+    /// Whether it is private, or was. If nobody has its name in Prowlarr now, the one
+    /// with its number may be the same site: a doubt is private.
+    fn is_private(&self, listed: &[Indexer]) -> bool {
+        let is_there = listed.iter().any(|one| one.name == self.name);
+        let is_it = |one: &Indexer| {
+            if is_there { one.name == self.name } else { one.id == self.id }
+        };
+        self.private || listed.iter().any(|one| one.private && is_it(one))
     }
 }
 
-/// What a search found, by info hash, and all the sites of Prowlarr. A public site
-/// that is not there any more is forgotten: nobody can ask about it.
+/// What a search found, by info hash, and all the sites of Prowlarr. Those that are not
+/// there any more stay: they may come back.
 pub fn learn(t: &Transaction, found: &[(String, Site)], listed: &[Indexer]) -> Result<()> {
     let mut statement = t.prepare_cached(
-        "select distinct indexer_id, indexer from torrent_site where not private",
+        "select distinct indexer_id, indexer, private from torrent_site where not private",
     )?;
-    let public = statement
-        .query_map([], |row| Ok(Site { id: row.get(0)?, name: row.get(1)?, private: false }))?;
-    for site in public.collect::<rusqlite::Result<Vec<_>>>()? {
-        let today = site.today(listed);
-        let sql = if today.is_empty() {
-            "delete from torrent_site where not private and indexer_id = ?1 and indexer = ?2"
-        } else if today.iter().any(|one| one.private) {
-            "update torrent_site set private = 1 where indexer_id = ?1 and indexer = ?2"
-        } else {
-            continue;
-        };
+    let public = statement.query_map([], Site::read)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for site in public.iter().filter(|site| site.is_private(listed)) {
+        let sql = "update torrent_site set private = 1 where indexer_id = ?1 and indexer = ?2";
         t.execute(sql, params![site.id, site.name])?;
     }
     found.iter().try_for_each(|(hash, site)| add(t, hash, site))
@@ -76,51 +76,52 @@ pub fn add(t: &Transaction, hash: &str, site: &Site) -> Result<()> {
 }
 
 /// For a backup that takes the place of this content. It does not know what was
-/// learned since. This content may be damaged: a row that cannot be read is left out,
-/// because nothing else would ever repair the database.
+/// learned since. This content may be damaged, and nothing else would ever repair it.
 pub fn keep(before: &Connection, t: &Transaction) -> Result<()> {
     let mut statement =
-        before.prepare("select info_hash, indexer_id, indexer, private from torrent_site")?;
+        before.prepare("select indexer_id, indexer, private, info_hash from torrent_site")?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        if let Ok((hash, id, name, private)) = <(String, _, _, _)>::try_from(row) {
-            add(t, &hash, &Site { id, name, private })?;
+        match row.get::<_, String>(3) {
+            Ok(hash) => add(t, &hash, &Site::read(row)?)?,
+            Err(error) => tracing::warn!(%error, "nobody can read which torrent a site had"),
         }
     }
     Ok(())
 }
 
+/// Each name that a private site had, with one of its numbers.
+pub fn private(connection: &Connection) -> Result<Vec<Site>> {
+    let mut statement = connection.prepare_cached(
+        "select max(indexer_id), indexer, 1 from torrent_site where private group by indexer",
+    )?;
+    let sites = statement.query_map([], Site::read)?;
+    Ok(sites.collect::<rusqlite::Result<_>>()?)
+}
+
 /// The one place that decides whether TorBox may have a torrent that `here` gives. If
 /// a site that has it is private, or was, an administrator said so for each of these.
-/// `None` if it may not. A doubt is private: so is a site that nobody can ask about.
+/// Or else the names of those that are in the way.
 pub fn torbox(
     connection: &Connection,
     here: &Site,
     hashes: &[String],
     listed: &[Indexer],
-) -> Result<Option<PrivateToTorbox>> {
+) -> Result<std::result::Result<PrivateToTorbox, Vec<String>>> {
     let mut statement = connection.prepare_cached(
         "select indexer_id, indexer, private from torrent_site
          where info_hash in (select value from json_each(?1))",
     )?;
-    let known = statement.query_map([json!(hashes).to_string()], |row| {
-        Ok(Site { id: row.get(0)?, name: row.get(1)?, private: row.get(2)? })
-    })?;
-    let mut answer = PrivateToTorbox::Refused;
-    for site in known.chain([Ok(here.clone())]) {
-        let site = site?;
-        let today = site.today(listed);
-        if today.is_empty() {
-            return Ok(None);
-        }
-        if site.private || today.iter().any(|one| one.private) {
-            for one in today {
-                if !settings::is_private_allowed(connection, one.id, &one.name)? {
-                    return Ok(None);
-                }
-            }
-            answer = PrivateToTorbox::AllowedByAdministrator;
-        }
+    let known = statement.query_map([json!(hashes).to_string()], Site::read)?;
+    let mut sites = known.collect::<rusqlite::Result<Vec<_>>>()?;
+    sites.push(here.clone());
+    sites.retain(|site| site.is_private(listed));
+    let mut names: Vec<_> = sites.into_iter().map(|site| site.name).collect();
+    if names.is_empty() {
+        return Ok(Ok(PrivateToTorbox::Refused));
     }
-    Ok(Some(answer))
+    names.sort_unstable();
+    names.dedup();
+    settings::keep_those_that_refuse(connection, &mut names)?;
+    Ok(if names.is_empty() { Ok(PrivateToTorbox::AllowedByAdministrator) } else { Err(names) })
 }
