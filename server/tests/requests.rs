@@ -29,8 +29,8 @@ use chapiton::{
     metadata::{self, Metadata},
     requests::{
         self, ALL, BY_STATE, IN_LIBRARY, IN_REQUESTS, KEPT, MINE, Rules, SEARCH, SHELVE, Shelving,
-        WATCH, Wanted,
-        choose::{Ranked, Verdict},
+        TO_DO, WATCH, Wanted,
+        choose::{self, Ranked, Verdict},
         shelve::Shelved,
     },
     services::{Fixed, prowlarr::Release},
@@ -45,6 +45,8 @@ const SECRET: &str = "hush";
 const V1: &str = "/api/v1";
 const MINUTE: i64 = 60 * 1000;
 const HOUR: i64 = 60 * MINUTE;
+/// Of a release: 90 minutes with a good sound.
+const SIZE: i64 = 43_000_000;
 
 /// Of a private torrent, whatever its site says. Prowlarr gives it as a file.
 const INFO: &str = "6:lengthi5e4:name4:book12:piece lengthi16384e6:pieces0:7:privatei1e";
@@ -253,7 +255,7 @@ fn prowlarr(state: &mut Programs, path: &str, seen: &Seen) -> Response {
                     format!("http://{host}/1/download?apikey=hush-prowlarr&link=hush-b&file=S");
                 let is_file = known.hash == INFO_HASH;
                 json!({ "guid": format!("https://site.example/{}?passkey=hush", known.hash),
-                    "title": known.title, "size": 5000, "age": 12, "seeders": 4,
+                    "title": known.title, "size": SIZE, "age": 12, "seeders": 4,
                     "protocol": "torrent", "magnetUrl": (!is_file).then_some(magnet),
                     "downloadUrl": is_file.then_some(file) })
             };
@@ -549,6 +551,10 @@ impl World {
     }
 
     fn wake_up(&self) {
+        self.wake_up_with(rank);
+    }
+
+    fn wake_up_with(&self, rank: fn(&Wanted, Vec<Release>) -> Vec<Ranked>) {
         let look = Duration::from_millis(1);
         requests::set_rules(&self.server.app, Rules { rank, shelve, look });
         let kinds: &'static [&'static Kind] = &[&SEARCH, &WATCH, &SHELVE];
@@ -923,20 +929,49 @@ async fn an_empty_answer_is_not_believed_at_once() {
 }
 
 #[tokio::test]
+async fn only_the_right_book_is_taken_by_itself() {
+    // With the real choice.
+    let titles = [
+        ("Ada Fields - The Salt Road 2 - Low Tide [MP3 64kbps]", 'a'),
+        ("Ada Fields - The Salt Road [MP3 64kbps]", 'b'),
+        ("The Salt Road (movie) 1080p", 'c'),
+    ];
+    let releases = titles.map(|(title, letter)| known(title, letter)).to_vec();
+    let world = World::asleep(&["prowlarr", "qbittorrent"], releases).await;
+    world.wake_up_with(choose::rank);
+    let id = world.ask(SALT).await;
+    world.until_downloading('b').await;
+    let path = format!("/requests/{id}/releases");
+    let (_, found) = world.admin(Method::GET, &path, Value::Null).await;
+    let verdicts: Vec<_> = found["releases"].as_array().unwrap().iter().collect();
+    assert_eq!((&verdicts[0]["verdict"], &verdicts[0]["key"]), (&json!("good"), &json!(hash('b'))));
+    assert!(verdicts[1..].iter().all(|one| one["verdict"] != "good"), "{found}");
+    assert!(verdicts.iter().all(|one| one["reasons"].is_array()));
+}
+
+#[tokio::test]
 async fn a_doubt_waits_for_a_person() {
     let world = World::start(vec![known("Maybe one", 'a'), known("Bad one", 'b')]).await;
     let id = world.ask(SALT).await;
     world.until_reason("doubtful").await;
     assert_eq!(world.adds(), 0);
+    // It is looked for again by itself, and an administrator may be faster.
+    let first = world.first().await;
+    assert_eq!((&first["state"], first["next_at"].is_i64()), (&json!("searching"), true));
+    let to_do = async || {
+        let (_, all) = world.admin(Method::GET, "/requests/all?to_do=true", Value::Null).await;
+        all["items"].as_array().unwrap().len()
+    };
+    assert_eq!(to_do().await, 1);
     let path = format!("/requests/{id}/releases");
     let (_, found) = world.admin(Method::GET, &path, Value::Null).await;
     assert_eq!(
         found,
         json!({ "looked_at": found["looked_at"], "releases": [
-            { "key": hash('a'), "title": "Maybe one", "size": 5000, "indexer": "Harbour",
+            { "key": hash('a'), "title": "Maybe one", "size": SIZE, "indexer": "Harbour",
               "private": false, "seeders": 4, "verdict": "doubtful", "reasons": ["no_author"],
               "refused": null, "current": false },
-            { "key": hash('b'), "title": "Bad one", "size": 5000, "indexer": "Harbour",
+            { "key": hash('b'), "title": "Bad one", "size": SIZE, "indexer": "Harbour",
               "private": false, "seeders": 4, "verdict": "wrong", "reasons": ["other_title"],
               "refused": null, "current": false },
         ] })
@@ -947,6 +982,7 @@ async fn a_doubt_waits_for_a_person() {
     // Even a wrong one: the administrator knows better.
     world.post(&path, json!({ "key": hash('b') })).await;
     world.until_downloading('b').await;
+    assert_eq!(to_do().await, 0);
     let (_, found) = world.admin(Method::GET, &path, Value::Null).await;
     assert_eq!(found["releases"][1]["current"], true);
     // Then another one instead.
@@ -1784,11 +1820,18 @@ async fn a_long_list_comes_in_pages() {
              select id, title, '/x', 'unused', 0 from request",
         )
         .await;
+    world.change("update request set reason = 'doubtful'").await;
     let ids = |body: &Value| {
         let items = body["items"].as_array().unwrap();
         items.iter().map(|one| one["id"].as_i64().unwrap()).collect::<Vec<_>>()
     };
-    for path in ["/requests", "/requests/all", "/requests/all?state=refused", "/requests/files"] {
+    for path in [
+        "/requests",
+        "/requests/all",
+        "/requests/all?state=refused",
+        "/requests/all?to_do=true",
+        "/requests/files",
+    ] {
         let (mut seen, mut after) = (Vec::new(), String::new());
         loop {
             let sign = if path.contains('?') { '&' } else { '?' };
@@ -1814,6 +1857,7 @@ async fn every_list_reads_an_index() {
         (MINE, 4, "request_person_by_date"),
         (ALL, 3, "request_by_date"),
         (BY_STATE, 4, "request_by_state"),
+        (TO_DO, 3, "request_to_do"),
         (KEPT, 2, "INTEGER PRIMARY KEY"),
         (IN_LIBRARY, 3, "item_by_match"),
         (IN_REQUESTS, 3, "request_by_match"),

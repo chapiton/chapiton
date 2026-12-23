@@ -48,6 +48,9 @@ create table request (
 
 create index request_by_state on request (state, updated_at, id);
 create index request_by_date on request (created_at, id);
+-- Those that wait for an administrator, in the words of the query that uses it.
+create index request_to_do on request (updated_at, id)
+    where state in ('asked', 'stopped') or reason = 'doubtful';
 create index request_by_match on request (match_key);
 create index request_of_item on request (item_id) where item_id is not null;
 

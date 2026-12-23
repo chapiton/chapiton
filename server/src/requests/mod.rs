@@ -34,7 +34,7 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-pub use admin::{ALL, BY_STATE, KEPT};
+pub use admin::{ALL, BY_STATE, KEPT, TO_DO};
 pub use editions::{IN_LIBRARY, IN_REQUESTS};
 pub use flow::{SEARCH, SHELVE, WATCH, plan};
 pub use people::MINE;

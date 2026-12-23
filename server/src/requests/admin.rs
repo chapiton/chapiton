@@ -36,6 +36,12 @@ pub const BY_STATE: &str = list_sql!(
     "where state = ?4 and (updated_at, id) < (?1, ?2) order by updated_at desc, id desc limit ?3"
 );
 
+/// Those that wait for an administrator. A doubt is looked for again by itself.
+pub const TO_DO: &str = list_sql!(
+    "where (state in ('asked', 'stopped') or reason = 'doubtful')
+         and (updated_at, id) < (?1, ?2) order by updated_at desc, id desc limit ?3"
+);
+
 pub const KEPT: &str = "select id, title, folder, reason, created_at from kept_files
      where id < ?1 order by id desc limit ?2";
 
@@ -109,6 +115,9 @@ fn read_full(connection: &Connection, row: &Row) -> rusqlite::Result<Full> {
 #[derive(Deserialize)]
 pub struct Wish {
     state: Option<State>,
+    /// Those that wait for an administrator, whatever their state.
+    #[serde(default)]
+    to_do: bool,
     after: Option<String>,
     limit: Option<u32>,
 }
@@ -130,14 +139,17 @@ fn page(connection: &Connection, wish: &Wish) -> Result<Page<Full>> {
     };
     let limit = page_size(wish.limit);
     let count = limit as i64 + 1;
-    let mut statement =
-        connection.prepare_cached(if wish.state.is_some() { BY_STATE } else { ALL })?;
-    let rows = match wish.state {
+    // With the column of the date that each list follows.
+    let (sql, state, column) = match (wish.to_do, wish.state) {
+        (true, _) => (TO_DO, None, 12),
+        (false, Some(state)) => (BY_STATE, Some(state), 12),
+        (false, None) => (ALL, None, 11),
+    };
+    let mut statement = connection.prepare_cached(sql)?;
+    let rows = match state {
         Some(state) => statement.query(params![date, id, count, state])?,
         None => statement.query([date, id, count])?,
     };
-    // Where each list has its date.
-    let column = if wish.state.is_some() { 12 } else { 11 };
     let cursor =
         |row: &Row| Ok(format!("{}:{}", row.get::<_, i64>(0)?, row.get::<_, i64>(column)?));
     Page::read(rows, limit, |row| read_full(connection, row), cursor)

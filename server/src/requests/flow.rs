@@ -1367,6 +1367,7 @@ mod tests {
             size: 5000,
             indexer: String::new(),
             indexer_id: 1,
+            site_language: String::new(),
             private,
             freeleech: false,
             seeders: Some(seeders),
