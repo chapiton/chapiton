@@ -1578,6 +1578,71 @@ async fn a_permission_that_is_withdrawn_meanwhile_is_not_used() {
     assert_eq!(world.adds(), 0);
 }
 
+/// The site may have become private since the search, and its magnets never say it.
+#[tokio::test]
+async fn a_site_that_is_not_public_any_more_sends_nothing_to_torbox() {
+    let private = json!({ "service": "torbox", "problem": "private_torrent" });
+    let away = json!({ "service": "prowlarr", "problem": "failed" });
+    let gone = json!({ "tracker": "Harbour", "problem": "gone" });
+    for (case, reason, detail, tries) in [
+        ("private", "service", &private, 1),
+        // Another Prowlarr gives this number to another site.
+        ("another", "service", &private, 1),
+        ("away", "service", &away, 3),
+        ("gone", "tracker", &gone, 3),
+    ] {
+        let world = World::with(&["prowlarr", "torbox"], vec![known("Good one", 'a')]).await;
+        world.programs(|programs| programs.down.push("torbox"));
+        world.ask(SALT).await;
+        world.until("(select failures = 1 from request)").await;
+        world.programs(|programs| {
+            programs.down.clear();
+            match case {
+                "private" => programs.is_private_now = true,
+                "another" => programs.sites[0].1 = "Other Pier",
+                "away" => programs.down.push("prowlarr"),
+                _ => programs.sites.clear(),
+            }
+        });
+        for _ in 0..tries {
+            world.next_job().await;
+            world.live(1).await;
+            let first = world.first().await;
+            assert_eq!((&first["reason"], &first["detail"]), (&json!(reason), detail), "{case}");
+            assert_eq!(world.adds(), 0, "{case}");
+        }
+        world.programs(|programs| {
+            programs.down.clear();
+            if case == "gone" {
+                programs.sites = vec![(1, "Harbour")];
+            }
+        });
+        world.next_job().await;
+        if case == "private" {
+            // The search knows it by now.
+            world.live(12 * HOUR).await;
+            assert_eq!(world.adds(), 0);
+        } else {
+            world.until_state("downloading").await;
+            assert_eq!(world.adds(), 1, "{case}");
+        }
+        world.no_secret_came_out().await;
+    }
+
+    // Another program may have it at once.
+    let world = World::with(&ALL_PROGRAMS, vec![known("Good one", 'a')]).await;
+    world.programs(|programs| programs.held = "/api/v1/search");
+    world.ask(SALT).await;
+    world.until_programs(|programs| programs.is_waiting).await;
+    world.programs(|programs| {
+        programs.is_private_now = true;
+        programs.held = "";
+    });
+    world.until_state("downloading").await;
+    let done = world.programs(|programs| programs.done.clone());
+    assert_eq!(done, [format!("qbittorrent add {}", hash('a'))]);
+}
+
 // ------------------------------------------------------ Limits of a site
 
 /// Ten books, each with a release of its own that only the first site has.

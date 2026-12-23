@@ -556,12 +556,22 @@ async fn search(app: &App, task: &Task) -> Result<()> {
 
 /// The search goes on later, when this program works again.
 async fn not_now(app: &App, request: &Request, service: Service, problem: Problem) -> Result<()> {
+    let detail = json!({ "service": service, "problem": problem });
+    try_later(app, request, "service", detail).await
+}
+
+async fn try_later(
+    app: &App,
+    request: &Request,
+    reason: &'static str,
+    detail: Value,
+) -> Result<()> {
     let request = request.clone();
     app.db
         .write(move |t| {
             // An administrator may have refused it meanwhile.
             if is_searching(t, request.id)? {
-                service_trouble(t, &request, &SEARCH, service, problem)?;
+                trouble(t, &request, &SEARCH, reason, &detail)?;
             }
             Ok(())
         })
@@ -904,11 +914,17 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
     if set.is_empty() {
         return not_set(&rule);
     }
-    let is_private = torrent.is_private() || found.private;
+    let mut is_private = torrent.is_private() || found.private;
     let programs = allowed(&found, &rule, set, is_private);
     let Some(last) = programs.last().copied() else { return Ok(PRIVATE) };
     let mut refusal = None;
     for program in programs {
+        if program == Program::Torbox && !is_private {
+            match is_private_now(app, request, &found).await? {
+                Some(now) => is_private = now,
+                None => return Ok(Step::Ended),
+            }
+        }
         // The one before may have taken a minute to say no.
         let private = private_to_torbox(&programs_of(app, &found).await?.0);
         if program == Program::Torbox && is_private && private == PrivateToTorbox::Refused {
@@ -931,6 +947,26 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
         Some((service, problem)) => blame(app, request, &found, service, problem).await,
         None => Ok(PRIVATE),
     }
+}
+
+/// The site of a public release may have become private since the search, and
+/// nothing in a magnet tells it. `None` if nobody knows it now: the request waits.
+async fn is_private_now(app: &App, request: &Request, found: &Found) -> Result<Option<bool>> {
+    let sites = match prowlarr::indexers(app).await {
+        Ok(sites) => sites,
+        Err(Error::Outside(service, problem)) => {
+            not_now(app, request, service, problem).await?;
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let Some(site) = sites.iter().find(|site| site.id == found.indexer_id) else {
+        let detail = json!({ "tracker": found.indexer, "problem": Problem::Gone });
+        try_later(app, request, "tracker", detail).await?;
+        return Ok(None);
+    };
+    // With another name it may be another site.
+    Ok(Some(site.private || site.name != found.indexer))
 }
 
 /// The torrent of a release, or why this is over for now. A file is fetched once,
