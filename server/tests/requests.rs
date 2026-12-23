@@ -1499,6 +1499,26 @@ async fn what_its_program_never_removes_is_for_an_administrator() {
     }
 }
 
+/// Nobody can ask it any more, and the torrent goes on there.
+#[tokio::test]
+async fn what_stays_in_a_program_that_was_taken_away_is_told() {
+    for (program, folder) in
+        [("qbittorrent", format!("/downloads/chapiton/{}", hash('a'))), ("torbox", String::new())]
+    {
+        let world = World::with(&["prowlarr", program], vec![known("Good one", 'a')]).await;
+        let id = world.ask(SALT).await;
+        world.until_downloading('a').await;
+        world.until(&format!("(select folder = '{folder}' from download)")).await;
+        world.admin(Method::DELETE, &format!("/services/{program}"), Value::Null).await;
+        world.post(&format!("/requests/{id}/refuse"), json!({})).await;
+        world.until("not exists (select 1 from download)").await;
+        let (_, kept) = world.admin(Method::GET, "/requests/files", Value::Null).await;
+        let kept = &kept["items"][0];
+        assert_eq!((&kept["title"], &kept["folder"]), (&json!("Good one"), &json!(folder)));
+        assert_eq!(kept["reason"], "not_removed");
+    }
+}
+
 #[tokio::test]
 async fn a_doubt_about_one_release_says_nothing_about_the_next_one() {
     let releases = vec![strange("Good 1", 'a'), strange("Good 2", 'b'), strange("Maybe 3", 'c')];

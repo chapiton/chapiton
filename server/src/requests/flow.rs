@@ -1304,7 +1304,9 @@ async fn leave(app: &App, one: Followed) -> Result<()> {
             _ => return stays_there(app, one, fetched.unwrap_or(there)).await,
         },
         // An administrator took the program away: nobody can ask it any more.
-        Err(Error::Outside(_, Problem::NotSet)) => return forget(app, one, fetched).await,
+        Err(Error::Outside(_, Problem::NotSet)) => {
+            return forget(app, one, fetched.or(Some(there))).await;
+        }
         Err(Error::Outside(..)) => return Ok(()),
         Err(error) => return Err(error),
     };

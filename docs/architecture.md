@@ -291,8 +291,9 @@ into the library. `people.rs` and `admin.rs` are the addresses.
   `kept_files` tells the administrator where it is. Only an administrator has it removed, by naming the release that
   they saw. A page that stayed open cannot speak about the one that came after.
 - **What its program does not remove is told after a day** (`flow::stays_there`): TorBox may say nothing about one
-  download for ever. It gets a line in `kept_files` too, and is not asked about any more. While a program does not answer
-  at all, nothing is said: what nobody wants is removed when it is back.
+  download for ever. It gets a line in `kept_files` too, and is not asked about any more. So does what stays in a program
+  that was taken out of the settings. While a program does not answer at all, nothing is said: what nobody wants is
+  removed when it is back.
 - **A restore removes nothing.** What was leaving in the backup may have been asked for again since, and only the
   content that was replaced knew it. So `prepare` marks it (`flow::keep_what_was_leaving`): it stays in its program,
   whole or not, and in `kept_files`. The rest goes on from the backup. At worst a book is fetched twice.
