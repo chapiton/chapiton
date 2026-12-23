@@ -13,9 +13,10 @@ library, and that a small home machine does not notice.
   went from 57 ms to 0.6 ms on 10,000 books. No change of language gave as much.
 - **SQLite keeps little.** The system has the pages of the file in memory anyway, and gives that memory back when others
   need it. Each connection keeps 256 KiB, and a reader is opened only when the others work.
-- `bench/` runs the release binary on 10,000 books: the first scan of the folders, a new start with the scan and the
-  backup of the day, the rest after them, then 16 clients. Each has its line, because a job counts in the budget too. CI
-  refuses a change that goes over the budget. To raise the limit, say why in the commit.
+- `bench/` runs the release binary on 10,000 books: the first scan of the folders and the rest after it, a new start
+  with the scan and the backup of the day and the rest after them, then 16 clients that read the list, search and open
+  books. Each has its line, because a job counts in the budget too. CI refuses a change that goes over the budget. To
+  raise the limit, say why in the commit.
 - On a Mac the bench shows more than on Linux. The certificates and the watch of the folders load frameworks of the
   system, about 5 MiB, and its allocator keeps most of what a job gave back.
 
@@ -120,11 +121,11 @@ library, and that a small home machine does not notice.
 - The scan never enters the data folder of the server, and a library cannot be in it.
 - **A tag may say anything.** What one file may take has a limit before it is read: bytes, number of chapters, points of
   a picture. A few hundred kB can ask for gigabytes.
-- **One picture takes 24 MiB at most, one picture at a time.** What the decoder will keep is counted before it starts, and
-  a test measures the worst files. This is above the budget on purpose: everybody sees a missing cover every day, and
-  nobody sees a peak of one second during a scan. Above the limit the page gets the picture as it is, or nothing if it
-  is inside a sound file. The tags of an Ogg file are read in one piece, so a cover that is too large there still takes
-  up to 28 MiB while the other tags are read.
+- **One picture takes 24 MiB at most, one picture at a time.** What the decoder will keep is counted before it starts,
+  and a test measures the worst files. This is above the budget on purpose: everybody sees a missing cover every day,
+  and nobody sees a peak of one second during a scan. Above the limit the page gets the picture as it is, or nothing if
+  it is inside a sound file. The tags of an Ogg file are read in one piece, so a cover that is too large there still
+  takes up to 28 MiB while the other tags are read.
 - The watcher only makes the page right sooner. Network shares say nothing, so every library is scanned every six hours.
   It adds jobs and writes nothing else.
 - **A start and a restore scan everything at once.** The disk went on without the database, and the backups have no
