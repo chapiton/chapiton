@@ -823,7 +823,10 @@ impl World {
     /// Somebody else has a download, which is looked at.
     async fn a_look(&self) {
         let (kind, ends) = (WATCH.name, "state in ('queued', 'running')");
-        let look = format!("insert into job (kind, run_at, created_at) values ('{kind}', 0, 0)");
+        let look = format!(
+            "insert into job (kind, run_at, created_at) values ('{kind}', 0, 0)
+             on conflict do update set run_at = 0"
+        );
         self.change(&look).await;
         let is_over = format!("not exists (select 1 from job where kind = '{kind}' and {ends})");
         self.until(&is_over).await;
