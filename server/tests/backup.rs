@@ -29,7 +29,7 @@ use chapiton::{
     metadata::{self, Metadata, Volume},
 };
 use common::{Answer, LISTENER, NUMBERED, Server, one_of_each};
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use rusqlite::{Connection, types::FromSql, types::Value as Cell};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -217,6 +217,88 @@ async fn a_client_that_sends_slowly_does_not_hold_a_restore() {
     }
 }
 
+/// A backup holds the hashes of the passwords, and one that comes back brings its accounts.
+#[tokio::test]
+async fn a_backup_only_moves_with_a_recent_proof() {
+    static UPLOAD: Notify = Notify::const_new();
+    let server = library().await;
+    let name = back_up(&server).await;
+    let uri = format!("/api/v1/backups/{name}");
+    change(&server, "delete from item where id = 1; update session set proved_at = 0").await;
+    let before = content_of(&server).await;
+    let refused = json!({ "error": "prove first that it is you", "reason": "proof" });
+    let expected = (StatusCode::FORBIDDEN, refused);
+
+    assert_eq!(admin(&server, Method::GET, &uri).await, expected);
+    assert_eq!(admin(&server, Method::HEAD, &uri).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(restore(&server, &name).await, expected);
+    let upload = put(&server, BROUGHT, endless(&UPLOAD));
+    let answer = tokio::time::timeout(Duration::from_secs(5), upload).await;
+    assert_eq!(answer.expect("the file is received first"), expected);
+    assert!(UPLOAD.notified().now_or_never().is_none());
+    assert_eq!((files(&server), content_of(&server).await), (vec![name.clone()], before));
+    assert_eq!(server.get("/api/v1/me").await.0, StatusCode::OK);
+
+    // The rest shows and brings nothing.
+    let (status, list) = admin(&server, Method::GET, "/api/v1/backups").await;
+    assert_eq!((status, &list["backups"][0]["name"]), (StatusCode::OK, &json!(name)));
+    let new = back_up(&server).await;
+    let gone = admin(&server, Method::DELETE, &format!("/api/v1/backups/{new}")).await;
+    assert_eq!(gone.0, StatusCode::NO_CONTENT);
+
+    change(&server, "update session set proved_at = unixepoch() * 1000 where user_id = 1").await;
+    let file = fs::read(folder(&server).join(&name)).unwrap();
+    assert_eq!(put(&server, BROUGHT, file).await.0, StatusCode::CREATED);
+    assert_eq!(admin(&server, Method::GET, &uri).await.0, StatusCode::OK);
+    assert_eq!(restore(&server, BROUGHT).await.0, StatusCode::OK);
+}
+
+/// It may wait for a long time behind another one, which brought other accounts.
+#[tokio::test]
+async fn a_restore_that_waited_looks_again_at_who_asked() {
+    static SIGNS: [Notify; 3] = [const { Notify::const_new() }; 3];
+    static KIND: Kind = Kind {
+        name: "slow",
+        heavy: true,
+        timeout: Duration::from_secs(60),
+        attempts: 3,
+        run: |_, task| {
+            Box::pin(async move {
+                let [runs, stops, goes_on] = &SIGNS;
+                runs.notify_one();
+                while task.stop.check().is_ok() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                stops.notify_one();
+                goes_on.notified().await;
+                task.stop.check()
+            })
+        },
+    };
+    let [runs, stops, goes_on] = &SIGNS;
+    let server = library().await;
+    let name = back_up(&server).await;
+    jobs::start_with(&server.app, Rules { kinds: vec![&KIND].leak(), ..Rules::default() });
+    jobs::add(&server.app, &KIND, String::new(), Value::Null).await.unwrap();
+    runs.notified().await;
+    let second = async {
+        // The first one is alone now, until this job ends.
+        stops.notified().await;
+        let come_in = async {
+            // The copy of the first one, then what the second one makes once it is let in.
+            while files(&server).iter().filter(|name| name.ends_with(".part")).count() < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            goes_on.notify_one();
+        };
+        tokio::join!(restore(&server, &name), come_in).0
+    };
+    let (first, second) = tokio::join!(restore(&server, &name), second);
+    assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+    assert_eq!(second, (StatusCode::FORBIDDEN, json!({ "error": "not allowed" })));
+    assert_eq!(files(&server), [name.as_str(), first.1["saved_as"].as_str().unwrap()]);
+}
+
 /// SQLite runs the text of a row of its schema, whatever the row says it is.
 #[tokio::test]
 async fn nothing_that_runs_comes_in_with_a_backup() {
@@ -262,7 +344,7 @@ async fn nothing_that_runs_comes_in_with_a_backup() {
         let (found, answer) = restore(&server, BROUGHT).await;
         assert_eq!(found.is_success(), status.is_success(), "{sql}: {answer}");
         assert_eq!(one::<i64>(&server, extra).await, 0, "{sql}");
-        change(&server, "insert into session values (9, x'00', 2, '', 0, 0, 0)").await;
+        change(&server, "insert into session values (9, x'00', 2, '', 0, 0, 0, 0)").await;
         assert_eq!(content_of(&server).await, before, "{sql}");
     }
 }
@@ -337,7 +419,7 @@ async fn a_copy_is_whole_while_the_server_writes_and_has_no_device() {
         &server,
         "insert into setting values ('written', '1');
          with recursive n (i) as (select 1 union all select i + 1 from n where i < 500)
-         insert into session select 10 + i, randomblob(32), 2, 'tablette du salon ' || i, 0, 0, 9e15
+         insert into session select 10 + i, randomblob(32), 2, 'tablette du salon ' || i, 0, 0, 9e15, 0
              from n;",
     )
     .await;
@@ -1088,12 +1170,13 @@ async fn nothing_crosses_a_restore() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
-    // The second one waits for the first, or comes too late to be signed in.
+    // The second one comes too late, before or after it waited for the first: nobody is signed in.
     let (first, second) = tokio::join!(restore(&server, &name), restore(&server, &name));
     OLD.store(true, SeqCst);
-    for status in [first.0, second.0] {
-        assert!([StatusCode::OK, StatusCode::UNAUTHORIZED].contains(&status), "{status}");
-    }
+    let mut statuses = [first.0, second.0];
+    statuses.sort();
+    let late = [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN].contains(&statuses[1]);
+    assert!(statuses[0] == StatusCode::OK && late, "{statuses:?}");
     for task in traffic {
         task.await.unwrap();
     }

@@ -252,7 +252,9 @@ name = "chapiton"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "aws-lc-rs",
  "axum",
+ "base64",
  "futures-util",
  "getrandom 0.4.4",
  "http-body-util",

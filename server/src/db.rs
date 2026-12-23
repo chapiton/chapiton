@@ -33,6 +33,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0007_requests.sql"),
     include_str!("../migrations/0008_stuck_downloads.sql"),
     include_str!("../migrations/0009_trackers.sql"),
+    include_str!("../migrations/0010_passkeys.sql"),
 ];
 /// Of the tables, as this version of the server expects them.
 pub const VERSION: u32 = MIGRATIONS.len() as u32;
@@ -314,6 +315,7 @@ mod tests {
         "046b7fb1ae6726aac134d2cd0258e23a2bf36c7ca093a251a98253b548f901de",
         "6fa447f32ed8471d69d70ea9839daa8db01be77de18a8b47af2a453106d53257",
         "da6be113596e6c5359b2d28d64000d0388339bddb477a201ae8629975f45883d",
+        "b65a02195a4cae1c1c1e7400eaadf78dcaf2cf6a8c2d8aedb51d920fc8c491db",
     ];
 
     /// Somebody has a database made with it, and it never runs there again.

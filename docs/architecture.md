@@ -40,6 +40,41 @@ library, and that a small home machine does not notice.
 - The first administrator proves that they can read the log of the server, where the setup code is.
 - The page gets a cookie that no script can read. The apps get a token. The database only has its hash.
 - Hashing a password takes 7 MiB, so one at a time.
+- An account has a password, passkeys, or both. Without a password its hash is an empty text: no password is right, and
+  the answer takes as long as any other. The last way in cannot be removed.
+- **The whole origin of a passkey is kept, with its port**, and a sign-in must come from exactly there. Another program
+  on another port of the same machine has the same relying party, and could ask for our keys. So a key made at one
+  address of the server does not work at another one.
+- **A challenge is signed, not stored.** Nobody can fill the memory or push out the challenge of somebody else by asking
+  for many. Only the used ones are remembered, until they end, and 32 of one account at most, because the places are
+  shared. A challenge names the session it was given to, or none, and the browser says whether it made a key or used
+  one: so what was given for one use works for no other.
+- A challenge is used up as the last step of the write. What fails before that leaves it, and the page can send the same
+  key again with another name.
+- **What opens an account for good needs a proof less than ten minutes old on this device** (`recent_proof`): a new
+  passkey, a first password, a password or an invitation for the account of somebody else, a new administrator, the
+  account of one that is opened again. Whoever finds an open page cannot make a way in for themselves.
+- **What opens the server is allowed once more in the transaction** (`still_admin`). A client sends the end of its
+  request when it wants, so an administrator whose account was just closed could open it again.
+- **Administrators are made in one place** (`create_user_for`), which asks for the rights and for the proof by itself.
+  An address that is written later cannot forget them. Only the first one is made without a proof.
+- **The file of a backup is worth as much as the server.** It holds the hashes of the passwords and the keys of the
+  services, and one that comes back brings its accounts. So a download, a file that is sent and a restore need the
+  same proof, and so does an import. It is asked before the body is read (`Proven`).
+- A restore may wait behind another one, so it looks again at who asked once it is alone.
+- **One device has one session.** Whoever comes in where somebody is signed in ends that session, in the same
+  transaction. The new cookie takes the place of the old one, and nobody could end that session from there any more.
+- A key that could never sign in is refused when it is made. Later is too late: the person already relies on it. One
+  kind is accepted: a key of Ed25519 that has the right form and is no good point of the curve. The library does not say
+  so before a signature. Only a broken authenticator makes one, and it never signs in, or opens only its own account.
+- Only objects with their names are read from a passkey. The library would also take a list of the values.
+- **A new way in leaves nothing of the old ones** (`close`): neither the devices, the passkeys, the password, nor the
+  invitations that the account made. This is so for an invitation to an account, a password from an administrator and
+  `chapiton reset-password`. Nobody can tell whether the way in was lost or taken. Somebody who changes their own
+  password keeps their passkeys, which they see in their list.
+- **An invitation works once.** Only the hash of its code is kept. It ends for good with the rights or the password of
+  the administrator who made it. One for an account ends when this account is closed, gets another password or becomes
+  an administrator. A trigger of the database does it, so no code that changes an account can forget it.
 
 ## Positions
 
@@ -183,7 +218,7 @@ library, and that a small home machine does not notice.
 ## Backups
 
 - One copy each day in `backups/`, made with `vacuum into` while the server works, checked before an older one is
-  deleted. It has no session. The pictures are not in it.
+  deleted. It has no session and no invitation: one that was used since would work again. The pictures are not in it.
 - The daily copy that was just made always stays. The ones with a later date go first: they were made while the clock
   was ahead.
 - A server without an administrator may have lost its database. It makes no copy, and when it starts the daily ones that

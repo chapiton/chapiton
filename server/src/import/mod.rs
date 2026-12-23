@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
-    accounts::{self, Role},
+    accounts::{self, Proven, Role},
     app::{App, now_ms},
     jobs::{self, Kind, Task},
     settings, text,
@@ -228,6 +228,7 @@ struct Imported {
 /// Creates the new accounts and queues the import. All of it, or nothing.
 async fn start(
     State(app): State<App>,
+    Proven(admin): Proven,
     Json(form): Json<Start>,
 ) -> Result<(StatusCode, Json<Option<Last>>)> {
     let source = form.server.source(&app)?;
@@ -274,6 +275,8 @@ async fn start(
     let waiting = app.clone();
     app.db
         .write(move |t| {
+            accounts::still_admin(t, admin.session)?;
+            accounts::recent_proof(t, admin.session)?;
             let unfinished: bool = t.query_row(
                 "select exists (select 1 from job
                      where state in ('queued', 'running') and kind = ?1)",
@@ -285,7 +288,7 @@ async fn start(
             }
             let mut people = Vec::with_capacity(goals.len());
             for (id, goal) in goals {
-                people.push((id, account_of(t, goal)?));
+                people.push((id, account_of(t, admin.session, goal)?));
             }
             let payload = serde_json::to_value(people)?;
             jobs::enqueue(t, &KIND, "", &payload, Duration::ZERO)?;
@@ -304,9 +307,11 @@ async fn start(
     Ok((StatusCode::CREATED, last(State(app)).await?))
 }
 
-fn account_of(t: &rusqlite::Transaction, goal: Goal) -> Result<i64> {
+fn account_of(t: &rusqlite::Transaction, asker: i64, goal: Goal) -> Result<i64> {
     match goal {
-        Goal::New { name, hash, role } => accounts::create_user(t, &name, &hash, role),
+        Goal::New { name, hash, role } => {
+            accounts::create_user_for(t, Some(asker), &name, &hash, role)
+        }
         Goal::Account(id) => {
             let sql = "select id from user where id = ?1";
             let known = t.query_row(sql, [id], |row| row.get(0)).optional()?;

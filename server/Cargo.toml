@@ -9,7 +9,10 @@ publish.workspace = true
 
 [dependencies]
 argon2 = "0.6"
+# The signatures of the passkeys. The HTTP client brings it anyway.
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+base64 = "0.23"
 futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4"
 # With its default feature, or the rows of a picture wait in a queue without end.
