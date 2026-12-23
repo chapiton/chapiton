@@ -592,6 +592,24 @@ async fn another_book_in_the_same_folder_is_a_new_one() {
         (wav(9 * HOUR, &[phare, first]), wav(9 * HOUR, &[phare, second]), false),
         // Only its folder gave it a name.
         (wav(9 * HOUR, &[]), wav(7 * HOUR, &[mer]), false),
+        // The words of a title are also in others.
+        (
+            wav(20 * HOUR, &[("TALB", "Dune")]),
+            wav(9 * HOUR, &[("TALB", "Le Messie de Dune")]),
+            true,
+        ),
+        (wav(9 * HOUR, &[("TALB", "Les Étés 2 - Le Phare")]), wav(7 * HOUR, &[phare]), false),
+        // The names of its people and of its series are not titles.
+        (
+            wav(9 * HOUR, &[("TALB", "Anne Durand - Le Phare"), ("TPE1", "Anne Durand")]),
+            wav(7 * HOUR, &[("TALB", "Le Phare - Anne Durand")]),
+            false,
+        ),
+        (
+            wav(9 * HOUR, &[("TALB", "Les Étés"), ("TXXX", "SERIES\0Les Étés")]),
+            wav(7 * HOUR, &[("TALB", "Les Étés : Le Phare")]),
+            true,
+        ),
     ];
     for (index, (before, ..)) in cases.iter().enumerate() {
         home.add(&format!("{index}/Lecture/a.wav"), before);
@@ -607,13 +625,14 @@ async fn another_book_in_the_same_folder_is_a_new_one() {
         home.add(&format!("{index}/Lecture/b.wav"), after);
     }
     let outcome = home.scan().await;
-    assert_eq!(counts(&outcome), [9, 3, 6, 3, 0], "{outcome}");
-    for (index, (path, id)) in books.iter().enumerate() {
-        assert_eq!(home.id(path).await != *id, cases[index].2, "{path}");
+    for (path, id) in &books {
+        let is_another = cases[path.split('/').next().unwrap().parse::<usize>().unwrap()].2;
+        assert_eq!(home.id(path).await != *id, is_another, "{path}");
         // Nobody loses a position, whichever book it is.
-        assert_eq!(home.book(*id).await["missing_at"].is_i64(), cases[index].2, "{path}");
+        assert_eq!(home.book(*id).await["missing_at"].is_i64(), is_another, "{path}");
     }
-    assert_eq!(home.positions().await.len(), 9);
+    assert_eq!(counts(&outcome), [13, 5, 8, 5, 0], "{outcome}");
+    assert_eq!(home.positions().await.len(), 13);
 
     // It comes back somewhere else, and is the book that people know.
     fs::create_dir(home.root.join("Le Phare")).unwrap();
@@ -1304,6 +1323,73 @@ async fn a_refused_file_gives_its_name_and_its_chapters_later() {
     home.scan_now().await;
     let book = home.book(id).await;
     assert_eq!((&book["title"], &book["chapters"]), (&own["title"], &own["chapters"]));
+}
+
+#[tokio::test]
+async fn a_cover_inside_a_refused_file_stays() {
+    let home = Home::new().await;
+    let cover = |title: &str, color: u16| {
+        let picture = [&b"\0image/jpeg\0\x03\0"[..], &picture(color, 40)].concat();
+        let tags = [frame("TIT2", format!("\x03{title}").as_bytes()), frame("APIC", &picture)];
+        with_tag(&tags.concat())
+    };
+    home.add("x/1.mp3", mp3(&[("TALB", "Le Phare"), ("TIT2", "Un")]));
+    home.add("x/2.mp3", cover("Deux", 40));
+    // So that no file is opened for its chapters.
+    let chapters = json!({ "chapters": [{ "start": 0, "title": "Un" }] });
+    home.add("x/metadata.json", chapters.to_string());
+    home.scan().await;
+    let id = home.id("x").await;
+    let before = home.book(id).await["cover"].clone();
+    assert_ne!(before, 0);
+
+    // Its date changes, and the share does not let it be read at first.
+    let file = home.root.join("x/2.mp3");
+    set_date(&file, date(&file) + Duration::from_secs(5));
+    if !refuse(&file) {
+        return;
+    }
+    home.scan_now().await;
+    assert_eq!(home.book(id).await["cover"], before);
+    allow(&file);
+    home.scan_now().await;
+    assert_eq!(home.book(id).await["cover"], before);
+
+    // Somebody gives the cover back to the files at a wrong moment.
+    assert_eq!(home.send_cover(id, picture(90, 90)).await.0, StatusCode::OK);
+    let uri = format!("/items/{id}/cover");
+    assert_eq!(home.admin(Method::DELETE, &uri, Value::Null).await.0, StatusCode::NO_CONTENT);
+    refuse(&file);
+    job(&home.server, &scan::BOOK, id, &Stop::default()).await.unwrap();
+    allow(&file);
+    home.scan_now().await;
+    assert_eq!(home.book(id).await["cover"], before);
+}
+
+/// The names of its files are listed, and nothing else.
+#[tokio::test]
+async fn a_folder_that_only_gives_names_changes_nothing() {
+    let home = Home::new().await;
+    home.add("La Mer/1.mp3", PLAIN);
+    home.add("Le Phare/1.mp3", mp3(&[("TIT2", "Un")]));
+    home.add("Le Phare/CD2/1.mp3", mp3(&[("TIT2", "Deux")]));
+    home.scan().await;
+    let books = home.books().await;
+    let files = "select path, id from file order by path";
+    let before = home.rows(files).await;
+    for folder in ["La Mer", "Le Phare/CD2"].map(|folder| home.root.join(folder)) {
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o444)).unwrap();
+        if fs::metadata(folder.join("1.mp3")).is_ok() {
+            return;
+        }
+    }
+    let outcome = home.scan_now().await;
+    let unknown = pairs(&[("La Mer", "folder_unreadable"), ("Le Phare", "folder_unreadable")]);
+    assert_eq!(problems(&home, &outcome), unknown);
+    assert_eq!((home.books().await, home.rows(files).await), (books, before));
+    allow(&home.root.join("La Mer"));
+    allow(&home.root.join("Le Phare/CD2"));
+    assert_eq!(counts(&home.scan_now().await), [2, 0, 0, 0, 0]);
 }
 
 /// What it said is known, and stays until it can be read again.

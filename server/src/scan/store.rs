@@ -175,10 +175,11 @@ pub fn write(
     }
     let now = now_ms();
     let library = |id| {
-        let sql = "select library_id from item where id = ?1";
-        t.prepare_cached(sql)?.query_row([id], |row| row.get::<_, i64>(0)).optional()
+        let sql = "select library_id, fingerprint is null from item where id = ?1";
+        let read = |row: &Row| Ok((row.get::<_, i64>(0)?, row.get(1)?));
+        t.prepare_cached(sql)?.query_row([id], read).optional()
     };
-    let before = known.map(library).transpose()?.flatten();
+    let (before, is_asked) = known.map(library).transpose()?.flatten().unzip();
     let id = match (known, before) {
         (Some(id), Some(_)) => id,
         _ => t
@@ -194,11 +195,14 @@ pub fn write(
          where folder_id = ?1 and path = ?2 and id <> ?3",
     )?
     .execute(params![place.folder, place.path, id, now])?;
-    // Nothing equals no fingerprint at all: the book is read again next time.
     let mut fingerprint = with_numbers(fingerprint, content);
     if content.retry {
+        // Nothing equals only zeros: the book is read again next time.
         fingerprint[..32].fill(0);
     }
+    // Somebody asked to read all its files: that is not done yet.
+    let is_still_asked = content.retry && is_asked == Some(true);
+    let fingerprint = (!is_still_asked).then_some(fingerprint);
     t.prepare_cached(
         "update item set library_id = ?2, folder_id = ?3, path = ?4, fingerprint = ?5,
              missing_at = null, duration_ms = ?6, size = ?7, updated_at = ?8

@@ -69,7 +69,7 @@ pub struct Content {
     /// the book.
     pub has_outer_chapters: bool,
     pub picture: Option<Picture>,
-    /// Every file was opened: a cover that was not found does not exist.
+    /// Every file was read: a cover that was not found does not exist.
     pub complete: bool,
     /// The system refused to read a file, which may be fine the next time.
     pub retry: bool,
@@ -86,13 +86,15 @@ impl Content {
     pub fn is_another(&self, book: &Book, before: &Metadata, duration_ms: i64) -> bool {
         let Some(now) = &self.metadata else { return false };
         let is_as_long = same_duration(duration_ms, self.duration_ms());
-        // "Le Phare" may be written "Les Étés 2 - Le Phare" elsewhere. The name
-        // of the folder says nothing: it did not change.
-        let named = format!(" {} ", key(&named(book).0.title));
-        let titles = [&before.title, &now.title].map(|title| format!(" {} ", key(title)));
-        let has_same_title = titles[0].contains(&titles[1])
-            || titles[1].contains(&titles[0])
-            || titles.contains(&named);
+        let both = [before, now];
+        let authors: Vec<_> =
+            both.iter().flat_map(|book| &book.authors).map(|name| key(name)).collect();
+        let series: Vec<_> =
+            both.iter().flat_map(|book| &book.series).map(|series| key(&series.name)).collect();
+        // The name of the folder says nothing: it did not change.
+        let named = key(&named(book).0.title);
+        let has_same_title = [&before.title, &now.title].map(|title| key(title)).contains(&named)
+            || names::is_same_title(&before.title, &now.title, &authors, &series);
         let code = |code: &Option<String>| code.as_deref().unwrap_or_default().to_uppercase();
         let codes = [
             [&before.asin, &now.asin].map(code),
@@ -192,6 +194,7 @@ pub fn read(
             Err(Error::Interrupted) => return Err(Error::Interrupted),
             Err(error) => {
                 let reason = content.refused(&error, Reason::FileBroken);
+                content.complete &= reason == Reason::FileBroken;
                 content.problems.push(Problem::new(root, &file.path, reason));
                 let kept = same.filter(|_| reason == Reason::FileUnreadable);
                 lost_description |= kept.as_ref().is_some_and(|track| track.describes);

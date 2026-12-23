@@ -97,6 +97,74 @@ pub fn without_part(album: &str) -> String {
     }
 }
 
+/// Whether two titles may name the same book: one of them also says its series,
+/// its author or what kind of copy it is. `authors` and `series` are the keys of
+/// those that are known.
+pub fn is_same_title(a: &str, b: &str, authors: &[String], series: &[String]) -> bool {
+    let (a, b) = (main_title(a, authors, series), main_title(b, authors, series));
+    let is_piece = |a: &str, b: &str| pieces(a, series).contains(&text::key(b));
+    text::key(&a) == text::key(&b) || is_piece(&a, &b) || is_piece(&b, &a)
+}
+
+/// "Le Phare" in "Les Étés 2 - Le Phare (version longue)".
+fn main_title(title: &str, authors: &[String], series: &[String]) -> String {
+    let (mut main, mut rest) = (String::new(), title);
+    while let Some((before, (note, after))) = rest
+        .split_once(['(', '['])
+        .and_then(|(before, note)| Some((before, note.split_once([')', ']'])?)))
+    {
+        main.push_str(before);
+        // Unlike the others, the number of a volume makes another book.
+        if volume_number(note).is_some() {
+            main.push_str(", ");
+            main.push_str(note);
+        }
+        rest = after;
+    }
+    main.push_str(rest);
+    let main = main.replace(['–', '—'], "-");
+    let mut parts: Vec<_> = main.split(" - ").collect();
+    parts.retain(|part| !authors.contains(&text::key(part)));
+    // A series often has the name of its first book.
+    let is_title = |part: &&str| volume_number(part).is_none() && !is_series(part, series);
+    if parts.iter().any(is_title) {
+        parts.retain(|part| !is_series(part, series));
+    }
+    // The title comes last, before the number of a volume.
+    let last = parts.iter().rposition(|part| volume_number(part).is_none()).unwrap_or_default();
+    let found = parts[last..].join(", ");
+    if text::key(&found).is_empty() { title.to_owned() } else { found }
+}
+
+/// The keys of what may be the title alone in "Title: subtitle", or in "Series,
+/// tome 2: Title".
+fn pieces(title: &str, series: &[String]) -> Vec<String> {
+    let pieces: Vec<_> = title.split([':', ',']).collect();
+    let is_title = |at: usize| match pieces.get(at + 1).and_then(|next| volume_number(next)) {
+        Some(number) => number == "1",
+        None => !is_series(pieces[at], series),
+    };
+    (0..pieces.len()).filter(|at| is_title(*at)).map(|at| text::key(pieces[at])).collect()
+}
+
+/// "Les Étés", "Les Étés 2" or "Les Étés tome 2", if it is one of them.
+fn is_series(part: &str, series: &[String]) -> bool {
+    let key = text::key(part);
+    let name = key.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ');
+    let word = VOLUMES.iter().find_map(|word| name.strip_suffix(word)?.strip_suffix(' '));
+    [&key, name, word.unwrap_or(name)].iter().any(|name| series.iter().any(|known| known == name))
+}
+
+/// "2" in "tome 02", and nothing in "1984".
+fn volume_number(piece: &str) -> Option<String> {
+    let key = text::key(piece);
+    let word = VOLUMES.iter().find_map(|word| key.strip_prefix(word));
+    let number = word.unwrap_or(&key).trim();
+    let is_number = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+    let is_volume = is_number && (word.is_some() || number.len() < 4);
+    is_volume.then(|| number.trim_start_matches('0').to_owned())
+}
+
 /// Whether a title only counts, such as "Track 03" or "012".
 pub fn is_only_a_number(title: &str) -> bool {
     let key = text::key(title);
@@ -239,6 +307,55 @@ mod tests {
         }
         for album in ["Le Vent, tome 2", "Partie 1", "Le Départ", "Le Vent, partie remise"] {
             assert_eq!(without_part(album), album);
+        }
+    }
+
+    #[test]
+    fn titles_of_one_book() {
+        let authors = ["anne durand".to_owned()];
+        let series = ["les etes", "dune"].map(str::to_owned);
+        let is_same = |a, b| is_same_title(a, b, &authors, &series);
+        for (a, b) in [
+            ("Le Phare", "le phare"),
+            ("Les Étés 2 - Le Phare", "Le Phare"),
+            ("Anne Durand – Le Phare", "Les Étés, tome 2 : Le Phare"),
+            ("Le Phare - Anne Durand", "Le Phare"),
+            ("Le Phare - Les Étés 2", "Le Phare"),
+            ("Le Phare - Les Étés, tome 2", "Le Phare"),
+            ("Le Phare (version longue)", "Le Phare"),
+            ("Le Phare [lu par Paul Petit] (2019)", "Le Phare (version longue)"),
+            ("Le Phare : une histoire de la mer", "Le Phare"),
+            ("Le Phare, roman", "Le Phare"),
+            ("Dune, tome 1", "Dune"),
+            ("Dune (Tome 01)", "Dune"),
+            ("Dune (édition intégrale)", "Dune"),
+            ("Anne Durand - Dune", "Dune"),
+            ("Dune - Anne Durand", "Dune"),
+            ("Fondation, tome 2 : Fondation et Empire", "Fondation et Empire"),
+            ("1984", "Romans - 1984"),
+        ] {
+            assert!(is_same(a, b) && is_same(b, a), "{a} / {b}");
+        }
+        for (a, b) in [
+            ("Dune", "Le Messie de Dune"),
+            ("Fondation", "Fondation et Empire"),
+            ("Un", "Un été"),
+            ("Dune, tome 1", "Dune, tome 2"),
+            ("Dune - Tome 1", "Dune - Tome 2"),
+            ("Dune - Tome 2", "Le Vent - Tome 2"),
+            ("Dune (Tome 1)", "Dune (Tome 2)"),
+            ("Dune, tome 2", "Dune"),
+            ("Dune (2)", "Dune"),
+            ("Dune : Le Messie de Dune", "Dune"),
+            ("Le Messie de Dune - Dune", "Dune"),
+            ("Fondation - Seconde Fondation", "Fondation"),
+            ("Fondation, tome 3 : Seconde Fondation", "Fondation"),
+            ("Fondation, tome 3 : Seconde Fondation", "Fondation, tome 2 : Fondation et Empire"),
+            ("Contes : La Clef", "Contes : Le Puits"),
+            ("(Le Phare)", "(La Mer)"),
+            ("Anne Durand - Le Phare", "Anne Durand - La Mer"),
+        ] {
+            assert!(!is_same(a, b) && !is_same(b, a), "{a} / {b}");
         }
     }
 
