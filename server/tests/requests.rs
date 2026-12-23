@@ -706,6 +706,29 @@ impl World {
         json!({ "key": self.first().await["release_key"] })
     }
 
+    /// The listener does not want it any more.
+    async fn take_back(&self, id: i64) {
+        let path = format!("/requests/{id}");
+        let (status, body) = self.listener(Method::DELETE, &path, Value::Null).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+
+    /// Why the listener may not ask for this book now.
+    async fn refusal(&self, asin: &str) -> Value {
+        let ask = json!({ "asin": asin });
+        let (status, body) = self.listener(Method::POST, "/requests", ask).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        body["reason"].clone()
+    }
+
+    async fn an_hour_passes(&self) {
+        let sql = format!(
+            "update recent_ask set asked_at = asked_at - {HOUR} - 1;
+             update request set left_at = left_at - {HOUR} - 1"
+        );
+        self.change(&sql).await;
+    }
+
     /// What waits for an administrator.
     async fn to_do(&self) -> Vec<Value> {
         let (_, all) = self.admin(Method::GET, "/requests/all?to_do=true", Value::Null).await;
@@ -1331,7 +1354,8 @@ async fn a_dead_release_is_fetched_once_and_never_again() {
     assert_eq!(world.adds(), 2);
 
     // Not even for a new request of the same book.
-    world.listener(Method::DELETE, &format!("/requests/{id}"), Value::Null).await;
+    world.take_back(id).await;
+    world.an_hour_passes().await;
     world.until("not exists (select 1 from request)").await;
     world.ask(SALT).await;
     world.until_reason("nothing").await;
@@ -2289,6 +2313,13 @@ async fn a_request_that_is_taken_back_ends_with_the_last_person() {
     assert_eq!(world.first().await["state"], "searching", "the other one still waits");
     let (status, _) = world.admin(Method::DELETE, &path, Value::Null).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(world.first().await, Value::Null);
+    world.an_hour_passes().await;
+    world.until("not exists (select 1 from request)").await;
+    // Nobody looked for one that an administrator did not accept yet.
+    world.admin(Method::PUT, "/requests/settings", json!({ "must_accept": true })).await;
+    let id = world.ask(SALT).await;
+    world.take_back(id).await;
     assert_eq!(world.one::<i64>("select count(*) from request").await, 0);
 }
 
@@ -2358,6 +2389,8 @@ async fn nobody_goes_around_the_limit() {
     // After a refusal, that an administrator takes back.
     let first = world.one::<i64>("select min(request_id) from request_person").await;
     world.post(&format!("/requests/{first}/refuse"), json!({})).await;
+    assert_eq!(world.refusal("B0BOOK0005").await, "too_often");
+    world.an_hour_passes().await;
     assert_eq!(ask("B0BOOK0005").await, StatusCode::OK);
     world.post(&format!("/requests/{first}/accept"), Value::Null).await;
     let asin: String = world.one(&format!("select asin from request where id = {first}")).await;
@@ -2390,7 +2423,7 @@ async fn a_request_that_is_taken_back_while_its_download_starts_leaves_nothing()
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         world.listener(Method::DELETE, &format!("/requests/{id}"), Value::Null).await;
-        assert_eq!(world.one::<i64>("select count(*) from request").await, 0);
+        assert_eq!(world.first().await, Value::Null);
         world.programs(|programs| programs.held = "");
         world.until("not exists (select 1 from download)").await;
         world.programs(|programs| {
@@ -2562,6 +2595,140 @@ async fn a_book_that_never_reaches_the_library_is_for_an_administrator() {
     assert!(world.to_do().await.is_empty());
 }
 
+/// Trackers punish the person whose account searches all the time.
+#[tokio::test]
+async fn asking_and_taking_back_does_not_search_again() {
+    let world = World::start(vec![]).await;
+    world.admin(Method::PUT, "/requests/settings", json!({ "max_waiting": 1 })).await;
+    // Each search has two queries.
+    let queries = || world.programs(|programs| programs.queries.len());
+    for _ in 0..60 {
+        let id = world.ask(SALT).await;
+        world.take_back(id).await;
+    }
+    let id = world.ask(SALT).await;
+    world.until_reason("nothing").await;
+    let before = world.first().await;
+    for _ in 0..60 {
+        world.take_back(id).await;
+        assert_eq!(world.ask(SALT).await, id);
+    }
+    // Nor for another person, or another edition.
+    world.take_back(id).await;
+    let again = json!({ "asin": SALT_AGAIN });
+    let (_, body) = world.admin(Method::POST, "/requests", again).await;
+    assert_eq!(body["request"]["id"], id);
+    let is_due = "state = 'running' or state = 'queued' and run_at <= created_at";
+    world.until(&format!("not exists (select 1 from job where {is_due})")).await;
+    let after = world.first().await;
+    assert_eq!(
+        (&after["reason"], &after["next_at"], &after["searches"]),
+        (&before["reason"], &before["next_at"], &json!(1))
+    );
+    assert_eq!(queries(), 2);
+    // It goes on at its date.
+    world.change("update request set looked_at = 0").await;
+    world.next_job().await;
+    world.until("(select searches = 2 from request)").await;
+    assert_eq!(queries(), 4);
+
+    // One book after the other is the same.
+    assert_eq!(world.refusal("B0BOOK0001").await, "too_often");
+    world.an_hour_passes().await;
+    let other = world.ask("B0BOOK0001").await;
+    assert_eq!(world.refusal("B0BOOK0002").await, "too_many");
+    world.take_back(other).await;
+    assert_eq!(world.refusal("B0BOOK0002").await, "too_often");
+    // The clock was ahead.
+    world.change("update recent_ask set asked_at = asked_at + 315360000000").await;
+    world.ask("B0BOOK0002").await;
+}
+
+/// It goes on with what was found, and with the program that did not answer.
+#[tokio::test]
+async fn a_book_that_is_wanted_again_goes_on_where_it_was() {
+    let world = World::start(vec![known("Good one", 'a')]).await;
+    // While it is looked for.
+    world.programs(|programs| programs.held = "/api/v1/search");
+    let id = world.ask(SALT).await;
+    world.until("exists (select 1 from job where state = 'running')").await;
+    world.take_back(id).await;
+    assert_eq!(world.ask(SALT).await, id);
+    world.programs(|programs| {
+        programs.held = "";
+        programs.down.push("qbittorrent");
+    });
+    world.until_reason("service").await;
+    world.take_back(id).await;
+    // Nobody sees it, and nothing goes on for nobody.
+    world.programs(|programs| programs.down.clear());
+    world.next_job().await;
+    let search = "select 1 from job where kind = 'request.search'";
+    world.until(&format!("not exists ({search} and state <> 'done')")).await;
+    assert_eq!((world.adds(), world.first().await), (0, Value::Null));
+    let searches = format!("select count(*) from ({search})");
+    let before = world.one::<i64>(&searches).await;
+    for path in ["/requests/all?to_do=true", "/requests/all?state=searching", "/requests"] {
+        world.a_day_passes().await;
+        let (_, all) = world.admin(Method::GET, path, Value::Null).await;
+        assert_eq!(all["items"], json!([]), "{path}");
+    }
+    let path = format!("/requests/asked?asins={SALT}");
+    assert_eq!(world.listener(Method::GET, &path, Value::Null).await.1, json!([]));
+    for what in ["accept", "retry", "refuse"] {
+        let path = format!("/requests/{id}/{what}");
+        assert_eq!(world.admin(Method::POST, &path, json!({})).await.0, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(world.one::<i64>(&searches).await, before);
+    // Then somebody wants it. It waits for the same date.
+    assert_eq!(world.ask(SALT).await, id);
+    let date = "(select next_at from request)";
+    world
+        .until(&format!("exists ({search} and state = 'queued' and run_at + 1000 > {date})"))
+        .await;
+    assert_eq!(world.adds(), 0);
+    world.next_job().await;
+    world.until_downloading('a').await;
+    assert_eq!(world.programs(|programs| programs.queries.len()), 1);
+
+    // What a search finds while nobody wants it is not lost.
+    let world = World::start(vec![]).await;
+    world.programs(|programs| programs.held = "/api/v1/search");
+    let id = world.ask(SALT).await;
+    world.until("exists (select 1 from job where state = 'running')").await;
+    world.take_back(id).await;
+    world.programs(|programs| programs.held = "");
+    world.until("not exists (select 1 from job where state = 'running')").await;
+    assert_eq!(world.ask(SALT).await, id);
+    world.until_reason("nothing").await;
+    assert_eq!(world.programs(|programs| programs.queries.len()), 2);
+
+    // Its job came while nobody wanted it, and nothing else wakes the queue up.
+    let world = World::asleep(&["prowlarr", "qbittorrent"], vec![]).await;
+    let id = world.ask(SALT).await;
+    world.take_back(id).await;
+    world.wake_up();
+    world.until("not exists (select 1 from job where state in ('queued', 'running'))").await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(world.ask(SALT).await, id);
+    world.until_reason("nothing").await;
+
+    // One that stopped is still stopped.
+    let world = World::start(vec![]).await;
+    world.change("delete from library_folder").await;
+    let id = world.ask(SALT).await;
+    world.until_reason("no_folder").await;
+    world.take_back(id).await;
+    assert!(world.to_do().await.is_empty());
+    assert_eq!(world.ask(SALT).await, id);
+    assert_eq!(world.to_do().await[0]["reason"], "no_folder");
+    // After the hour nothing remains of it, nor of who asked.
+    world.take_back(id).await;
+    world.an_hour_passes().await;
+    let nothing = "not exists (select 1 from request) and not exists (select 1 from recent_ask)";
+    world.until(nothing).await;
+}
+
 /// It may name them.
 #[tokio::test]
 async fn the_word_of_a_refusal_is_for_those_who_had_asked() {
@@ -2640,6 +2807,7 @@ async fn an_administrator_accepts_and_refuses() {
         .await;
 
     // Those that wait are counted, and a refused one does not wait.
+    world.an_hour_passes().await;
     for (asin, expected) in [
         ("B0BOOK0001", StatusCode::CREATED),
         ("B0BOOK0002", StatusCode::CREATED),

@@ -104,6 +104,7 @@ const BLIND_MS: i64 = 15 * MINUTE;
 /// up, for example because it crashed the server three times. Or the clock was
 /// ahead when its date was written: none is further away than the longest pause.
 pub fn plan(t: &Transaction) -> Result<()> {
+    end_the_hour(t)?;
     let is_followed: bool = t
         .prepare_cached(
             "select not exists
@@ -127,7 +128,7 @@ pub fn plan(t: &Transaction) -> Result<()> {
         (State::Shelving, &SHELVE, LONGEST_PAUSE),
     ] {
         let mut statement = t.prepare_cached(
-            "select id, updated_at from request where state = ?1
+            "select id, updated_at from request where state = ?1 and left_at is null
                  and not exists (select 1 from job
                      where state = 'queued' and kind = ?2 and key = cast(request.id as text)
                          and run_at <= ?3)
@@ -391,12 +392,12 @@ struct Request {
     looked_at: i64,
 }
 
-/// `None` if the request is somewhere else by now.
+/// `None` if the request is somewhere else by now, or if nobody wants it.
 fn open(connection: &Connection, id: i64, state: State) -> Result<Option<Request>> {
     let row = connection
         .prepare_cached(
             "select asin, metadata, duration_ms, searches, failures, looked_at from request
-             where id = ?1 and state = ?2",
+             where id = ?1 and state = ?2 and left_at is null",
         )?
         .query_row(params![id, state], |row| {
             let request = Request {
@@ -511,6 +512,51 @@ pub fn remove(t: &Transaction, id: i64) -> Result<()> {
     let_go(t, id, false)?;
     t.prepare_cached("delete from request where id = ?1")?.execute([id])?;
     Ok(())
+}
+
+/// Nobody wants it any more, but somebody may want it again in a moment.
+pub fn leave_for_an_hour(t: &Transaction, id: i64) -> Result<()> {
+    let_go(t, id, false)?;
+    t.prepare_cached("update request set left_at = ?2 where id = ?1")?.execute([id, now_ms()])?;
+    Ok(())
+}
+
+/// Somebody wants it. If nobody did, it goes on where it was.
+pub fn come_back(t: &Transaction, id: i64) -> Result<()> {
+    let date: Option<Option<i64>> = t
+        .prepare_cached(
+            "update request set left_at = null where id = ?1 and left_at is not null
+             returning iif(state = ?2, next_at, null)",
+        )?
+        .query_row(params![id, State::Searching], |row| row.get(0))
+        .optional()?;
+    // Its job may have come to that date for nothing. Without a date `plan` adds
+    // the job, unless the search still runs.
+    if let Some(pause) = date.flatten().map(|date| date - now_ms()).filter(|pause| *pause > 0) {
+        let delay = Duration::from_millis(pause.unsigned_abs());
+        jobs::enqueue(t, &SEARCH, &id.to_string(), &Value::Null, delay)?;
+    }
+    Ok(())
+}
+
+/// Forgets what only counts for an hour: what each person asked for, and the
+/// requests that nobody wants. The clock may have been ahead.
+pub fn end_the_hour(t: &Transaction) -> Result<()> {
+    let now = now_ms();
+    t.prepare_cached("delete from recent_ask where asked_at not between ?1 and ?2")?
+        .execute([now - HOUR, now])?;
+    let mut statement = t.prepare_cached(
+        "select id from request where left_at is not null and left_at not between ?1 and ?2",
+    )?;
+    let left = statement.query_map([now - HOUR, now], |row| row.get(0))?;
+    left.collect::<rusqlite::Result<Vec<i64>>>()?.into_iter().try_for_each(|id| remove(t, id))
+}
+
+/// Also one that nobody wants at this moment: what its search says still counts
+/// if somebody wants it again.
+fn is_searching(t: &Transaction, id: i64) -> Result<bool> {
+    let sql = "select 1 from request where id = ?1 and state = ?2";
+    Ok(t.prepare_cached(sql)?.exists(params![id, State::Searching])?)
 }
 
 /// The release to try now. One that a program was asked for comes first: it may
@@ -785,7 +831,7 @@ async fn blame(
     let is_strange = is_strange(app, service, problem).await;
     app.db
         .write(move |t| {
-            if open(t, request.id, State::Searching)?.is_none() {
+            if !is_searching(t, request.id)? {
                 return Ok(Step::Ended);
             }
             let reason = if problem.is_of_the_release() {
@@ -965,7 +1011,7 @@ fn nothing_good(
     is_sure: bool,
     unusable: Option<Unusable>,
 ) -> Result<()> {
-    if open(t, request.id, State::Searching)?.is_none() {
+    if !is_searching(t, request.id)? {
         return Ok(());
     }
     let searches = request.searches + 1;

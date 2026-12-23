@@ -129,7 +129,11 @@ pub async fn ask(
     // Nothing has to be read again about a book that somebody asked for.
     let known = app.db.write(move |t| join_known(t, id, &asin).map(|known| (known, asin))).await?;
     let asin = match known {
-        (Some(answer), _) => return Ok((StatusCode::OK, Json(answer))),
+        (Some(answer), _) => {
+            // It may be one that nobody wanted a moment ago.
+            app.jobs.wake();
+            return Ok((StatusCode::OK, Json(answer)));
+        }
         (None, asin) => asin,
     };
     check_services(&app).await?;
@@ -152,6 +156,7 @@ async fn check_services(app: &App) -> Result<()> {
 }
 
 fn join_known(t: &Transaction, user: i64, asin: &str) -> Result<Option<Answer>> {
+    flow::end_the_hour(t)?;
     if let Some(item) = audible::in_library(t, &[asin])?.get(asin) {
         return Ok(Some(Answer { item: Some(*item), request: None }));
     }
@@ -172,7 +177,13 @@ fn join(t: &Transaction, user: i64, request: i64) -> Result<Answer> {
         .execute([user, request, now_ms()])?
         == 1;
     if is_new {
+        t.prepare_cached(
+            "insert into recent_ask select ?1, asin, ?3 from request where id = ?2
+             on conflict do update set asked_at = excluded.asked_at",
+        )?
+        .execute([user, request, now_ms()])?;
         check_limit(t, user)?;
+        flow::come_back(t, request)?;
     }
     let sql = concat!(
         "select ",
@@ -184,17 +195,31 @@ fn join(t: &Transaction, user: i64, request: i64) -> Result<Answer> {
     Ok(Answer { item: None, request: Some(shown) })
 }
 
-/// With the new one, which goes away with the error.
+/// With the new one, which goes away with the error. An ask counts for an hour,
+/// even if it is taken back: each one may be a search on the trackers.
 fn check_limit(t: &Transaction, user: i64) -> Result<()> {
+    let limit = settings::read(t)?.max_waiting;
     let waiting: i64 = t
         .prepare_cached(
             "select count(*) from request_person cross join request on request.id = request_id
              where user_id = ?1 and state not in ('done', 'refused')",
         )?
         .query_row([user], |row| row.get(0))?;
-    if waiting > settings::read(t)?.max_waiting {
+    if waiting > limit {
         let text = "too many of your requests wait already";
         return Err(Error::Blocked { reason: "too_many", text });
+    }
+    let books: i64 = t
+        .prepare_cached(
+            "select count(*) from (
+                 select asin from request_person cross join request on request.id = request_id
+                     where user_id = ?1 and state not in ('done', 'refused')
+                 union select asin from recent_ask where user_id = ?1)",
+        )?
+        .query_row([user], |row| row.get(0))?;
+    if books > limit {
+        let text = "you asked for too many books in an hour";
+        return Err(Error::Blocked { reason: "too_often", text });
     }
     Ok(())
 }
@@ -321,7 +346,8 @@ fn find_asked(connection: &Connection, user: i64, asins: &[String]) -> Result<Ve
     let mut statement = connection.prepare_cached(
         "select asin, state,
              exists (select 1 from request_person where user_id = ?2 and request_id = request.id)
-         from request where asin in (select value from json_each(?1)) and state <> 'done'",
+         from request where asin in (select value from json_each(?1)) and state <> 'done'
+             and left_at is null",
     )?;
     let rows = statement.query_map(params![serde_json::to_string(asins)?, user], |row| {
         Ok(Asked { asin: row.get(0)?, state: row.get(1)?, mine: row.get(2)? })
@@ -329,9 +355,9 @@ fn find_asked(connection: &Connection, user: i64, asins: &[String]) -> Result<Ve
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The request itself ends when nobody asks any more. Not once a download has
-/// begun: it fills the disk, so it counts for this person until its end.
-/// Otherwise someone could ask for one book after the other.
+/// The request itself ends when nobody asks any more, an hour later. Not once a
+/// download has begun: it fills the disk, so it counts for this person until its
+/// end. Otherwise someone could ask for one book after the other.
 pub async fn take_back(
     AppState(app): AppState<App>,
     user: User,
@@ -343,21 +369,23 @@ pub async fn take_back(
             if t.execute(sql, [user.id, id])? == 0 {
                 return Err(Error::NotFound);
             }
-            let (is_over, is_on_its_way) = t.query_row(
-                "select state in ('done', 'refused'), exists (select 1 from download
+            let (state, is_on_its_way) = t.query_row(
+                "select state, exists (select 1 from download
                      where request_id = ?1 and state in ('active', 'done'))
                  from request where id = ?1",
                 [id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            match (is_over, is_on_its_way) {
-                (true, _) => Ok(()),
-                (false, true) => {
+            match (state, is_on_its_way) {
+                (State::Done | State::Refused, _) => Ok(()),
+                (_, true) => {
                     let text = "this book is already on its way";
                     Err(Error::Blocked { reason: "on_its_way", text })
                 }
-                (false, false) if flow::has_people(t, id)? => Ok(()),
-                (false, false) => flow::remove(t, id),
+                _ if flow::has_people(t, id)? => Ok(()),
+                // Nobody looked for it yet.
+                (State::Asked, _) => flow::remove(t, id),
+                _ => flow::leave_for_an_hour(t, id),
             }
         })
         .await?;

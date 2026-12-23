@@ -47,7 +47,10 @@ create table request (
     updated_at  integer not null,
     -- When it last went on: to another step, or with more of its download. If it
     -- stands still for too long, an administrator has to look at it.
-    moved_at    integer not null
+    moved_at    integer not null,
+    -- Since when nobody wants it any more. It stays for an hour, and nobody sees
+    -- it: if it is wanted again, it goes on where it was, without a new search.
+    left_at     integer
 ) strict;
 
 create index request_by_state on request (state, updated_at, id);
@@ -58,6 +61,7 @@ create index request_to_do on request (updated_at, id)
     where state not in ('done', 'refused');
 create index request_by_match on request (match_key);
 create index request_of_item on request (item_id) where item_id is not null;
+create index request_left on request (left_at) where left_at is not null;
 
 create table request_person (
     user_id    integer not null references user (id) on delete cascade,
@@ -71,6 +75,16 @@ create table request_person (
 
 create index request_person_by_date on request_person (user_id, asked_at, request_id);
 create index request_person_by_request on request_person (request_id);
+
+-- What each person asked for within the last hour, whatever became of it: it
+-- counts in their limit. Else somebody could ask for a book and take it back all
+-- the time, and trackers punish the owner of the account for so many searches.
+create table recent_ask (
+    user_id  integer not null references user (id) on delete cascade,
+    asin     text    not null,
+    asked_at integer not null,
+    primary key (user_id, asin)
+) strict, without rowid;
 
 -- What the last search found for a request, the best first. It goes away when
 -- the request ends: the link may name the account of a person on a tracker.

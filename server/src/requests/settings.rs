@@ -32,7 +32,8 @@ pub struct Settings {
     /// Where the books go: a row of `library_folder`. If there is only one, it
     /// does not have to be chosen.
     folder: Option<i64>,
-    /// How many requests of one person may wait at the same time.
+    /// How many requests of one person may wait at the same time, and how many
+    /// books they may ask for within an hour.
     pub max_waiting: i64,
     /// A download that stood still for this long is given up.
     pub stalled_hours: i64,

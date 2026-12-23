@@ -35,12 +35,16 @@ macro_rules! list_sql {
     };
 }
 
-pub const ALL: &str =
-    list_sql!("where (created_at, id) < (?1, ?2) order by created_at desc, id desc limit ?3");
+/// Without those that nobody wants any more, as for the next ones.
+pub const ALL: &str = list_sql!(
+    "where left_at is null and (created_at, id) < (?1, ?2)
+     order by created_at desc, id desc limit ?3"
+);
 
 /// The last one that changed comes first.
 pub const BY_STATE: &str = list_sql!(
-    "where state = ?4 and (updated_at, id) < (?1, ?2) order by updated_at desc, id desc limit ?3"
+    "where state = ?4 and left_at is null and (updated_at, id) < (?1, ?2)
+     order by updated_at desc, id desc limit ?3"
 );
 
 /// Those that wait for an administrator. A doubt is looked for again by itself.
@@ -48,7 +52,7 @@ pub const BY_STATE: &str = list_sql!(
 /// after ?5 if the clock was ahead. One that a job works on may need hours, and
 /// has no date.
 pub const TO_DO: &str = list_sql!(
-    "where state not in ('done', 'refused')
+    "where state not in ('done', 'refused') and left_at is null
          and (state in ('asked', 'stopped') or reason = 'doubtful'
              or (state = 'downloading' or next_at is not null)
                  and moved_at not between ?4 and ?5)
@@ -179,7 +183,7 @@ fn page(connection: &Connection, wish: &Wish) -> Result<Page<Full>> {
 }
 
 fn state(t: &Transaction, id: i64) -> Result<State> {
-    let sql = "select state from request where id = ?1";
+    let sql = "select state from request where id = ?1 and left_at is null";
     let state = t.prepare_cached(sql)?.query_row([id], |row| row.get(0)).optional()?;
     state.ok_or(Error::NotFound)
 }

@@ -291,6 +291,9 @@ into the library. `people.rs` and `admin.rs` are the addresses.
   it: they only saw its name.
 - **A book that is on its way cannot be taken back.** It counts for each person who asked until its end. Else someone
   could fill the disk with one book after the other.
+- **An ask counts for an hour, even if it is taken back** (`recent_ask`), because trackers punish an account that
+  searches all the time. A request that nobody wants any more stays for this hour too, and nobody sees it (`left_at`):
+  whoever asks for the book again finds it where it was, with the date of the next search.
 - **What an administrator says with a refusal is for those who had asked at that moment** (`reads_word`): it may name
   one of them. Somebody who asks later only reads that the book is refused.
 - **No request waits for ever without an administrator who knows it.** `moved_at` is when it last went on: to another
