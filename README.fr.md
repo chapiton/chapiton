@@ -13,7 +13,8 @@ une seule base de données, en utilisant le moins de mémoire possible. Il est �
 
 > [!WARNING]
 > Le projet démarre tout juste, et la page ne permet pas encore de se connecter : seule l'API est utilisable. Ne
-> l'exposez pas sur Internet.
+> l'exposez pas sur Internet. [Le tableau du projet](https://github.com/orgs/chapiton/projects/1), en anglais, montre ce
+> qui marche et ce qui vient ensuite.
 
 ## Installer
 
