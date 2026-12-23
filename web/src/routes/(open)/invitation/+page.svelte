@@ -5,6 +5,7 @@
 	import { remember } from '#lib/known.ts';
 	import NewWay from '#lib/NewWayIn.svelte';
 	import { text } from '#lib/text/account.ts';
+	import { text as common } from '#lib/text/common.ts';
 	import Button from '#lib/ui/Button.svelte';
 	import Screen from '#lib/ui/Screen.svelte';
 	import type { PageProps } from './$types';
@@ -35,6 +36,16 @@
 <!-- Another link in the same tab only changes what follows the "#". -->
 <svelte:window onhashchange={() => location.reload()} />
 
+{#snippet alreadyIn()}
+	<!-- A new way in for the account that is open here changes nobody's place. -->
+	{#if data.user && !(invitation?.account && invitation.name === data.user.name)}
+		<div>
+			<p>{text.alreadyIn(data.user.name)}</p>
+			<Button kind="quiet" href="/">{common.goHome}</Button>
+		</div>
+	{/if}
+{/snippet}
+
 {#if !invitation}
 	<Screen title={text.deadLink} intro={text.deadLinkIntro} logo>
 		{#if left}<p>{left}</p>{/if}
@@ -49,6 +60,7 @@
 		bind:name
 		{enter}
 	>
+		{@render alreadyIn()}
 		<p>{text.oldWaysEnd}</p>
 	</NewWay>
 {:else}
@@ -58,5 +70,7 @@
 		logo
 		bind:name
 		{enter}
-	/>
+	>
+		{@render alreadyIn()}
+	</NewWay>
 {/if}

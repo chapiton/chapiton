@@ -91,14 +91,13 @@ export const acceptInvitation = (code: string, name: string, way: NewWayIn) =>
 
 export const me = (fetcher?: Fetch) => get<User>('/me', { fetcher });
 
-/** For the pages where people arrive: whoever is in has nothing to do there. */
-export async function isSignedIn(fetcher?: Fetch) {
+/** For the pages where people arrive: whoever is in, or nobody. */
+export async function whoIsIn(fetcher?: Fetch) {
 	try {
-		await me(fetcher);
-		return true;
+		return await me(fetcher);
 	} catch (error) {
 		// To the sign-in.
-		if (isRedirect(error)) return false;
+		if (isRedirect(error)) return undefined;
 		throw error;
 	}
 }

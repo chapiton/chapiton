@@ -84,6 +84,8 @@ export const text = inLanguage({
 		deadLinkIntro:
 			'Il a déjà servi, il a plus de 7 jours, ou il est incomplet. Demandez-en un nouveau à la personne qui vous l’a envoyé.',
 		haveAccount: 'J’ai déjà un compte',
+		alreadyIn: (name: string) =>
+			`Cet appareil est connecté au compte de ${name}. Si vous continuez, il quittera ce compte.`,
 
 		// My sign-in
 		passkeys: 'Vos clés d’accès',
@@ -212,6 +214,8 @@ export const text = inLanguage({
 		deadLinkIntro:
 			'It was already used, it is more than 7 days old, or a part of it is missing. Ask the person who sent it for a new one.',
 		haveAccount: 'I already have an account',
+		alreadyIn: (name) =>
+			`This device is signed in to the account of ${name}. If you go on, it leaves this account.`,
 
 		passkeys: 'Your passkeys',
 		noPasskey: 'You do not have one yet.',
