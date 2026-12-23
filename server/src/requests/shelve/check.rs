@@ -9,7 +9,7 @@ use std::{
 
 use super::{
     Checked,
-    Shelved::{self, Doubtful, Refused},
+    Shelved::{Doubtful, Refused},
     Trust,
     cut::is_cut,
     download::{self, Found, name, parent, without_disc, without_extension},
@@ -120,6 +120,34 @@ struct Judge<'a> {
     around: &'a str,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Duration {
+    Right,
+    Wrong(&'static str),
+    Unknown,
+}
+
+/// What the tags and the duration say together. The name of the release is the first sign, and it
+/// was accepted before. So nothing is refused for one of these two alone, except another volume.
+fn together(tags: Says, duration: Duration) -> Checked<()> {
+    use Duration::{Right, Unknown, Wrong};
+    use Says::*;
+    Err(match (tags, duration) {
+        (ThisBook, Right | Unknown) => return Ok(()),
+        (LessOrMore | Nothing, Right) => return Ok(()),
+        (ThisBook | LessOrMore | Nothing, Wrong(code)) => Doubtful(code),
+        (LessOrMore, Unknown) => Doubtful("doubtful_title"),
+        (Nothing, Unknown) => Doubtful("unknown_book"),
+        (Doubt, _) => Doubtful("doubtful_title"),
+        (AnotherVolume, Right | Wrong(_)) => Refused("other_title"),
+        (AnotherVolume, Unknown) => Doubtful("other_title"),
+        (AnotherTitle, Right | Unknown) => Doubtful("other_title"),
+        (AnotherTitle, Wrong(_)) => Refused("other_title"),
+        (AnotherAuthor, Right | Unknown) => Doubtful("other_author"),
+        (AnotherAuthor, Wrong(_)) => Refused("other_author"),
+    })
+}
+
 impl Judge<'_> {
     /// All the files if they are the book, else the only ones among them that are it without any
     /// doubt.
@@ -131,7 +159,7 @@ impl Judge<'_> {
         let is_only_one = right.iter().all(|other| other.is_subset(&largest));
         // What is left out may be the end of a longer edition, unless it is another book.
         let mut others = all.difference(&largest).map(|index| self.own_name(&sounds[*index]));
-        let are_apart = others.all(|says| matches!(says, Says::Doubt | Says::AnotherBook));
+        let are_apart = others.all(|says| !matches!(says, Says::ThisBook | Says::Nothing));
         if !largest.is_empty() && is_only_one && are_apart {
             return Ok(largest);
         }
@@ -141,10 +169,11 @@ impl Judge<'_> {
         if trust == Trust::Person {
             return Ok(all);
         }
-        // Another title or another author, but not everywhere: only a person can tell.
-        let is_there = matches!(answer, Refused("other_title" | "other_author"))
+        let (Doubtful(code) | Refused(code)) = answer else { return Err(answer) };
+        // Another title or another author, but not everywhere.
+        let is_mixed = matches!(code, "other_title" | "other_author")
             && sounds.iter().any(|sound| self.may_be_in(sound));
-        Err(if !is_only_one || is_there { Doubtful("several_books") } else { answer })
+        Err(if !is_only_one || is_mixed { Doubtful("several_books") } else { answer })
     }
 
     /// The groups of files that are the book without any doubt, the largest one last.
@@ -161,7 +190,7 @@ impl Judge<'_> {
 
     /// Whether this file names the book, and nobody else as its author.
     fn may_be_in(&self, sound: &Sound) -> bool {
-        matches!(self.own_name(sound), Says::ThisBook | Says::Doubt)
+        matches!(self.own_name(sound), Says::ThisBook | Says::LessOrMore | Says::Doubt)
             && !self.known.are_others(&sound.authors)
     }
 
@@ -181,39 +210,38 @@ impl Judge<'_> {
         if group.iter().any(|sound| !sound.is_whole) {
             return Err(Refused("broken_file"));
         }
-        let has_asin = group.iter().all(|sound| self.known.is_asin(&sound.asin));
-        let says = if has_asin { Says::ThisBook } else { self.title(&group) };
-        let has_other_author =
-            !has_asin && group.iter().any(|sound| self.known.are_others(&sound.authors));
-        let formats: HashSet<_> = group.iter().map(|sound| &sound.track.codec).collect();
-        let is_unknown = self.wanted_ms == 0;
-        let problems = [
-            (says == Says::AnotherBook).then_some(Refused("other_title")),
-            has_other_author.then_some(Refused("other_author")),
-            (says == Says::Doubt).then_some(Doubtful("doubtful_title")),
-            self.wrong_duration(&group),
-            (are_separate(&group) || is_unknown && formats.len() > 1)
-                .then_some(Doubtful("several_books")),
-        ];
-        let problems: Vec<_> = problems.into_iter().flatten().collect();
-        // Nobody has to look at a doubt if something else is certain.
-        let certain = problems.iter().find(|problem| matches!(problem, Refused(_)));
-        if let Some(problem) = certain.or(problems.first()) {
-            return Err(*problem);
+        let duration = self.duration(&group);
+        if duration == Duration::Wrong("too_short") && has_a_gap(&group) {
+            return Err(Refused("too_short"));
         }
-        let is_named = says == Says::ThisBook || self.is_named_outside(&group, all);
-        if is_unknown && !is_named { Err(Doubtful("unknown_book")) } else { Ok(is_named) }
+        let has_asin = group.iter().all(|sound| self.known.is_asin(&sound.asin));
+        let mut says = if has_asin { Says::ThisBook } else { self.title(&group) };
+        if says == Says::Nothing && self.is_named_outside(&group, all) {
+            says = Says::ThisBook;
+        }
+        let has_other_title = matches!(says, Says::AnotherTitle | Says::AnotherVolume);
+        let are_others = |sound: &&Sound| self.known.are_others(&sound.authors);
+        if !has_asin && !has_other_title && group.iter().any(are_others) {
+            says = Says::AnotherAuthor;
+        }
+        together(says, duration)?;
+        let formats: HashSet<_> = group.iter().map(|sound| &sound.track.codec).collect();
+        if are_separate(&group) || duration == Duration::Unknown && formats.len() > 1 {
+            return Err(Doubtful("several_books"));
+        }
+        Ok(says == Says::ThisBook)
     }
 
-    fn wrong_duration(&self, group: &[&Sound]) -> Option<Shelved> {
+    fn duration(&self, group: &[&Sound]) -> Duration {
         let found: i64 = group.iter().map(|sound| sound.track.duration_ms).sum();
         let wanted = self.wanted_ms;
         let tolerance = |part: i64| TOLERANCE_MS.max(wanted / 100 * part);
-        if wanted > 0 && found < wanted - tolerance(SHORTER) {
-            let is_certain = has_a_gap(group);
-            return Some(if is_certain { Refused("too_short") } else { Doubtful("too_short") });
+        match found {
+            _ if wanted == 0 => Duration::Unknown,
+            _ if found < wanted - tolerance(SHORTER) => Duration::Wrong("too_short"),
+            _ if found > wanted + tolerance(LONGER) => Duration::Wrong("too_long"),
+            _ => Duration::Right,
         }
-        (wanted > 0 && found > wanted + tolerance(LONGER)).then_some(Doubtful("too_long"))
     }
 
     /// What the tags say. A title that all the files share is the one of the book.
@@ -235,8 +263,13 @@ impl Judge<'_> {
             albums.insert(title.to_owned());
         }
         let says: Vec<_> = albums.iter().map(|album| self.known.says(album)).collect();
-        let answers = [Says::AnotherBook, Says::Doubt, Says::ThisBook];
-        answers.into_iter().find(|answer| says.contains(answer)).unwrap_or(Says::Nothing)
+        use Says::{AnotherTitle, AnotherVolume, Doubt, LessOrMore, ThisBook};
+        let answers = [AnotherVolume, AnotherTitle, Doubt, LessOrMore, ThisBook];
+        match answers.into_iter().find(|answer| says.contains(answer)) {
+            // One title may be the end of the other one.
+            Some(LessOrMore) if albums.len() > 1 => Doubt,
+            answer => answer.unwrap_or(Says::Nothing),
+        }
     }
 
     /// Whether their only file has the name of the book, or the folder that holds these files and

@@ -10,8 +10,9 @@ use crate::{
 pub const MAX_NAME: usize = 500;
 
 const DISCS: [&str; 4] = ["cd", "disc", "disk", "disque"];
-const PARTS: [&str; 3] = ["part", "partie", "teil"];
-const VOLUMES: [&str; 9] = ["tome", "volume", "vol.", "vol", "book", "livre", "episode", "t", "#"];
+pub const PARTS: [&str; 3] = ["part", "partie", "teil"];
+pub const VOLUMES: [&str; 9] =
+    ["tome", "volume", "vol.", "vol", "book", "livre", "episode", "t", "#"];
 
 /// Without spaces around it, and not longer than `limit` bytes.
 pub fn clip(value: &str, limit: usize) -> String {

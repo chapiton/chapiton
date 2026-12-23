@@ -228,12 +228,19 @@ only `Good` is taken without a person.
   cover and `metadata.json` are always files of their own.
 - **Whoever shares the folder may change it at any time.** A file is opened without following a link, and must be the
   one that was found: same disk, same number on it, same size, same date, and a real path below the download.
-- **Everything is checked before anything is written.** A refusal has a code, and is about this release. An error of
-  the disk, a file that is not complete or a stop is an error, and is tried again.
-- **A title is compared in one pass.** What is known of the book is taken out of the text once, the longest first. If
-  the title was there and nothing remains, it is this book. With one unknown word it is a doubt, and it is refused:
-  another volume is often as long. A rule with a search through the combinations was too clever, and could take years.
-- A folder with several books gives the right one only if everything that is left out is another book.
+- **Everything is checked before anything is written.** An error of the disk, a file that is not complete or a stop is
+  an error, and is tried again.
+- **One sign alone never refuses.** There are three: the name of the release, which was accepted before, its tags and
+  its duration. `check.rs` has one table for the last two. The tags may say less than the title, "The Salt Road" for
+  "The Salt Road: A Novel", or more. Tags that name another book are a doubt if the duration is right, and a refusal if not.
+- **A doubt is not the fault of the release.** The files are whole and may be the book, so a person decides, and nothing
+  is deleted. What a person accepts goes in as it is, all the files in their order, unless one of them is broken. After
+  a refusal, the next release may be better.
+- **A title is compared in one pass.** What is known of the book is taken out of the text once, the longest first, and
+  what remains tells the rest. A number, a volume or a part that remains is always a doubt: another volume is often as
+  long. A rule with a search through the combinations was too clever, and could take years.
+- A folder with several books gives the right one only if everything that is left out is another book. There the title
+  must be alone: "Fondation et Empire" is not "Fondation".
 - **One rename shows the book.** It is made ready in a hidden folder beside its place, whose name is always the same
   for the same book. The next run removes what a crash left there. If the crash came after the rename, the next run
   finds the same book with the same files in its place, and only reads it.

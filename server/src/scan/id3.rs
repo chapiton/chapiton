@@ -9,6 +9,7 @@ use std::{
 };
 
 use super::{audio::Sound, cover, names};
+use crate::{Result, jobs::Stop};
 
 /// No frame may be larger than a picture is.
 const MAX_FRAME: u32 = cover::MAX_SIZE as u32 + 64 * 1024;
@@ -16,6 +17,27 @@ const MAX_FRAME: u32 = cover::MAX_SIZE as u32 + 64 * 1024;
 const MAX_TEXT: usize = 256 * 1024;
 /// Of the picture, among all those that a tag may hold.
 const FRONT: u8 = 3;
+/// A file has one or two. One made of thousands of them would be read for hours.
+pub const MAX_TAGS: usize = 16;
+
+/// Where the tags that start at this place end. `None` if there is no end to them. `read` gives
+/// what there is at a place, and how much of it.
+pub fn after(
+    mut at: u64,
+    stop: &Stop,
+    mut read: impl FnMut(u64, &mut [u8]) -> io::Result<usize>,
+) -> Result<Option<u64>> {
+    for _ in 0..=MAX_TAGS {
+        stop.check()?;
+        let mut head = [0; 10];
+        if read(at, &mut head)? < head.len() || !head.starts_with(b"ID3") {
+            return Ok(Some(at));
+        }
+        let footer = if head[5] & 0x10 == 0 { 0 } else { 10 };
+        at += 10 + u64::from(seven_bits(&head[6..])) + footer;
+    }
+    Ok(None)
+}
 
 /// Reads the tag that starts here, if there is one. `None` when it stops early:
 /// what was read before stays.

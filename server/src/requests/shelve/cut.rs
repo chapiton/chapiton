@@ -6,13 +6,16 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
 };
 
-use crate::{Result, jobs::Stop, scan::audio::Sound};
+use crate::{
+    Result,
+    jobs::Stop,
+    scan::{audio::Sound, id3},
+};
 
 /// In bytes for each second. The lightest codecs for speech take three times more.
 const LIGHTEST: i64 = 250;
-/// A file has one or two. One made of thousands of them would be read for hours.
-const MAX_TAGS: usize = 16;
-/// The same for the parts of a file. Some programs make one for every few seconds of sound.
+/// Some programs make a part for every few seconds of sound. A file made of millions of them would
+/// be read for hours.
 const MAX_PARTS: usize = 100_000;
 const LONGEST_OGG_PAGE: u64 = 27 + 255 + 255 * 255;
 /// Many times more than any program writes.
@@ -26,7 +29,9 @@ pub fn is_cut(file: &File, sound: &Sound, stop: &Stop) -> Result<bool> {
     if sound.codec != "pcm" && size < lightest.unsigned_abs() {
         return Ok(true);
     }
-    let Some(start) = after_tags(file)? else { return Ok(true) };
+    // Whatever the format, tags may come before the sound.
+    let start = id3::after(0, stop, |at, head| read(file, at, 10)?.as_slice().read(head))?;
+    let Some(start) = start else { return Ok(true) };
     let head = read(file, start, 12)?;
     let is_cut = match &head[..] {
         [b'f', b'L', b'a', b'C', ..] => is_flac_cut(file, start, size)?,
@@ -49,20 +54,6 @@ fn read(mut file: &File, at: u64, length: u64) -> io::Result<Vec<u8>> {
 
 fn number(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0, |number, &byte| number << 8 | u64::from(byte))
-}
-
-/// ID3 tags come before the sound, whatever the format. `None` if there are only tags.
-fn after_tags(file: &File) -> io::Result<Option<u64>> {
-    let mut at = 0;
-    for _ in 0..=MAX_TAGS {
-        let head = read(file, at, 10)?;
-        if head.len() < 10 || !head.starts_with(b"ID3") {
-            return Ok(Some(at));
-        }
-        let size = head[6..].iter().fold(0, |size, &byte| size << 7 | u64::from(byte & 0x7f));
-        at += 10 + size + if head[5] & 0x10 == 0 { 0 } else { 10 };
-    }
-    Ok(None)
 }
 
 /// Each part says its size, and the one that holds the sound ends after the end of the file.
@@ -272,7 +263,7 @@ mod tests {
         let (mp4, wav) = (b"\0\0\0\x08ftyp", b"RIFF\0\0\0\0WAVE");
         let parts = MAX_PARTS + 1;
         for (start, part, few, many) in [
-            (&b""[..], &tag[..], 2, MAX_TAGS + 1),
+            (&b""[..], &tag[..], 2, id3::MAX_TAGS + 1),
             (mp4, b"\0\0\0\x08free", 1000, parts),
             (wav, b"LIST\0\0\0\0", 1000, parts),
         ] {

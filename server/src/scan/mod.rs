@@ -25,7 +25,7 @@ pub mod book;
 pub mod cover;
 mod covers;
 mod frames;
-mod id3;
+pub(crate) mod id3;
 pub(crate) mod json;
 mod libraries;
 pub(crate) mod names;

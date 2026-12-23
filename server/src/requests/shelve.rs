@@ -31,21 +31,24 @@ pub enum Shelved {
     /// Every file can be played, but it is not certain that they are this book. The download stays
     /// where it is, and a person decides.
     ///
-    /// - `doubtful_title`: its tags say the title with other words, or only the series. It may be
-    ///   another volume, that is as long as this one.
+    /// - `doubtful_title`: its tags say a number, a volume or a part that is not the one of the
+    ///   book, or only the series, or not the exact title of a book whose duration nobody knows.
+    /// - `other_title`, `other_author`: its tags name another title or another author, and the
+    ///   duration does not. A translation and another alphabet look like this.
     /// - `too_short`: a part of the book is missing, or it is another recording.
     /// - `too_long`: there is more than this book, or it is another recording.
     /// - `several_books`: nobody can tell for sure which files are the book.
     /// - `unknown_book`: neither the files nor the catalogue say enough to recognise the book.
     Doubtful(&'static str),
-    /// The fault of the release, in a word that the page turns into a sentence, as above.
-    /// Everything else is an error, and is tried again.
+    /// The fault of the release, in a word that the page turns into a sentence. Everything else is
+    /// an error, and is tried again.
     ///
     /// - `no_audio`: there is no audio file in it.
     /// - `format_not_supported`: there are only audio files that no browser plays.
     /// - `broken_file`: a file cannot be read, or its end is missing.
-    /// - `other_title`: its tags name another book.
-    /// - `other_author`: its tags name another author.
+    /// - `other_title`: its tags name another title and the duration is wrong too, or they name
+    ///   another volume of the series.
+    /// - `other_author`: its tags name another author and the duration is wrong too.
     /// - `too_short`: the numbers of the files say that one is missing.
     /// - `several_books`: there are too many files to look at them all.
     Refused(&'static str),
