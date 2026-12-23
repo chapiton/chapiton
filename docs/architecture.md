@@ -17,6 +17,9 @@ library, and that a small home machine does not notice.
   with the scan and the backup of the day and the rest after them, then 16 clients that read the list, search and open
   books. Each has its line, because a job counts in the budget too. CI refuses a change that goes over the budget. To
   raise the limit, say why in the commit.
+- **The image is built with musl.** On 10,000 books the server takes 3 MiB less than with glibc, at rest and at most, and
+  a page takes 1 ms more. Closing the readers that rest saves 1 MiB more, but a page then takes three times as long.
+- The folders of single books are watched only if all of them fit in the limit: 2,000 folders cost 1.4 MiB.
 - On a Mac the bench shows more than on Linux. The certificates and the watch of the folders load frameworks of the
   system, about 5 MiB, and its allocator keeps most of what a job gave back.
 
