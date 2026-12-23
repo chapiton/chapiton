@@ -285,7 +285,7 @@ fn prowlarr(state: &mut Programs, path: &str, seen: &Seen) -> Response {
             };
             answer(there.map(release).collect())
         }
-        "/1/download" => {
+        "/1/download" | "/2/download" => {
             state.done.push("prowlarr file".to_owned());
             if state.down.contains(&"file") {
                 return failure(500, json!({ "message": "hush" }));
@@ -1177,6 +1177,33 @@ async fn the_rule_of_a_tracker_is_for_this_tracker() {
         assert_eq!(put(path, body.clone()).await, expected, "{body}");
     }
     assert!(put("/requests/trackers/1", json!({ "programs": ["other"] })).await.is_client_error());
+}
+
+/// A tracker counts each fetch, even of what nobody may use.
+#[tokio::test]
+async fn a_private_torrent_that_no_program_may_have_is_not_fetched() {
+    let mut private = known("Good one", 'a');
+    INFO_HASH.clone_into(&mut private.hash);
+    private.indexer = 2;
+    let world = World::with(&["prowlarr", "torbox"], vec![private]).await;
+    let rule = json!({ "programs": ["qbittorrent", "torbox"] });
+    world.admin(Method::PUT, "/requests/trackers/2", rule).await;
+    world.ask(SALT).await;
+    for searches in 1..=5 {
+        world.until(&format!("(select searches = {searches} from request)")).await;
+        let detail = &world.first().await["detail"];
+        assert_eq!(*detail, json!({ "service": "torbox", "problem": "private_torrent" }));
+        world.next_job().await;
+    }
+    assert_eq!(world.programs(|programs| programs.count("prowlarr file")), 0);
+
+    // qBittorrent is there now.
+    world.set("qbittorrent").await;
+    world.next_job().await;
+    world.until_state("downloading").await;
+    assert_eq!(world.first().await["download"]["program"], "qbittorrent");
+    assert_eq!(world.programs(|programs| programs.count("prowlarr file")), 1);
+    world.no_secret_came_out().await;
 }
 
 /// Prowlarr may take a minute to give a torrent. What an administrator takes back

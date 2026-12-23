@@ -761,8 +761,27 @@ async fn programs_of(app: &App, found: &Found) -> Result<(Rule, Vec<Program>)> {
     Ok((rule, programs))
 }
 
+/// Those that may have this release now, in their order.
+fn allowed(
+    found: &Found,
+    rule: &Rule,
+    mut programs: Vec<Program>,
+    is_private: bool,
+) -> Vec<Program> {
+    if is_private && private_to_torbox(rule) == PrivateToTorbox::Refused {
+        programs.retain(|program| *program != Program::Torbox);
+    }
+    // Those before the one that was asked said no. If TorBox was asked and may
+    // not have it any more, all the others are asked again.
+    if let Some(at) = programs.iter().position(|program| Some(*program) == found.asked) {
+        programs.drain(..at);
+    }
+    programs
+}
+
 /// Gives a release to the first program that takes it.
 async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
+    const PRIVATE: Step = Step::Unusable((Service::Torbox, Problem::PrivateTorrent));
     let not_set = |rule: &Rule| {
         let service = rule.programs.last().map_or(Service::Qbittorrent, |one| one.service());
         Ok(Step::Unusable((service, Problem::NotSet)))
@@ -770,6 +789,10 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
     let (rule, set) = programs_of(app, &found).await?;
     if set.is_empty() {
         return not_set(&rule);
+    }
+    // A tracker counts each fetch: what is known now is not learned with one.
+    if allowed(&found, &rule, set, found.private).is_empty() {
+        return Ok(PRIVATE);
     }
     let torrent = match prowlarr::torrent(app, &found.link).await {
         Ok(torrent) => torrent,
@@ -781,22 +804,13 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
     // Prowlarr may take a minute, and so may the turn of this release: only what an
     // administrator says now counts.
     let turn = app.requests.0.programs.lock().await;
-    let (rule, mut programs) = programs_of(app, &found).await?;
-    if programs.is_empty() {
+    let (rule, set) = programs_of(app, &found).await?;
+    if set.is_empty() {
         return not_set(&rule);
     }
     let is_private = torrent.is_private() || found.private;
-    if is_private && private_to_torbox(&rule) == PrivateToTorbox::Refused {
-        programs.retain(|program| *program != Program::Torbox);
-    }
-    // Those before the one that was asked said no. If TorBox was asked and may
-    // not have it any more, all the others are asked again.
-    if let Some(at) = programs.iter().position(|program| Some(*program) == found.asked) {
-        programs.drain(..at);
-    }
-    let Some(last) = programs.last().copied() else {
-        return Ok(Step::Unusable((Service::Torbox, Problem::PrivateTorrent)));
-    };
+    let programs = allowed(&found, &rule, set, is_private);
+    let Some(last) = programs.last().copied() else { return Ok(PRIVATE) };
     let mut refusal = None;
     for program in programs {
         // The one before may have taken a minute to say no.
@@ -819,7 +833,7 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
     drop(turn);
     match refusal {
         Some((service, problem)) => blame(app, request, &found, service, problem).await,
-        None => Ok(Step::Unusable((Service::Torbox, Problem::PrivateTorrent))),
+        None => Ok(PRIVATE),
     }
 }
 
