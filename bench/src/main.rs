@@ -62,42 +62,46 @@ fn main() -> Outcome<()> {
 
     let mut server = Server::start(&binary, books.path(), data.path())?;
     let first = server.wait_for_jobs(data.path(), &["scan"])?;
+    let first_idle = server.rest()?;
     let first_peak = server.peak;
     drop(server);
 
     let token = next_day(data.path())?;
     let mut server = Server::start(&binary, books.path(), data.path())?;
     let start = server.wait_for_jobs(data.path(), &["backup", "scan"])?;
-    std::thread::sleep(Duration::from_secs(1));
-    let idle = server.memory()?;
+    let idle = server.rest()?;
     let start_peak = server.peak;
 
     let clients: Vec<_> = (0..CLIENTS)
         .map(|_| {
             let (base, token) = (server.base.clone(), token.clone());
-            std::thread::spawn(move || walk(&base, &token))
+            std::thread::spawn(move || use_all(&base, &token))
         })
         .collect();
     while clients.iter().any(|client| !client.is_finished()) {
         server.memory()?;
         std::thread::sleep(Duration::from_millis(20));
     }
-    let mut times = Vec::new();
+    let mut times = [const { Vec::new() }; 3];
     for client in clients {
-        times.extend(client.join().map_err(|_| "a client panicked")??);
+        let client = client.join().map_err(|_| "a client panicked")??;
+        times.iter_mut().zip(client).for_each(|(all, of_one)| all.extend(of_one));
     }
-    std::thread::sleep(Duration::from_secs(1));
-    let after = server.memory()?;
-    times.sort_unstable();
-    let at = |share: f64| times[((times.len() - 1) as f64 * share) as usize];
+    let after = server.rest()?;
 
-    println!("{BOOKS} books, {CLIENTS} clients, {} pages read", times.len());
-    println!("time per page   median {:.1?}, 99% under {:.1?}", at(0.5), at(0.99));
+    println!("{BOOKS} books, {CLIENTS} clients");
+    for (name, times) in ["page of a list", "search", "book"].iter().zip(&mut times) {
+        times.sort_unstable();
+        let at = |share: f64| times[((times.len() - 1) as f64 * share) as usize];
+        println!("{name:15} median {:.1?}, 99% under {:.1?}", at(0.5), at(0.99));
+    }
     println!("first scan      {first:.1?}, at most {first_peak:.1} MiB (limit {PEAK_MIB})");
+    println!("  at rest after {first_idle:.1} MiB (limit {IDLE_MIB})");
     println!("start           {start:.1?}, at most {start_peak:.1} MiB (limit {PEAK_MIB})");
-    println!("memory at rest  {idle:.1} MiB (limit {IDLE_MIB}), {after:.1} MiB after the clients");
-    println!("memory at most  {:.1} MiB (limit {PEAK_MIB})", server.peak);
-    if idle > IDLE_MIB || first_peak.max(server.peak) > PEAK_MIB {
+    println!("  at rest after {idle:.1} MiB (limit {IDLE_MIB})");
+    println!("clients         at most {:.1} MiB (limit {PEAK_MIB})", server.peak);
+    println!("  at rest after {after:.1} MiB");
+    if first_idle.max(idle) > IDLE_MIB || first_peak.max(server.peak) > PEAK_MIB {
         return Err("the server uses more memory than its budget".into());
     }
     Ok(())
@@ -154,6 +158,12 @@ impl Server {
         let (now, peak) = memory(self.child.id())?;
         self.peak = self.peak.max(peak);
         Ok(now)
+    }
+
+    /// Once it has nothing more to do.
+    fn rest(&mut self) -> Outcome<f64> {
+        std::thread::sleep(Duration::from_secs(1));
+        self.memory()
     }
 
     /// Returns how long the first of each of these jobs took to end.
@@ -241,25 +251,36 @@ fn next_day(data: &Path) -> Outcome<String> {
     Ok(token)
 }
 
-/// Reads the whole library page by page and returns the time of each page.
-fn walk(base: &str, token: &str) -> Outcome<Vec<Duration>> {
+/// Reads the whole library page by page. For each page, searches the title of its
+/// first book and opens that one. Returns the times of the three.
+fn use_all(base: &str, token: &str) -> Outcome<[Vec<Duration>; 3]> {
     let agent = ureq::Agent::new_with_defaults();
-    let (mut times, mut books, mut after) = (Vec::new(), 0, None::<String>);
-    loop {
-        let mut request = agent
-            .get(format!("{base}/api/v1/libraries/1/items"))
-            .header("authorization", format!("Bearer {token}"));
-        if let Some(cursor) = &after {
-            request = request.query("after", cursor);
-        }
+    let get = |path: &str, query: Option<(&str, &str)>, times: &mut Vec<Duration>| {
+        let request = agent
+            .get(format!("{base}/api/v1/{path}"))
+            .header("authorization", format!("Bearer {token}"))
+            .query_pairs(query);
         let start = Instant::now();
         let body = request.call()?.body_mut().read_to_string()?;
         times.push(start.elapsed());
-        let page: Value = serde_json::from_str(&body)?;
+        Outcome::Ok(serde_json::from_str::<Value>(&body)?)
+    };
+    let [mut pages, mut searches, mut shown] = [const { Vec::new() }; 3];
+    let (mut books, mut after) = (0, None::<String>);
+    loop {
+        let query = after.as_deref().map(|after| ("after", after));
+        let page = get("libraries/1/items", query, &mut pages)?;
         books += page["items"].as_array().map_or(0, Vec::len);
+        let first = &page["items"][0];
+        let title = first["title"].as_str().ok_or("a page without books")?;
+        let found = get("search", Some(("q", title)), &mut searches)?;
+        let book = get(&format!("items/{}", first["id"]), None, &mut shown)?;
+        if found["books"][0]["id"] != first["id"] || book["title"] != title {
+            return Err(format!("{title} is not found").into());
+        }
         match page["next"].as_str() {
             Some(next) => after = Some(next.to_owned()),
-            None if books == BOOKS => return Ok(times),
+            None if books == BOOKS => return Ok([pages, searches, shown]),
             None => return Err(format!("read {books} books instead of {BOOKS}").into()),
         }
     }

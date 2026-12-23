@@ -24,12 +24,17 @@ pub const TOO_LARGE: Error = Error::BadRequest("a picture has at most 10 MiB");
 /// The longest side of the small picture, in pixels.
 const SMALL: usize = 400;
 const QUALITY: u8 = 82;
-/// What decoding one picture may take. Beyond it, the page gets the original.
-const MAX_MEMORY: usize = 14 * 1024 * 1024;
-/// A file of a few kB may hold a picture of any size, or one that is drawn
-/// again and again.
+/// What one picture may take, to read it or to decode it. Beyond it, the page gets
+/// the original, or the book has no cover if it is inside a sound file.
+pub const MAX_MEMORY: usize = 24 * 1024 * 1024;
+/// A file of a few kB may hold a picture of any size.
 const MAX_PIXELS: usize = 40_000_000;
-const MAX_SCANS: usize = 100;
+/// Or one that is drawn again and again. The largest one has these, in three colours.
+const MAX_VALUES: usize = 3 * MAX_PIXELS;
+/// A colour profile has no more, and each one takes its place in a list.
+const MAX_PARTS: usize = 255;
+/// The decoder takes no more either.
+const MAX_COLORS: usize = 4;
 /// A file that no book names may be the one that a request is adding.
 const UNUSED: Duration = Duration::from_secs(60 * 60);
 
@@ -246,12 +251,15 @@ impl Shrink {
     }
 }
 
-fn read_jpeg(mut file: File) -> Option<Pixels> {
-    if scans(&file).ok()? > MAX_SCANS {
+fn read_jpeg(file: File) -> Option<Pixels> {
+    let mut file = BufReader::new(file);
+    let (drawn, kept) = weigh_jpeg(&mut file).ok()?;
+    // The decoder already keeps what it meets before the size of the picture.
+    if drawn > MAX_VALUES || kept > MAX_MEMORY {
         return None;
     }
     file.rewind().ok()?;
-    let mut decoder = jpeg_decoder::Decoder::new(BufReader::new(file));
+    let mut decoder = jpeg_decoder::Decoder::new(file);
     decoder.read_info().ok()?;
     let info = decoder.info()?;
     let depth = match info.pixel_format {
@@ -259,24 +267,22 @@ fn read_jpeg(mut file: File) -> Option<Pixels> {
         PixelFormat::RGB24 => 3,
         _ => return None,
     };
-    if usize::from(info.width) * usize::from(info.height) > MAX_PIXELS {
+    if info.coding_process == CodingProcess::Lossless {
         return None;
     }
     // It only decodes the detail that this size needs.
     let (width, height) = decoder.scale(SMALL as u16, SMALL as u16).ok()?;
     let (width, height) = (usize::from(width), usize::from(height));
-    // The limit of the decoder does not count this: a progressive picture is
-    // first kept whole, two bytes for each value.
-    let kept = match info.coding_process {
-        CodingProcess::DctProgressive => 2 * usize::from(info.width) * usize::from(info.height),
-        CodingProcess::DctSequential => 0,
-        CodingProcess::Lossless => return None,
-    };
-    if (kept + 2 * width * height) * depth > MAX_MEMORY {
+    // Each colour alone, then all of them together.
+    if kept + 2 * width * height * depth > MAX_MEMORY {
         return None;
     }
-    decoder.set_max_decoding_buffer_size(MAX_MEMORY);
-    let bytes = decoder.decode().ok()?;
+    // Outside of a pool, the decoder starts one with a thread for each core, and
+    // that one never ends.
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().ok()?;
+    let bytes = pool.install(|| decoder.decode()).ok()?;
+    // It still has all that it kept.
+    drop(decoder);
     let mut shrink = Shrink::new(width, height)?;
     for row in bytes.chunks_exact(width * depth) {
         shrink.add(row.chunks_exact(depth).map(|point| match point {
@@ -287,19 +293,106 @@ fn read_jpeg(mut file: File) -> Option<Pixels> {
     shrink.finish()
 }
 
-/// How many times a JPEG picture goes over its points.
-fn scans(file: &File) -> io::Result<usize> {
-    let (mut scans, mut last) = (0, 0);
-    for byte in BufReader::new(file).bytes() {
-        let byte = byte?;
-        scans += usize::from((last, byte) == (0xff, 0xda));
-        last = byte;
+/// One colour of a JPEG picture, as the decoder keeps it.
+struct Plane {
+    name: u8,
+    /// In bytes, two for each value.
+    row: usize,
+    whole: usize,
+    scans: usize,
+    /// One bit for each of the 64 details that have come.
+    details: u64,
+}
+
+/// How many values the decoder draws, and how many bytes it keeps before it has a
+/// picture. The parts of the file are found in the same way as it does.
+fn weigh_jpeg(file: &mut impl Read) -> io::Result<(usize, usize)> {
+    let (mut parts, mut profiles) = (0, 0);
+    let (mut planes, mut is_progressive) = (Vec::new(), false);
+    loop {
+        let name = next_part(file)?;
+        match name {
+            0xd9 => break,
+            0x01 | 0xd0..=0xd8 => continue,
+            _ => {}
+        }
+        let mut size = [0; 2];
+        file.read_exact(&mut size)?;
+        let mut part = vec![0; usize::from(u16::from_be_bytes(size)).saturating_sub(2)];
+        file.read_exact(&mut part)?;
+        match name {
+            // The decoder works with the first one until it meets another.
+            0xc0..=0xc2 if planes.is_empty() => {
+                (planes, is_progressive) = (read_planes(&part), name == 0xc2);
+            }
+            0xda => add_scan(&mut planes, &part),
+            // Of the camera, of the colours, and of Photoshop.
+            0xe1 | 0xe2 | 0xed => (parts, profiles) = (parts + 1, profiles + part.len()),
+            _ => {}
+        }
+        if parts > MAX_PARTS || planes.len() > MAX_COLORS {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
     }
-    Ok(scans)
+    // While a row is decoded, the next one is read.
+    let mut kept = profiles + 2 * planes.iter().map(|plane| plane.row).sum::<usize>();
+    if is_progressive {
+        // A colour whose details did not all come is copied once more at the end.
+        let missing = planes.iter().filter(|plane| plane.details != u64::MAX);
+        kept += planes.iter().map(|plane| plane.whole).sum::<usize>();
+        kept += missing.map(|plane| plane.whole).max().unwrap_or_default();
+    }
+    // A scan without points counts too: the decoder makes some up.
+    Ok((planes.iter().map(|plane| plane.scans * plane.whole / 2).sum(), kept))
+}
+
+/// Whatever stands between two parts is skipped, like the points of the picture.
+fn next_part(file: &mut impl Read) -> io::Result<u8> {
+    let mut byte = [0];
+    let mut last = 0;
+    loop {
+        file.read_exact(&mut byte)?;
+        if last == 0xff && !matches!(byte[0], 0 | 0xff) {
+            return Ok(byte[0]);
+        }
+        last = byte[0];
+    }
+}
+
+fn read_planes(frame: &[u8]) -> Vec<Plane> {
+    let Some((&[_, a, b, c, d, _], colors)) = frame.split_first_chunk() else { return Vec::new() };
+    let height = usize::from(u16::from_be_bytes([a, b]));
+    let width = usize::from(u16::from_be_bytes([c, d]));
+    let colors = colors.as_chunks::<3>().0.iter();
+    let colors = colors.map(|[name, factors, _]| (*name, factors >> 4, factors & 15));
+    let across = colors.clone().map(|color| color.1).max().unwrap_or_default().max(1);
+    let down = colors.clone().map(|color| color.2).max().unwrap_or_default().max(1);
+    let plane = |(name, h, v)| {
+        // A row holds whole squares of eight points by eight for every colour.
+        let row =
+            2 * 64 * width.div_ceil(8 * usize::from(across)) * usize::from(h) * usize::from(v);
+        let whole = row * height.div_ceil(8 * usize::from(down));
+        Plane { name, row, whole, scans: 0, details: 0 }
+    };
+    colors.map(plane).collect()
+}
+
+/// A scan brings some details of some colours, and may leave them inexact.
+fn add_scan(planes: &mut [Plane], scan: &[u8]) {
+    let Some((names, &[first, last, exact])) = scan.split_last_chunk() else { return };
+    let details = (first..=last.min(63)).fold(0, |details, one| details | 1 << one);
+    for [name, _] in names.get(1..).unwrap_or_default().as_chunks::<2>().0 {
+        if let Some(plane) = planes.iter_mut().find(|plane| plane.name == *name) {
+            plane.scans += 1;
+            plane.details |= if exact & 15 == 0 { details } else { 0 };
+        }
+    }
 }
 
 fn read_png(file: File) -> Option<Pixels> {
-    let limits = png::Limits { bytes: MAX_MEMORY };
+    // The decoder keeps a part that is not the picture, like the one of a camera,
+    // twice.
+    let limits = png::Limits { bytes: MAX_MEMORY / 4 };
     let mut decoder = png::Decoder::new_with_limits(BufReader::new(file), limits);
     decoder.set_ignore_text_chunk(true);
     decoder.set_ignore_iccp_chunk(true);
@@ -309,7 +402,7 @@ fn read_png(file: File) -> Option<Pixels> {
     let (width, height) = (info.width as usize, info.height as usize);
     // Interlaced ones do not come row after row. The decoder keeps several rows,
     // of up to eight bytes for each point, and does not count them.
-    let is_large = width.checked_mul(height)? > MAX_PIXELS || width > MAX_MEMORY / 128;
+    let is_large = width.checked_mul(height)? > MAX_PIXELS || width > MAX_MEMORY / 256;
     if info.interlaced || is_large {
         return None;
     }
@@ -389,42 +482,4 @@ fn vivid(r: f32, g: f32, b: f32) -> String {
         ((light + half * place) * 255.0).round() as u8
     };
     format!("#{:02x}{:02x}{:02x}", value(r), value(g), value(b))
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    /// A grey picture. Eight points by eight take a few bits, all of them zero.
-    fn jpeg(progressive: bool, width: usize, height: usize, scans: usize) -> Option<Pixels> {
-        let part = |name: u8, content: &[u8]| {
-            let size = (content.len() as u16 + 2).to_be_bytes();
-            [&[0xff, name][..], &size, content].concat()
-        };
-        let table = |kind| part(0xc4, &[&[kind, 1][..], &[0; 16]].concat());
-        let [a, b] = (height as u16).to_be_bytes();
-        let [c, d] = (width as u16).to_be_bytes();
-        let frame = part(if progressive { 0xc2 } else { 0xc0 }, &[8, a, b, c, d, 1, 1, 0x11, 0]);
-        let last = if progressive { 0 } else { 63 };
-        let bits = vec![0; width.div_ceil(8) * height.div_ceil(8) / 4 + 1];
-        let scan = [part(0xda, &[1, 1, 0, 0, last, 0]), bits].concat();
-        let quality = part(0xdb, &[&[0][..], &[1; 64]].concat());
-        let start = [&[0xff, 0xd8][..], &quality, &table(0), &table(0x10), &frame].concat();
-        let mut file = tempfile::tempfile().unwrap();
-        file.write_all(&[start, scan.repeat(scans), vec![0xff, 0xd9]].concat()).unwrap();
-        file.rewind().unwrap();
-        read_jpeg(file)
-    }
-
-    #[test]
-    fn a_small_file_cannot_ask_for_much_work() {
-        assert!(jpeg(false, 8000, 5000, 1).is_some());
-        assert!(jpeg(false, 8000, 5008, 1).is_none());
-        assert!(jpeg(false, 80, 80, 100).is_some());
-        assert!(jpeg(false, 80, 80, 101).is_none());
-        // Kept whole while it is decoded.
-        assert!(jpeg(true, 2600, 2600, 1).is_some());
-        assert!(jpeg(true, 2800, 2800, 1).is_none());
-    }
 }

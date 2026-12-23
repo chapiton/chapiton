@@ -12,14 +12,16 @@ argon2 = "0.6"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4"
-# Without its default feature, which starts a pool of threads.
-jpeg-decoder = { version = "0.3", default-features = false }
+# With its default feature, or the rows of a picture wait in a queue without end.
+jpeg-decoder = "0.3"
 jpeg-encoder = "0.7"
 lofty = "0.26"
 # Chapters inside MP4 files, which lofty does not read.
 mp4ameta = "0.13"
 notify = "9"
 png = "0.18"
+# Only to keep the decoder of JPEG pictures on one thread.
+rayon = "1"
 # The one HTTP client of the server. The TorBox SDK brings it anyway.
 reqwest = { version = "0.13", default-features = false, features = ["form", "json", "multipart", "query", "rustls", "stream"] }
 rusqlite.workspace = true
