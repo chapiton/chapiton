@@ -86,7 +86,9 @@
 		{/each}
 		{#if removed && others}
 			<p>{text.stillIn}</p>
-			<Button kind="quiet" href="/account#devices">{text.seeDevices}</Button>
+			<Button kind="quiet" href="/account#devices" data-sveltekit-replacestate>
+				{text.seeDevices}
+			</Button>
 		{/if}
 		{#if possible}
 			<Button kind="other" icon="key" busy={work.busy} onclick={() => work.run(add)}>

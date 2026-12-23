@@ -7,7 +7,7 @@ export const text = inLanguage({
 		passwordHint: '8 caractères au moins. Une phrase est plus facile à retenir.',
 		createPasskey: 'Créer une clé d’accès',
 		how: 'Avec votre visage, votre empreinte ou le code de cet appareil. Rien à retenir.',
-		onlyHere: (address: string) => `Elle marchera seulement à cette adresse : ${address}.`,
+		onlyHere: (address: string) => `La clé marchera seulement à cette adresse : ${address}.`,
 		choosePassword: 'Choisir un mot de passe',
 		passwordTitle: 'Choisissez un mot de passe',
 		passwordFor: (name: string) => `Pour le compte de ${name}.`,
@@ -139,7 +139,7 @@ export const text = inLanguage({
 		// Before something that matters
 		proof: 'C’est bien vous ?',
 		proofIntro:
-			'Pour protéger votre compte, il faut le montrer encore une fois. La suite se fera toute seule.',
+			'Pour protéger votre compte, montrez encore une fois que c’est vous. La suite se fera toute seule.',
 		proofWrong: 'Ce n’est pas votre mot de passe.',
 		proofRefused: 'Cette clé d’accès n’est pas celle de votre compte. Essayez avec une autre.',
 		noProof:
@@ -152,7 +152,7 @@ export const text = inLanguage({
 		passwordHint: 'At least 8 characters. A sentence is easier to remember.',
 		createPasskey: 'Create a passkey',
 		how: 'With your face, your fingerprint or the code of this device. Nothing to remember.',
-		onlyHere: (address) => `It will only work at this address: ${address}.`,
+		onlyHere: (address) => `The passkey will only work at this address: ${address}.`,
 		choosePassword: 'Choose a password',
 		passwordTitle: 'Choose a password',
 		passwordFor: (name) => `For the account of ${name}.`,
@@ -274,7 +274,7 @@ export const text = inLanguage({
 		disconnected: 'Device disconnected',
 
 		proof: 'Is it really you?',
-		proofIntro: 'To protect your account, show it once more. The rest will follow by itself.',
+		proofIntro: 'To protect your account, show once more that it is you. The rest will follow by itself.',
 		proofWrong: 'This is not your password.',
 		proofRefused: 'This passkey is not one of your account. Try another one.',
 		noProof:

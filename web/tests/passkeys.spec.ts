@@ -596,6 +596,7 @@ test('after a passkey is removed, the devices that are still in', async ({
 }) => {
 	await addAuthenticator(page);
 	await setUp(page, chapiton);
+	await page.goto('/requests');
 	await page.goto('/account');
 	const removeOne = async () => {
 		await page.getByRole('button', { name: /^Retirer/ }).click();
@@ -615,6 +616,9 @@ test('after a passkey is removed, the devices that are still in', async ({
 	await devices.click();
 	await expect(page.getByRole('heading', { name: 'Appareils connectés' })).toBeInViewport();
 	await expect(page.getByRole('heading', { name: 'Appareils connectés' })).toBeFocused();
+	// This was a place in the page, not another one.
+	await page.getByRole('button', { name: 'Retour' }).click();
+	await expect(page.getByRole('heading', { name: 'Demandes' })).toBeVisible();
 });
 
 test('nothing goes on for whoever leaves without a proof', async ({ page, chapiton, visitor }) => {
