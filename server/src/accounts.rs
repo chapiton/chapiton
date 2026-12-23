@@ -271,6 +271,16 @@ fn check_name(name: &str) -> Result<(String, String)> {
     Ok((name.to_owned(), key))
 }
 
+/// The same, for a new account.
+fn free_name(connection: &Connection, name: &str) -> Result<(String, String)> {
+    let (name, key) = check_name(name)?;
+    let sql = "select exists (select 1 from user where key = ?1)";
+    if connection.query_row(sql, [&key], |row| row.get(0))? {
+        return Err(Error::Conflict("this name is taken"));
+    }
+    Ok((name, key))
+}
+
 fn check_password(password: &str) -> Result<()> {
     if password.chars().count() < MIN_PASSWORD {
         return Err(Error::BadRequest("a password has at least 8 characters"));
@@ -359,12 +369,7 @@ pub(crate) fn create_user_for(
             None => return Err(Error::Proof),
         }
     }
-    let (name, key) = check_name(name)?;
-    let taken: bool =
-        t.query_row("select exists (select 1 from user where key = ?1)", [&key], |r| r.get(0))?;
-    if taken {
-        return Err(Error::Conflict("this name is taken"));
-    }
+    let (name, key) = free_name(t, name)?;
     t.execute(
         "insert into user (name, key, password, role, created_at) values (?1, ?2, ?3, ?4, ?5)",
         params![name, key, hash, role.name(), now_ms()],

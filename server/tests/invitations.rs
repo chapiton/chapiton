@@ -297,6 +297,19 @@ async fn a_new_way_in_leaves_nothing_of_the_old_ones() {
     assert_eq!(sign_in_with(&server, &of_admin).await.status, StatusCode::OK, "nobody else");
 }
 
+/// The code still works then. Whoever has one could keep all the places where a password
+/// waits, as long as they want.
+#[tokio::test]
+async fn a_name_that_is_taken_is_said_before_the_password_is_hashed() {
+    let server = Server::start().await;
+    let code = invite(&server, json!({ "name": "Max" })).await;
+    let many = join_all((0..40).map(|_| accept(&server, &code, "listener"))).await;
+    for answer in many {
+        assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.json());
+    }
+    assert!(works(&server, &code).await);
+}
+
 /// The one who shows it may have opened it on their own device first.
 #[tokio::test]
 async fn an_invitation_ends_the_session_of_the_device_that_uses_it() {
