@@ -2,14 +2,16 @@
 //!
 //! No rule tells which words make another book: "Fondation et Empire" is not "Fondation", and "(1
 //! of 5)" is not "(2 of 5)". So what is known of the book is taken out of the text, once, and the
-//! text names the book only if its title was there and nothing remains.
+//! text names the book only if its title was there and nothing remains. What remains beside the
+//! title makes a longer one, which is another book. Behind a mark, as in "Fondation [French]", it
+//! may be a note.
 
 use std::{cmp::Reverse, collections::HashSet};
 
 use crate::{
     metadata::Metadata,
     scan::names::{PARTS, VOLUMES},
-    text::key,
+    text::{fold, key},
 };
 
 /// Words that say nothing of which book it is.
@@ -45,6 +47,11 @@ const NUMBERS: [&str; 17] = [
 /// What programs write instead of an author.
 const NOBODY: [&str; 6] =
     ["various", "various artists", "audible", "audiobook", "audiobooks", "livre audio"];
+/// What ends a name. A sign that is not here joins two words: "Dune & Co" is one name.
+const MARKS: [char; 24] = [
+    ',', ';', ':', '!', '?', '(', ')', '[', ']', '{', '}', '<', '>', '/', '\\', '|', '"', '«', '»',
+    '“', '”', '–', '—', '*',
+];
 /// Longer than any title with all its notes.
 const MAX_WORDS: usize = 60;
 /// Of people, or of series. Nobody writes more of them in a title.
@@ -57,9 +64,9 @@ pub enum Says {
     ThisBook,
     /// No title at all: a name of a person, or a note.
     Nothing,
-    /// The start of the title, or other words beside it. It does not say another book.
+    /// The start of the title, or other words behind a mark. It does not say another book.
     LessOrMore,
-    /// Another number, volume or part, or only the series.
+    /// Another number, volume or part, only the series, or a longer title.
     Doubt,
     /// The series with the number of another volume, and not the title.
     AnotherVolume,
@@ -133,7 +140,8 @@ impl Known {
     }
 
     pub fn says(&self, text: &str) -> Says {
-        let mut left = words(text);
+        let names = names(text);
+        let mut left = names.concat();
         if left.iter().any(|word| self.is_asin(word)) {
             return Says::ThisBook;
         }
@@ -149,6 +157,7 @@ impl Known {
             left[at - usize::from(is_volume)..at + phrase.len()].fill(String::new());
             found.insert(*kind);
         }
+        let is_longer = self.is_in_longer_name(&names, &left);
         let is_volume = |pair: &[String]| is_one_of(&VOLUMES, &pair[0]) && is_number(&pair[1]);
         let has_other_number = !found.contains(&Kind::Number) && left.windows(2).any(is_volume);
         left.retain(|word| !word.is_empty());
@@ -165,7 +174,7 @@ impl Known {
         } else if has_title || has_start {
             // "Saga: The Sea" is not "Saga: The Wind", which starts the same.
             let has_other_end = !has_title && left.iter().any(|word| self.is_foreign(word));
-            if is_counted || has_other_end { Says::Doubt } else { Says::LessOrMore }
+            if is_counted || has_other_end || is_longer { Says::Doubt } else { Says::LessOrMore }
         } else if has_words {
             Says::AnotherTitle
         } else if is_known && !has_series && !has_number {
@@ -173,6 +182,23 @@ impl Known {
         } else {
             Says::Doubt
         }
+    }
+
+    /// Whether what is left has words of a name that holds the title. The title may also be alone in
+    /// another name: "Dune: Children of Dune".
+    fn is_in_longer_name(&self, names: &[Phrase], left: &[String]) -> bool {
+        let all = names.concat();
+        let is_left = |word: &String| !word.is_empty() && !is_one_of(&NOTES, word);
+        let titles = self.phrases.iter().filter(|(kind, _)| *kind == Kind::Title);
+        titles.flat_map(|(_, title)| places(&all, title)).any(|(from, to)| {
+            let mut end = 0;
+            names.iter().any(|name| {
+                let start = end;
+                end += name.len();
+                let is_beside = start < to && from < end;
+                is_beside && (start..end).any(|at| !(from..to).contains(&at) && is_left(&left[at]))
+            })
+        })
     }
 
     /// Whether this word is not in the title.
@@ -196,7 +222,14 @@ impl Known {
 }
 
 fn place(words: &[String], phrase: &[String]) -> Option<usize> {
-    words.windows(phrase.len().max(1)).position(|words| words == phrase)
+    places(words, phrase).next().map(|(start, _)| start)
+}
+
+/// Where this phrase starts and ends, each time that it is there.
+fn places(words: &[String], phrase: &[String]) -> impl Iterator<Item = (usize, usize)> {
+    let length = phrase.len();
+    let places = words.windows(length.max(1)).enumerate();
+    places.filter(move |(_, words)| *words == phrase).map(move |(at, _)| (at, at + length))
 }
 
 fn is_number(word: &str) -> bool {
@@ -212,6 +245,16 @@ fn counts(word: &str) -> bool {
     let is_roman = word.chars().all(|c| "ivx".contains(c));
     let is_number = word.contains(char::is_numeric) || is_roman || is_one_of(&NUMBERS, word);
     is_one_of(&VOLUMES, word) || is_one_of(&PARTS, word) || is_number && !is_one_of(&NOTES, word)
+}
+
+/// The words of each name in a text: a mark ends a name, or a dash with a space beside it.
+fn names(text: &str) -> Vec<Phrase> {
+    if !text.contains(char::is_alphanumeric) {
+        return vec![words(text)];
+    }
+    let text = fold(text).replace(['_', '.'], " ");
+    let parts = text.split(MARKS).flat_map(|part| part.split(" -"));
+    parts.flat_map(|part| part.split("- ")).map(words).collect()
 }
 
 /// Without the zeros of "02", and "T02" is "tome 2".
@@ -289,10 +332,14 @@ mod tests {
                 Says::LessOrMore,
                 &[
                     "Le Phare [French]",
-                    "Le Phare et la Mer",
-                    "Le Phare Le Phare",
+                    "Le Phare - Le Phare",
                     "Le Phare - Intégrale",
-                    "Le Phare lu par Luc Martin [MP3]",
+                    "Le Phare_-_lu par Luc Martin [MP3]",
+                    "Le Phare- lu par Luc Martin",
+                    "Le Phare -lu par Luc Martin",
+                    "Le Phare audiobook [French]",
+                    "Le Phare, lu par Luc Martin",
+                    "Le Phare - 2019 - Luc Martin",
                     "Le Phare (Livre audio) [French]",
                     "Les Marées, Tome 1 - Le Phare [French]",
                     "[French] Le Phare T01 (2019)",
@@ -322,6 +369,7 @@ mod tests {
                     "Le Phare [B0TEST0002]",
                     "Le Phare 2020",
                     "Le Phare 1 1",
+                    "Le Phare Le Phare",
                 ],
             ),
             (
@@ -377,13 +425,61 @@ mod tests {
         for (text, says) in [
             ("Les Marées - Tome 1 - Le Phare", Says::LessOrMore),
             ("Les Marées : La Pluie", Says::Doubt),
-            ("Les Marées : Le Phare et la Mer", Says::LessOrMore),
+            ("Les Marées : Le Phare [French]", Says::LessOrMore),
         ] {
             assert_eq!(known.says(text), says, "{text}");
         }
         for title in ["(Le Phare)", ": Le Phare", ":"] {
             let known = Known::new(&book(title, "", ""));
             assert_ne!(known.says("La Pluie"), Says::LessOrMore, "{title}");
+        }
+    }
+
+    /// The words behind a mark are about the book, the others are in its title.
+    #[test]
+    fn a_longer_title_is_another_one() {
+        for (title, texts) in [
+            (
+                "Le Phare",
+                &[
+                    "Le Phare et la Mer",
+                    "L'Enfant du Phare / Le Phare et la Mer",
+                    "Le Phare & Cie",
+                    "Le Phare\u{a0}bleu",
+                    "Sous Le.Phare",
+                    "Le Phare-Vert",
+                    "Le Phare : la fille de Le Phare",
+                    "Zoé Durand - Le Phare Anne Petit bleu",
+                    "Les Marées, tome 1 - Le Phare et la Mer (Unabridged)",
+                    // Nobody can tell a reader that the shop does not name from a title.
+                    "Le Phare lu par Luc Martin",
+                ][..],
+            ),
+            ("Fondation", &["Fondation et Empire", "Fondation - Fondation et Empire"]),
+            ("Foundation", &["Second Foundation"]),
+            ("Dune", &["Le Messie de Dune", "Children of Dune", "Dune : Le Messie de Dune"]),
+            ("Le Horla", &["Le Horla et autres contes"]),
+            ("Dracula", &["Dracula's Guest", "Dracula’s Guest"]),
+            ("Les Marées : Le Phare", &["Les Marées : Le Phare et la Mer"]),
+        ] {
+            for series in ["", title, "Les Marées"] {
+                let known = Known::new(&book(title, series, "1"));
+                for text in texts {
+                    assert_eq!(known.says(text), Says::Doubt, "{title}, {series}: {text}");
+                }
+            }
+        }
+        // What the book explains is not another word, wherever it is.
+        let known = Known::new(&book("Le Phare", "Le Cycle du Phare", "1"));
+        for text in [
+            "Zoé Durand Le Phare 2019 Le Grand Large lu par Anne Petit",
+            "Le Cycle du Phare 1 Le Phare",
+        ] {
+            assert_eq!(known.says(text), Says::ThisBook, "{text}");
+        }
+        for sign in ["?", "***"] {
+            let known = Known::new(&book(sign, "", ""));
+            assert_eq!(known.says(sign), Says::ThisBook, "{sign}");
         }
     }
 

@@ -506,6 +506,11 @@ async fn what_the_tags_and_the_duration_say_together() {
         ("Tides (Low Water)", "Tides", ADA, [DONE, LONG, DOUBT]),
         ("Tides [Low Water]", "Tides", ADA, [DONE, LONG, DOUBT]),
         (ROAD, "The Salt Road: A Novel [English]", ADA, [DONE, LONG, DOUBT]),
+        (ROAD, "The Salt Road: A Novel - read by Luc Martin", ADA, [DONE, LONG, DOUBT]),
+        // A longer title is the one of another book.
+        ("Tides", "Tides and Winds", ADA, [DOUBT, DOUBT, DOUBT]),
+        ("Tides", "Children of Tides", ADA, [DOUBT, DOUBT, DOUBT]),
+        ("Tides", "Tides: The Second Tides", ADA, [DOUBT, DOUBT, DOUBT]),
         // The same start, and an end that is not the one of the book.
         (ROAD, "The Salt Road [English]", ADA, [DOUBT, DOUBT, DOUBT]),
         ("Tides: Low Water", "Tides: High Wind", ADA, [DOUBT, DOUBT, DOUBT]),
