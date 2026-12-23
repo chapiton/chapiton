@@ -125,13 +125,15 @@ fn clip_name(name: &str) -> String {
 fn role(name: &str) -> Option<(&str, bool)> {
     let has_written = |role: &str| {
         let key = text::key(role);
-        let words: Vec<_> = key.split(' ').collect();
-        let first = words[0].trim_end_matches('s');
-        // "traduction de l'anglais" names nobody.
-        let names_another = words.windows(2).any(|pair| match pair[0] {
-            "par" | "by" => true,
-            "de" | "d" => pair[1] != "l",
-            _ => false,
+        let first = key.split(' ').next().unwrap_or_default().trim_end_matches('s');
+        let words = role.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty());
+        // "traduction de l'anglais" and "illustration de couverture" name nobody.
+        let names_another = words.clone().zip(words.skip(1)).any(|(word, next)| {
+            match word.to_lowercase().as_str() {
+                "par" | "by" => true,
+                "de" | "d" => next.starts_with(char::is_uppercase) && next != "L",
+                _ => false,
+            }
         });
         let is_of_another = names_another && WORKS.contains(&first);
         (is_of_another || ROLES.contains(&first)).then_some(is_of_another)
@@ -384,6 +386,8 @@ mod tests {
             "Zoé Petit - traducteur Durand",
             "Zoé Petit - traductrice de Paul Roy",
             "Zoé Petit - traduction de l'anglais",
+            "Zoé Petit - illustration de couverture",
+            "Zoé Petit (préface de la nouvelle édition)",
             "Zoé Petit (illustratrice)",
             "Zoé Petit - préface",
         ] {
