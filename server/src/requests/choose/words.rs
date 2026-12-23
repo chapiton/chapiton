@@ -22,7 +22,7 @@ pub enum Sense {
     Machine,
     /// It is a word of a title, unless it is alone between two marks.
     Label,
-    /// The same, for a book that does not tell its own.
+    /// The same, but it is a doubt when the book has another one.
     Genre,
     Ebook,
     Comic,
@@ -98,15 +98,16 @@ pub const DICTIONARY: &[Entry] = &[
     ),
     (Plain, "de", &["ungekurzt", "ungekuerzt", "ungekurzte lesung"]),
     (Label, "", &["cd"]),
+    // Nearly every book is one, so they do not speak against another genre.
+    (Label, "", &["fiction", "roman"]),
+    (Label, "en", &["novel"]),
     (
         Genre,
         "",
         &[
             "dark fantasy",
             "fantasy",
-            "fiction",
             "heroic fantasy",
-            "roman",
             "romance",
             "sci fi",
             "science fiction",
@@ -118,15 +119,7 @@ pub const DICTIONARY: &[Entry] = &[
     (
         Genre,
         "en",
-        &[
-            "autobiography",
-            "biography",
-            "crime",
-            "historical fiction",
-            "horror",
-            "mystery",
-            "novel",
-        ],
+        &["autobiography", "biography", "crime", "historical fiction", "horror", "mystery"],
     ),
     (
         Genre,

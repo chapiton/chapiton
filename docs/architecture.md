@@ -215,7 +215,7 @@ only `Good` is taken without a person.
   the title, without a mark between them, it makes another title. So there is no list of what tells two books apart:
   nobody could finish it. A new word in the dictionary must be one that no title depends on, or always make a doubt, or
   be a `Genre`: "[Policier]" is one, "Le Vent policier" is another title. When the subtitle of the book is a genre,
-  another genre is a doubt.
+  another genre is a doubt. "Roman" and "Fiction" say too little for that: they are only a `Label`.
 - **Small words count like the others**: "Le Jour de la nuit" is not "Le Jour et la nuit", and one author may write "Une
   nuit" and "La Nuit". They are only left out between the name of a series and the rest of a title: "Zoé Marin à l'école"
   is also "Zoé Marin 1 - L'école".

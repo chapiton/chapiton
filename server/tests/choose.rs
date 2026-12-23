@@ -437,6 +437,40 @@ fn the_name_of_a_series_with_its_kind_and_an_article() {
 }
 
 #[test]
+fn the_genre_of_a_book() {
+    for (language, subtitle, expected) in [
+        ("fr", "", Good),
+        ("fr", "Science-Fiction", Good),
+        // Nearly every book is one.
+        ("fr", "Roman", Good),
+        ("en", "Fiction", Good),
+        ("en", "Novel", Good),
+        ("fr", "Policier", Doubtful),
+        ("fr", "Roman policier", Doubtful),
+        ("en", "Historical fiction", Doubtful),
+    ] {
+        let mut book = book(language, "1Q84, 2", "Haruki Durand", "1Q84#2");
+        book.metadata.subtitle = subtitle.to_owned();
+        for title in [
+            "Science-Fiction, Durand - 1Q84 - 2",
+            "Haruki Durand - 1Q84 2 [Science-Fiction]",
+            "Haruki Durand - 1Q84 T2 : Science-Fiction",
+        ] {
+            let ranked = judge(&book, at(language, title));
+            assert_eq!(ranked.verdict, expected, "{subtitle} <- {title}: {:?}", ranked.reasons);
+            assert_eq!(expected == Good, !ranked.reasons.contains(&"unknown_words"));
+        }
+    }
+    // The words of the catalogue need no marks.
+    let mut novel = book("fr", "Cendre", "Hugo Marchal", "");
+    novel.metadata.subtitle = "Roman".to_owned();
+    assert_eq!(verdict(&novel, "Hugo Marchal - Cendre [Roman policier] FRENCH"), Good);
+    for book in [novel, book("fr", "Cendre : roman", "Hugo Marchal", "")] {
+        assert_eq!(verdict(&book, "Hugo Marchal - Cendre roman MP3 FRENCH"), Good);
+    }
+}
+
+#[test]
 fn a_title_that_is_written_like_something_else() {
     // It names its series, and is not two books.
     let school = book("fr", "Zoé Marin, l'école des vents", "Anne Durand", "Zoé Marin#1");

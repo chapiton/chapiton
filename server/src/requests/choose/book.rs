@@ -77,6 +77,8 @@ pub struct Book {
     pub narrators: Vec<Name>,
     /// Other names that a release may give.
     pub known: Vec<String>,
+    /// The same, for "Roman", which is also in the name of a genre.
+    pub labels: Vec<String>,
     pub volumes: Vec<Number>,
     pub part: Option<Number>,
     /// It is several volumes at once.
@@ -128,6 +130,7 @@ impl Book {
             authors: authors.into_iter().map(person).filter(|name| !name.0.is_empty()).collect(),
             narrators: metadata.narrators.iter().map(person).collect(),
             known,
+            labels: Vec::new(),
             volumes: series.iter().filter_map(|series| series.number).collect(),
             series,
             part: None,
@@ -292,7 +295,11 @@ impl Book {
         }
         for range in text.segments() {
             if range.clone().any(|at| text.is_left(at)) {
-                self.known.push(join(&text.words[range]));
+                let name = join(&text.words[range]);
+                let is_label = DICTIONARY.iter().any(|(sense, _, words)| {
+                    *sense == Sense::Label && words.contains(&name.as_str())
+                });
+                if is_label { &mut self.labels } else { &mut self.known }.push(name);
             } else {
                 self.is_pack |= range.clone().any(|at| text.role(at) == Some(Role::Pack));
             }
