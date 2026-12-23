@@ -136,10 +136,7 @@ fn after_title<'a>(name: &'a str, title: &str) -> Option<&'a str> {
 /// a number and the first one is 1.
 fn without_number(names: Vec<&str>) -> Vec<&str> {
     let skip = |rest| str::trim_start_matches(rest, |c| c == ' ' || MARKS.contains(&c));
-    let of_disc = |name| {
-        let (_, rest) = number(name)?;
-        Some(skip(number(rest.strip_prefix(['-', '.'])?)?.1))
-    };
+    let in_disc = |name| number(number(name)?.1.strip_prefix(['-', '.'])?);
     let simple = |name| Some(skip(number(name)?.1));
     let marked = |name| {
         let mut rest = number(name)?.1.trim_start().chars();
@@ -148,10 +145,11 @@ fn without_number(names: Vec<&str>) -> Vec<&str> {
             && !rest.next().is_some_and(|c| c.is_ascii_digit());
         if is_mark { simple(name) } else { None }
     };
-    let is_first = |name: &&str| number(name).is_some_and(|(number, _)| number <= 1);
-    let are_in_order = names.first().is_some_and(is_first);
-    all(&names, of_disc)
-        .or_else(|| all(&names, simple).filter(|_| are_in_order))
+    let is_first = |found: Option<(u32, &str)>| found.is_some_and(|(number, _)| number <= 1);
+    let first = names.first().copied().unwrap_or_default();
+    all(&names, |name| Some(skip(in_disc(name)?.1)))
+        .filter(|_| is_first(in_disc(first)))
+        .or_else(|| all(&names, simple).filter(|_| is_first(number(first))))
         .unwrap_or_else(|| names.iter().map(|name| marked(name).unwrap_or(name)).collect())
 }
 
@@ -217,6 +215,7 @@ mod tests {
             (["01_le_départ", "02_la_mer"], ["le départ", "la mer"]),
             (["01 Le départ", "02 La mer"], ["Le départ", "La mer"]),
             (["1-01 Le départ", "2-01 La mer"], ["Le départ", "La mer"]),
+            (["01-13 jours", "02-12 hommes"], ["13 jours", "12 hommes"]),
             // One of them has no number.
             (["02 - La mer", "Bonus"], ["La mer", "Bonus"]),
             // These are not the places of the files.
@@ -274,6 +273,25 @@ mod tests {
         // Nobody knows the title of this one, but all the files have it.
         assert_eq!(named("", &[("Le Phare", "01 - a"), ("Le Phare", "02 - b")]), ["a", "b"]);
         assert_eq!(named("", &[("", "01 - a"), ("", "02 - b")]), ["a", "b"]);
+    }
+
+    #[test]
+    fn chapters_are_in_order_and_inside_the_book() {
+        let chapters = |list: &[(i64, &str)]| -> Vec<(i64, String)> {
+            list.iter().map(|(start, title)| (*start, (*title).to_owned())).collect()
+        };
+        let inside = [(500, "Un"), (30_000, "Deux"), (MINUTE, "Après la fin")];
+        let track = |inside: &[(i64, &str)]| Track {
+            duration_ms: MINUTE,
+            chapters: Some(chapters(inside)),
+            ..Track::default()
+        };
+        let tracks = [track(&inside), track(&inside)];
+        let expected = [(0, "Un"), (30_000, "Deux"), (60_500, "Un"), (90_000, "Deux")];
+        assert_eq!(of(&tracks, Vec::new(), ""), chapters(&expected));
+        let known = [(MINUTE, "Deux"), (500, "Un"), (MINUTE, "Encore"), (2 * MINUTE, "Après")];
+        let expected = [(0, "Un"), (MINUTE, "Deux")];
+        assert_eq!(of(&tracks, chapters(&known), ""), chapters(&expected));
     }
 
     #[test]

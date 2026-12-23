@@ -63,12 +63,15 @@ pub fn year(date: &str) -> Option<i32> {
 /// The names in "A. Durand; B. Petit" or "A. Durand, B. Petit & C. Martin".
 pub fn people(list: &str) -> Vec<String> {
     let mut people = Vec::new();
+    // The comma is then inside a name: "Durand, Anne; Petit, Zoé Marie - traductrice".
+    let has_marks = list.contains([';', '\0']);
     for part in list.split([';', '\0']).flat_map(|part| part.split(" / ")) {
         // "Durand, Anne" is one person: a list has first names everywhere, or says
         // what somebody did, as in "Molière, Zoé Petit - traductrice".
         let names: Vec<_> = part.split(',').map(str::trim).collect();
         let has_role = |name: &&str| without_role(name).is_some_and(|name| name.contains(' '));
-        if names.iter().all(|name| name.contains(' ')) || names.iter().any(has_role) {
+        let is_list = !has_marks && names.iter().any(has_role);
+        if is_list || names.iter().all(|name| name.contains(' ')) {
             people.extend(names.iter().flat_map(|names| names.split(" & ")).map(clip_name));
         } else {
             people.extend(part.split(" & ").map(clip_name));
@@ -310,6 +313,11 @@ mod tests {
             ("Durand, Anne; Petit, Jean", vec!["Durand, Anne", "Petit, Jean"]),
             ("Molière", vec!["Molière"]),
             ("Molière, Zoé Petit - traductrice", vec!["Molière", "Zoé Petit - traductrice"]),
+            // The comma is inside a name when there is another mark between the people.
+            (
+                "Durand, Anne; Petit, Zoé Marie - traductrice",
+                vec!["Durand, Anne", "Petit, Zoé Marie - traductrice"],
+            ),
             (" ; ", vec![]),
         ] {
             assert_eq!(people(list), names, "{list}");
