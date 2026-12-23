@@ -36,7 +36,9 @@ pub const VERSION: u32 = MIGRATIONS.len() as u32;
 
 /// Each connection keeps its own page cache: more readers cost more memory.
 const READERS: usize = 4;
-const CACHE_KIB: i64 = 2048;
+/// The system keeps the file in memory too, and gives a page back in a moment.
+/// With 2048 a search took 0.2 ms less at best, and the readers held 7 MiB more.
+pub const CACHE_KIB: i64 = 256;
 const WRITE_QUEUE: usize = 256;
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -50,6 +52,7 @@ pub struct Db {
 }
 
 struct Readers {
+    /// A reader is opened when all the others work: a quiet server has only one.
     idle: Mutex<Vec<Connection>>,
     permits: Arc<Semaphore>,
 }
@@ -75,21 +78,12 @@ impl Db {
     /// after `close`, or once every clone of the returned `Db` is dropped.
     pub fn open(path: &Path) -> Result<(Self, JoinHandle<()>)> {
         let connection = Self::connect(path)?;
-
-        let mut idle = Vec::with_capacity(READERS);
-        for _ in 0..READERS {
-            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let reader = Connection::open_with_flags(path, flags)?;
-            configure(&reader)?;
-            idle.push(reader);
-        }
-
         let (writer, jobs) = mpsc::channel(WRITE_QUEUE);
         let thread = std::thread::Builder::new()
             .name("db-writer".to_owned())
             .spawn(move || run_writer(connection, jobs))?;
         let readers = Arc::new(Readers {
-            idle: Mutex::new(idle),
+            idle: Mutex::default(),
             permits: Arc::new(Semaphore::new(READERS)),
         });
         Ok((Self { readers, writer, path: path.into() }, thread))
@@ -137,11 +131,13 @@ impl Db {
             let mut idle = self.readers.idle.lock().unwrap_or_else(PoisonError::into_inner);
             idle.pop()
         };
-        let lease = Lease { connection, readers: Arc::clone(&self.readers), _permit: permit };
+        let mut lease = Lease { connection, readers: Arc::clone(&self.readers), _permit: permit };
+        let path = Arc::clone(&self.path);
         // The lease moves into the closure: if the client leaves, the reader
         // still returns to the pool when the query ends.
         tokio::task::spawn_blocking(move || {
-            work(lease.connection.as_ref().ok_or(Error::Interrupted)?)
+            let connection = lease.connection.take().map_or_else(|| open_reader(&path), Ok)?;
+            work(lease.connection.insert(connection))
         })
         .await
         .map_err(|_| Error::Interrupted)?
@@ -217,6 +213,13 @@ pub fn replace_content(connection: &mut Connection, source: &Path) -> Result<()>
     let _ = connection.query_row("pragma wal_checkpoint(truncate)", [], |_| Ok(()));
     step?;
     Ok(())
+}
+
+fn open_reader(path: &Path) -> Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let connection = Connection::open_with_flags(path, flags)?;
+    configure(&connection)?;
+    Ok(connection)
 }
 
 fn configure(connection: &Connection) -> Result<()> {
