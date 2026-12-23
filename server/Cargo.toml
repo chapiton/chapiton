@@ -12,8 +12,6 @@ argon2 = "0.6"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4"
-# Chapters inside MP3 files, which lofty does not read.
-id3 = { version = "1.17", default-features = false }
 # Without its default feature, which starts a pool of threads.
 jpeg-decoder = { version = "0.3", default-features = false }
 jpeg-encoder = "0.7"

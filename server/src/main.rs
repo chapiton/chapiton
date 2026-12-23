@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use chapiton::{accounts, app::App, backup, config::Config, db::Db, http, jobs};
+use chapiton::{accounts, app::App, backup, config::Config, db::Db, http, jobs, scan};
 use tokio::{
     signal::unix::{SignalKind, signal},
     time::timeout,
@@ -100,6 +100,7 @@ async fn run(config: Config) -> Outcome {
         tracing::info!("no account yet: open the page and enter this code: {code}");
     }
     backup::clean(&app).await;
+    scan::start(&app, config.books).await;
     jobs::start(&app);
 
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

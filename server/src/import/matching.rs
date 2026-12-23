@@ -282,7 +282,8 @@ fn find(
     }))
 }
 
-fn same_duration(here: i64, there: i64) -> bool {
+/// Whether they may be two copies of one recording.
+pub fn same_duration(here: i64, there: i64) -> bool {
     here > 0 && (here - there).abs() <= TOLERANCE_MS.max(here / TOLERANCE_PART)
 }
 
@@ -325,7 +326,7 @@ fn with_isbn(
 
 /// The nine digits that name the book, in the old form of 10 characters as in
 /// the new one of 13. Empty if it is not an ISBN.
-fn isbn(text: &str) -> String {
+pub fn isbn(text: &str) -> String {
     let written: String = text.chars().filter(char::is_ascii_alphanumeric).collect();
     let digits = match written.len() {
         10 => &written[..9],

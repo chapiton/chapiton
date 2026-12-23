@@ -77,6 +77,35 @@ library, and that a small home machine does not notice.
 - The positions of the books have room between them. Adding or moving a book writes one of them. The whole list is
   numbered again only after about twenty moves to the same place.
 
+## Scan
+
+- **Paths, sizes and dates first.** They make the fingerprint of a book, and a file is only opened if it changed. The
+  one file whose tags describe the book is read again when anything in the book changes.
+- **A book is its files, not its folder.** The same sizes and dates somewhere else are the same book, if they left the
+  first place. A copy whose original left later, with the same durations, takes its place unless somebody opened it.
+  Inodes are not stable on network shares: nothing uses them.
+- A place where every file is new is read after all the others: its book may be in the next folder, in a series that was
+  numbered again. If it is nowhere, the new files are a better copy of it, unless they are another book: another ASIN or
+  ISBN, or another title with another duration. That one is new, and the old one is missing with its positions. **Titles
+  are compared as a whole.** No rule tells a note, "(version longue)", from what makes another book, "(1 of 5)".
+- **A scan never deletes a book.** Without its files it is missing, and it waits for them.
+- **A refusal of the disk says nothing about a file.** What is known stays, and the next scan reads it again. The
+  readers of tags take an error for the end of the file, so they read through `Source`, which remembers it.
+- **A folder is left alone while it changes.** Dates of less than a minute, of its files or of the folder itself, put it
+  off to the next scan. Many programs give a copy the dates of the first file, but not the folder.
+- A link is followed only if it leads to the same library folder. `GET /files/{id}` has the same rule.
+- The scan never enters the data folder of the server, and a library cannot be in it.
+- **A tag may say anything.** What one file may take has a limit before it is read: bytes, number of chapters, points of
+  a picture. A few hundred kB can ask for gigabytes.
+- The watcher only makes the page right sooner. Network shares say nothing, so every library is scanned every six hours.
+  It adds jobs and writes nothing else.
+- **A start and a restore scan everything at once.** The disk went on without the database, and the backups have no
+  cover. The address of a lost cover is a 404 until the scan has made it again. But a scan that was cut by a crash
+  belongs to the runner: one more beside it would start afresh, and one file would crash the server for ever.
+- A request to read a book again stays until all its files were read, even if it comes while a scan reads them. Until
+  then the book keeps its order and what is known of it.
+- A cover is named after its content. Its address never shows another picture, and a browser asks for it once.
+
 ## Background jobs
 
 - The queue is in the database and survives a restart. One heavy job (ffmpeg, hashing, copies) and two light ones at
@@ -169,8 +198,6 @@ What must stay true:
 
 ## Rules for what comes next
 
-- **Scan.** Compare path, size and date first. Open a file only if one of them changed. Inodes may help to recognise a
-  renamed file, but they are not stable on network shares and never decide alone.
 - **Audio files.** Write a new file next to the old one, check it (duration, chapters), then replace the old one by a
   rename. Do not start ffmpeg to change a tag.
 - **Requests and library share the database.** Whether a book is already there is one query, made before any search.

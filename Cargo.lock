@@ -256,7 +256,6 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "http-body-util",
- "id3",
  "jpeg-decoder",
  "jpeg-encoder",
  "libc",
@@ -892,17 +891,6 @@ dependencies = [
  "zerofrom",
  "zerotrie",
  "zerovec",
-]
-
-[[package]]
-name = "id3"
-version = "1.17.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44febd8f23d10b940f3d1e90bc197696e5b2f585fff76083129f98b114cf1f08"
-dependencies = [
- "bitflags",
- "byteorder",
- "flate2",
 ]
 
 [[package]]

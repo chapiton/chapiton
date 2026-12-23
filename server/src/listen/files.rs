@@ -1,7 +1,6 @@
 //! Sends an audio file, from any place in it.
 
 use std::{
-    ffi::OsStr,
     io,
     path::{Path as FilePath, PathBuf},
 };
@@ -15,7 +14,7 @@ use axum::{
 use rusqlite::OptionalExtension;
 use tower_http::services::ServeFile;
 
-use crate::{Error, Result, app::App, catalog::AUDIO};
+use crate::{Error, Result, app::App, catalog};
 
 /// hyper keeps up to 16 of them for a client that reads slowly, and a player
 /// always does once it is a few minutes ahead. That is 190 KiB for each
@@ -82,10 +81,9 @@ pub async fn stream(
 fn real_path(folder: PathBuf, path: String, own: &FilePath) -> io::Result<PathBuf> {
     let folder = folder.canonicalize()?;
     let path = folder.join(path).canonicalize()?;
-    let extension = path.extension().and_then(OsStr::to_str).unwrap_or_default();
     if path.starts_with(&folder)
         && !path.starts_with(own.canonicalize()?)
-        && AUDIO.iter().any(|known| extension.eq_ignore_ascii_case(known))
+        && catalog::mime(&path.to_string_lossy()).is_some()
         && path.is_file()
     {
         Ok(path)
