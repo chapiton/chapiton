@@ -114,9 +114,10 @@ impl Judge<'_> {
     /// All the files if they are the book, else the only ones among them that are it without any
     /// doubt.
     fn choose(&self, sounds: &[Sound]) -> Checked<BTreeSet<usize>> {
-        let all = (0..sounds.len()).collect();
+        let all: BTreeSet<_> = (0..sounds.len()).collect();
         let examine = |part: &BTreeSet<usize>| {
-            self.examine(&part.iter().map(|index| &sounds[*index]).collect::<Vec<_>>())
+            let group: Vec<_> = part.iter().map(|index| &sounds[*index]).collect();
+            self.examine(&group, sounds)
         };
         let Err(code) = examine(&all) else { return Ok(all) };
         if self.wanted_ms == 0 {
@@ -127,12 +128,27 @@ impl Judge<'_> {
         right.retain(|part| examine(part) == Ok(true));
         right.sort_by_key(BTreeSet::len);
         let Some(largest) = right.pop() else { return Err(code) };
-        let is_only_one = right.iter().all(|other| other.is_subset(&largest));
-        if is_only_one { Ok(largest) } else { Err("several_books") }
+        if !right.iter().all(|other| other.is_subset(&largest)) {
+            return Err("several_books");
+        }
+        // What is left out may be the end of a longer edition, unless it is another book.
+        let mut others = all.difference(&largest).map(|index| self.own_name(&sounds[*index]));
+        let are_apart = others.all(|says| matches!(says, Says::Doubt | Says::AnotherBook));
+        if are_apart { Ok(largest) } else { Err(code) }
+    }
+
+    /// The first thing that says which book this file is.
+    fn own_name(&self, sound: &Sound) -> Says {
+        let path = sound.path();
+        let names = [without_extension(name(path)), name(without_disc(parent(path)))];
+        let names = names.into_iter().filter(|name| !names::is_only_a_number(name));
+        let mut says =
+            std::iter::once(self.title(&[sound])).chain(names.map(|name| self.known.says(name)));
+        says.find(|says| *says != Says::Nothing).unwrap_or(Says::Nothing)
     }
 
     /// Whether something names the book. If not, nothing says that it is another one.
-    fn examine(&self, group: &[&Sound]) -> Checked<bool> {
+    fn examine(&self, group: &[&Sound], all: &[Sound]) -> Checked<bool> {
         if group.iter().any(|sound| !sound.is_whole) {
             return Err("broken_file");
         }
@@ -151,7 +167,7 @@ impl Judge<'_> {
         if are_separate(group) || self.wanted_ms == 0 && formats.len() > 1 {
             return Err("several_books");
         }
-        let is_named = says == Says::ThisBook || self.is_named_outside(group);
+        let is_named = says == Says::ThisBook || self.is_named_outside(group, all);
         if self.wanted_ms == 0 && !is_named {
             return Err("unknown_book");
         }
@@ -193,9 +209,13 @@ impl Judge<'_> {
         answers.into_iter().find(|answer| says.contains(answer)).unwrap_or(Says::Nothing)
     }
 
-    /// Whether the folder of these files has the name of the book, or their only file.
-    fn is_named_outside(&self, group: &[&Sound]) -> bool {
-        let folder = match common_folder(group.iter().map(|sound| sound.path())) {
+    /// Whether their only file has the name of the book, or the folder that holds these files and
+    /// no other one.
+    fn is_named_outside(&self, group: &[&Sound], all: &[Sound]) -> bool {
+        let folder = common_folder(group.iter().map(|sound| sound.path()));
+        let inside = all.iter().filter(|sound| walk::is_inside(sound.path(), folder));
+        let folder = match folder {
+            _ if inside.count() > group.len() => "",
             "" => self.around,
             folder => name(folder),
         };
