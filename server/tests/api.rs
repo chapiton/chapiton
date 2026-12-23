@@ -2,7 +2,16 @@
 
 mod common;
 
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::HashSet,
+    fs,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::http::{Method, StatusCode};
 use chapiton::{
@@ -11,8 +20,9 @@ use chapiton::{
     db::Db,
 };
 use common::{NUMBERED, Server, one_of_each};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use tempfile::TempDir;
+use tokio::time::timeout;
 
 /// 95 items in library 1, many with the same title, and one in library 2.
 async fn seed(db: &Db) {
@@ -207,6 +217,101 @@ async fn readers_survive_panics() {
         assert!(matches!(result, Err(Error::Interrupted)));
     }
     assert_eq!(server.get("/healthcheck").await.0, StatusCode::OK);
+}
+
+/// A reader that does not come back is replaced by a new one, so those that were
+/// opened say it: there are never more than four.
+#[tokio::test]
+async fn a_reader_comes_back_from_everything() {
+    let server = Server::start().await;
+    let db = &server.app.db;
+    let opened = Arc::new(AtomicI64::new(0));
+    // Each one keeps its number in its own memory.
+    let number = {
+        let opened = Arc::clone(&opened);
+        move |reader: &Connection| {
+            reader.execute_batch("create temp table if not exists reader (number)")?;
+            let sql = "select number from temp.reader";
+            if reader.query_row(sql, [], |row| row.get::<_, i64>(0)).optional()?.is_none() {
+                let number = opened.fetch_add(1, Ordering::Relaxed);
+                reader.execute("insert into temp.reader values (?1)", [number])?;
+            }
+            Ok(())
+        }
+    };
+    for _ in 0..5 {
+        db.read(number.clone()).await.unwrap();
+    }
+    assert_eq!(opened.load(Ordering::Relaxed), 1, "a quiet server needs only one");
+
+    let copy = server.dir.path().join("copy.db");
+    db.read({
+        let copy = copy.to_str().unwrap().to_owned();
+        move |reader| Ok(reader.execute("vacuum into ?1", [copy])?)
+    })
+    .await
+    .unwrap();
+    for _ in 0..3 {
+        let reads: Vec<_> = (0..40)
+            .map(|place| {
+                let (db, number) = (db.clone(), number.clone());
+                tokio::spawn(async move {
+                    db.read(move |reader| {
+                        number(reader)?;
+                        std::thread::sleep(Duration::from_millis(1));
+                        match place % 4 {
+                            0 => panic!("expected by this test"),
+                            1 => Err(Error::NotFound),
+                            _ => Ok(()),
+                        }
+                    })
+                    .await
+                })
+            })
+            .collect();
+        // Some clients leave before their turn, others in the middle.
+        for (place, read) in reads.into_iter().enumerate() {
+            if place % 4 == 3 {
+                read.abort();
+            }
+            let _ = timeout(Duration::from_secs(5), read).await.expect("a read waits for ever");
+        }
+        db.replace(copy.clone()).await.unwrap();
+    }
+    let opened = opened.load(Ordering::Relaxed);
+    assert!(opened <= 4, "{opened} readers were opened");
+}
+
+/// Too many files are open, for a moment.
+#[tokio::test]
+async fn when_no_file_can_be_opened_the_open_readers_do_the_work() {
+    let dir = TempDir::new().unwrap();
+    let (path, away) = (dir.path().join("test.db"), dir.path().join("away.db"));
+    let (db, _writer) = Db::open(&path).unwrap();
+    // Many at once. Returns how many had an answer.
+    let read = async |count| {
+        let read = |reader: &Connection| {
+            std::thread::sleep(Duration::from_millis(1));
+            Ok(reader.query_row("select 1", [], |_| Ok(()))?)
+        };
+        let start = |_| {
+            let db = db.clone();
+            tokio::spawn(async move { db.read(read).await })
+        };
+        let mut answers = 0;
+        for read in (0..count).map(start).collect::<Vec<_>>() {
+            let read = timeout(Duration::from_secs(5), read).await.expect("a read waits for ever");
+            answers += usize::from(read.unwrap().is_ok());
+        }
+        answers
+    };
+    // Without any reader it is an error, and those that fail keep no place.
+    fs::rename(&path, &away).unwrap();
+    assert_eq!(read(5).await, 0);
+    fs::rename(&away, &path).unwrap();
+    assert_eq!(read(1).await, 1);
+    fs::rename(&path, &away).unwrap();
+    assert_eq!(read(40).await, 40);
 }
 
 #[tokio::test]

@@ -12,8 +12,9 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use super::{
     book::{Book, Name, Phrase},
     words::{
-        AROUND_LANGUAGES, ARTICLES, BITRATES, BY, CODES, DICTIONARY, FORMATS, JOINERS, LETTERS,
-        NOT_ENGLISH, OF, PARTS, SERIES, SEVERAL, Sense, TO, UNITS, USUAL_BITRATES, VOLUMES,
+        AROUND_LANGUAGES, ARTICLES, BITRATES, BY, CODES, DICTIONARY, DISCS, FORMATS, JOINERS,
+        LETTERS, NOT_ENGLISH, OF, PARTS, SERIES, SEVERAL, Sense, TO, UNITS, USUAL_BITRATES,
+        VOLUMES,
     },
 };
 use crate::text::fold;
@@ -55,6 +56,7 @@ pub struct Word {
     gap: String,
     pub role: Role,
     in_capitals: bool,
+    has_capital: bool,
     /// "NOTAG" and "GhostTeam", but not "Tome".
     has_inner_capital: bool,
     is_sign: bool,
@@ -65,6 +67,7 @@ pub struct Word {
 pub enum Kind {
     Volume,
     Part,
+    Disc,
 }
 
 #[derive(Debug)]
@@ -91,6 +94,9 @@ pub struct Text {
     readers: Vec<usize>,
     /// It is the title of the book, and not of a release.
     is_of_book: bool,
+    /// A genre is a part of the title: "Contes noirs : Horreur" is not "Contes
+    /// noirs : Policier".
+    keeps_genre: bool,
 }
 
 /// Whether it separates more than two words of one name.
@@ -135,6 +141,7 @@ fn word(raw: &str, gap: String, is_sign: bool) -> Word {
         gap,
         role: Role::Unknown,
         in_capitals: !raw.chars().any(char::is_lowercase),
+        has_capital: raw.starts_with(char::is_uppercase),
         has_inner_capital: raw.chars().skip(1).any(char::is_uppercase),
     }
 }
@@ -161,7 +168,20 @@ impl Text {
     }
 
     pub fn of_book(text: &str) -> Self {
-        Self { is_of_book: true, ..Self::new(text) }
+        let mut text = Self { is_of_book: true, keeps_genre: true, ..Self::new(text) };
+        // "I, Lantern" is one name, and not the first volume of "Lantern".
+        let is_letter = LETTERS[0].contains(&text.text(0));
+        if is_letter && text.words.get(1).is_some_and(|word| word.gap.trim() == ",") {
+            let next = text.words.remove(1);
+            text.words[0].text += &next.text;
+        }
+        text
+    }
+
+    pub fn has_genre(text: &str) -> bool {
+        let mut text = Self::new(text);
+        text.read_words();
+        text.senses.contains(&Sense::Genre)
     }
 
     pub fn text(&self, at: usize) -> &str {
@@ -255,7 +275,13 @@ impl Text {
             words.split(' ').enumerate().all(is_here).then_some(length)
         };
         let entries = DICTIONARY.iter().filter_map(|(sense, languages, words)| {
-            let length = words.iter().filter_map(|words| starts(words)).max()?;
+            let is_alone = |length: &usize| self.breaks(at) && self.breaks(at + length);
+            let is_used = |length: &usize| match sense {
+                Sense::Label => is_alone(length),
+                Sense::Genre => is_alone(length) && !self.keeps_genre,
+                _ => true,
+            };
+            let length = words.iter().filter_map(|words| starts(words)).filter(is_used).max()?;
             Some((length, *sense, *languages))
         });
         let (length, sense, languages) = entries.max_by_key(|entry| entry.0)?;
@@ -307,12 +333,18 @@ impl Text {
     fn measure(&mut self, at: usize) -> Option<usize> {
         let text = self.text(at);
         let length = text.bytes().take_while(u8::is_ascii_digit).count();
-        let names = || VOLUMES.iter().chain(&PARTS);
-        let is_volume = at > 0 && names().any(|(name, _)| *name == self.text(at - 1));
+        let mut names = VOLUMES.iter().chain(&PARTS).chain(&DISCS);
+        let is_volume =
+            at > 0 && self.is_unknown(at - 1) && names.any(|(name, _)| *name == self.text(at - 1));
         if length == 0 || !self.is_unknown(at) || is_volume {
             return None;
         }
         let (number, glued) = text.split_at(length);
+        // "1-5 CD" are five volumes, and "1,2,3 CD" are three.
+        let is_joined = matches!(self.words[at].gap.as_str(), "-" | ",");
+        if glued.is_empty() && is_joined && self.is_number(at - 1) {
+            return None;
+        }
         let number = digits(number)?;
         if self.is_year(at) {
             if self.is_of_book || self.follows_year(at + 1) {
@@ -350,6 +382,10 @@ impl Text {
             self.set(at..end, Role::Technical);
             end
         })
+    }
+
+    fn is_number(&self, at: usize) -> bool {
+        self.is_unknown(at) && digits(self.text(at)).is_some()
     }
 
     fn is_year(&self, at: usize) -> bool {
@@ -461,7 +497,9 @@ impl Text {
         if !(is_named || total.is_some() || last > number || is_beside || is_alone) {
             return None;
         }
-        if last > number {
+        if kind == Kind::Disc {
+            self.senses.push(Sense::Disc);
+        } else if last > number {
             self.ranges.push((at, number, last));
         } else {
             let series = sides.into_iter().flatten().find_map(series);
@@ -480,7 +518,8 @@ impl Text {
             return None;
         }
         let volumes = VOLUMES.iter().map(|name| (Kind::Volume, name));
-        let mut names = volumes.chain(PARTS.iter().map(|name| (Kind::Part, name)));
+        let names = volumes.chain(PARTS.iter().map(|name| (Kind::Part, name)));
+        let mut names = names.chain(DISCS.iter().map(|name| (Kind::Disc, name)));
         names.find_map(|(kind, (name, languages))| {
             let (number, end) = match self.text(at) {
                 text if text == *name => self.number(at + 1, name.len() > 2)?,
@@ -515,11 +554,15 @@ impl Text {
         Some(((rank as u32 + 1) * 100, at + 1))
     }
 
-    /// "2.5", where "2" ends before `end`.
+    /// "2.5", where "2" ends before `end`. But "1,2,3" are three volumes.
     fn decimals(&self, whole: u32, end: usize) -> (Number, usize) {
+        let is_list = || {
+            let is_joined = |word: &Word| matches!(word.gap.as_str(), "." | ",");
+            self.words.get(end + 1).is_some_and(is_joined) && digits(self.text(end + 1)).is_some()
+        };
         let tenths = digits(self.text(end)).filter(|_| {
             let word = &self.words[end];
-            word.text.len() == 1 && self.is_unknown(end) && self.has_decimals(end)
+            word.text.len() == 1 && self.is_unknown(end) && self.has_decimals(end) && !is_list()
         });
         match tenths {
             Some(tenths) => (whole * 100 + tenths * 10, end + 1),
@@ -539,12 +582,15 @@ impl Text {
         (total >= number && digits(self.text(start)).is_some() && !is_slash(end)).then_some(end)
     }
 
-    /// The end of "1-5", "1 à 5", "T01-T05" and "1, 2, 3".
+    /// The end of "1-5", "1 à 5", "T01-T05", "1, 2, 3" and "1.2.3".
     fn next_in_range(&self, last: Number, at: usize) -> Option<(Number, usize)> {
-        let gap = self.words.get(at)?.gap.trim_matches([' ', '_', '.']);
+        let gap = &self.words.get(at)?.gap;
+        let is_mark = matches!(gap.trim_matches([' ', '_', '.']), "-" | "–" | "—" | ",");
+        // "10.05.12" says how long it lasts.
+        let is_dot = gap == "." && self.text(at).len() == 1;
         let start = match TO.contains(&self.text(at)) {
             true => at + 1,
-            false if matches!(gap, "-" | "–" | "—" | ",") => at,
+            false if is_mark || is_dot => at,
             false => return None,
         };
         let (number, end) = match self.named_number(start) {
@@ -565,9 +611,12 @@ impl Text {
             while self.is_unknown(end) && (end == start || !self.breaks(end)) {
                 end += 1;
             }
+            let has_number = (start..end).any(|at| digits(self.text(at)).is_some());
             let ends = self.breaks(end) || !self.role(end).is_some_and(Role::is_name);
-            let length = (start..end).filter(|at| self.words[*at].gap != "-").count();
-            if ends && length <= READER && (1..=READER + 1).contains(&(end - start)) {
+            let hyphens = (start + 1..end).filter(|at| self.words[*at].gap == "-").count();
+            // Some write "-" instead of every space.
+            let length = end - start - usize::from(hyphens == 1);
+            if ends && !has_number && (1..=READER).contains(&length) {
                 let words = &self.words[start..end];
                 let is_wanted = narrators.iter().any(|name| {
                     words.iter().any(|word| Some(&word.text) == name.last())
@@ -649,7 +698,14 @@ impl Text {
             let is_led = (start..name.start).any(|at| says(self, at));
             let is_after_number = start > 0 && self.role(start - 1) == Some(Role::Number);
             let is_title = self.role(name.start) == Some(Role::Title);
-            if is_led || is_after_number || (name.start - start == 1 && !is_title) {
+            // "Le Jour des Royaumes" and "Le Jour et les Royaumes" are not "Le Jour".
+            let is_linked = start > 0
+                && !self.breaks(start)
+                && (self.words[start - 1].is_sign
+                    || self.role(start - 1) == Some(Role::Title)
+                        && JOINERS.contains(&self.text(start)));
+            let is_article = name.start - start == 1 && !is_title && !is_linked;
+            if is_led || is_after_number || is_article {
                 self.set(start..name.start, Role::Known);
             }
             let is_followed =
@@ -724,6 +780,20 @@ impl Text {
         self.is_unknown(at) && !self.words[at].is_sign
     }
 
+    /// Whether the title is there alone between two marks. Then what is beside it
+    /// elsewhere may be the name of its series.
+    fn has_title_alone(&self) -> bool {
+        let is_title = |at: usize| self.role(at) == Some(Role::Title);
+        self.segments().into_iter().any(|mut range| range.all(is_title))
+    }
+
+    /// "Paul Petit", which has two words with a capital between two marks, but
+    /// not "[Inédit]".
+    fn names_somebody(&self) -> bool {
+        let is_name = |at: &usize| self.is_left(*at) && self.words[*at].has_capital;
+        self.segments().into_iter().any(|range| range.filter(is_name).count() > 1)
+    }
+
     /// Whether a word that nothing explains is beside the title, without a mark
     /// between them: "Les Nuits" is in "Les Nuits blanches".
     fn has_longer_title(&self) -> bool {
@@ -783,6 +853,8 @@ pub enum Title {
 pub struct Reading {
     pub title: Title,
     pub has_author: bool,
+    /// Whether it may name somebody who is not in the book.
+    pub has_stranger: bool,
     pub has_series: bool,
     /// The number, and the one that the book has in the series beside it.
     pub volumes: Vec<(Number, Option<Number>)>,
@@ -804,7 +876,7 @@ pub struct Reading {
 
 impl Reading {
     pub fn new(title: &str, book: &Book) -> Self {
-        let mut text = Text::new(title);
+        let mut text = Text { keeps_genre: book.has_genre, ..Text::new(title) };
         let title = text.read_names(book);
         text.read_words();
         text.read_numbers(book.title_series);
@@ -814,7 +886,8 @@ impl Reading {
         text.read_team();
 
         let has = |role: Role| text.words.iter().any(|word| word.role == role);
-        let is_unclear = (0..text.words.len()).any(|at| text.is_left(at));
+        let is_longer = text.has_longer_title();
+        let is_unclear = is_longer || (0..text.words.len()).any(|at| text.is_left(at));
         let has_series = text.words.iter().any(|word| matches!(word.role, Role::Series(_)));
         // "La saga des Nuits" is all of it, unless one volume is named.
         let is_all_of_it = (is_series || text.names_series_alone()) && text.marks.is_empty();
@@ -823,10 +896,11 @@ impl Reading {
         let number = |series: Option<usize>| series.and_then(|series| book.series[series].number);
         Self {
             title: match title {
-                Title::Whole | Title::Cut if text.has_longer_title() => Title::Longer,
+                Title::Whole | Title::Cut if is_longer && !text.has_title_alone() => Title::Longer,
                 title => title,
             },
             has_author,
+            has_stranger: text.names_somebody(),
             has_series,
             volumes: volumes.map(|mark| (mark.number, number(mark.series))).collect(),
             parts: parts.map(|mark| mark.number).collect(),
@@ -881,8 +955,8 @@ impl Text {
         }
         let has_series = self.words.iter().any(|word| matches!(word.role, Role::Series(_)));
         for (phrase, found) in book.title.iter().zip(&mut found) {
-            if let Some(rest) = phrase.after_series.as_ref().filter(|_| has_series) {
-                *found |= self.claim(rest, Role::Title);
+            if has_series {
+                *found |= phrase.after_series.iter().any(|rest| self.claim(rest, Role::Title));
             }
         }
         // "Nuits, Les".

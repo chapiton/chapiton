@@ -16,8 +16,6 @@ use super::{DAILY, Name};
 use crate::{Error, Result, accounts, app::now_ms, db, jobs::Stop, requests, scan};
 
 const BROKEN: Error = Error::BadRequest("this file is not a whole backup of Chapiton");
-/// Two connections work together during a copy: a small cache is enough.
-const CACHE_KIB: i64 = 512;
 /// More rows than the server adds to a table in a millisecond, on average since
 /// its last restore. One large transaction may add more.
 const NUMBERS_PER_MS: i64 = 16;
@@ -109,7 +107,7 @@ pub fn save(database: &Path, folder: &Path, daily: bool, stop: &Stop) -> Result<
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let source = Connection::open_with_flags(database, flags)?;
     source.busy_timeout(Duration::from_secs(5))?;
-    source.pragma_update(None, "cache_size", -CACHE_KIB)?;
+    source.pragma_update(None, "cache_size", -db::CACHE_KIB)?;
     let target = part.path().to_str().ok_or(Error::BadRequest("the path is not in UTF-8"))?;
     source.execute("vacuum into ?1", [target])?;
     drop(source);
@@ -130,7 +128,7 @@ pub fn save(database: &Path, folder: &Path, daily: bool, stop: &Stop) -> Result<
 fn open(path: &Path) -> Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let connection = Connection::open_with_flags(path, flags)?;
-    connection.pragma_update(None, "cache_size", -CACHE_KIB)?;
+    connection.pragma_update(None, "cache_size", -db::CACHE_KIB)?;
     // Writes zeros over what is deleted. Only a table that is emptied at once
     // leaves nothing at all, and foreign keys would do it row by row.
     connection.pragma_update(None, "secure_delete", true)?;
@@ -198,7 +196,7 @@ fn copy_rows(source: &Path, target: &Path) -> Result<()> {
     for (config, on) in [(DEFENSIVE, true), (TRUSTED, false), (TRIGGERS, false), (VIEWS, false)] {
         source.set_db_config(config, on)?;
     }
-    source.pragma_update(None, "cache_size", -CACHE_KIB)?;
+    source.pragma_update(None, "cache_size", -db::CACHE_KIB)?;
     let version = source.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version > db::VERSION {
         return Err(Error::NewerDatabase { found: version, known: db::VERSION });
