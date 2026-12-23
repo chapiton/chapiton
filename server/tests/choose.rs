@@ -514,6 +514,53 @@ fn a_title_that_is_written_like_something_else() {
     );
 }
 
+#[test]
+fn a_title_that_is_only_a_number() {
+    // It is the title of the fourth volume, and not a volume.
+    let number = book("fr", "512", "Anne Durand", "Les Marées#4");
+    check(
+        &number,
+        &[
+            ("Anne Durand - 512 [FR]", Good, ""),
+            ("Anne.Durand.512.FRENCH.MP3", Good, ""),
+            ("Anne Durand - Les Marées 4 - 512", Good, ""),
+            ("Anne Durand - Les Marées 4", Doubtful, "title_missing"),
+            ("Anne Durand - Les Marées 3 - 512", Wrong, "other_volume"),
+            ("Anne Durand - 513", Wrong, "other_title"),
+        ],
+    );
+    for title in ["12/10/85", "12/10/85 (Version intégrale)", "12/10/85 : un roman"] {
+        let date = book("fr", title, "Anne Durand", "");
+        check(
+            &date,
+            &[
+                ("Anne Durand - 12/10/85 [FR MP3]", Good, ""),
+                ("Anne.Durand.12.10.85.FRENCH.MP3", Good, ""),
+                ("Anne Durand - 12/11/85", Wrong, "other_title"),
+            ],
+        );
+    }
+}
+
+/// Three books at once may have the name of their series, and not the one of the
+/// first book.
+#[test]
+fn all_the_volumes_as_one_book() {
+    for series in ["The Lantern Trilogy#", "The Lantern Trilogy#1", "The Lantern Trilogy#1-3"] {
+        let trilogy = book("en", "The Lantern Trilogy", "Ada Fields", series);
+        for title in [
+            "Ada Fields - The Lantern (The Lantern Trilogy 1)",
+            "Ada Fields - The Lantern Trilogy - The Lantern",
+            "The Lantern - The Lantern Trilogy - Ada Fields",
+        ] {
+            let ranked = judge(&trilogy, at("en", title));
+            assert_ne!(ranked.verdict, Good, "{series} <- {title}: {:?}", ranked.reasons);
+        }
+        let expected = if series.ends_with('3') { Doubtful } else { Good };
+        assert_eq!(verdict(&trilogy, "Ada Fields - The Lantern Trilogy"), expected, "{series}");
+    }
+}
+
 /// "à", "et" and the like are only there between two names.
 #[test]
 fn a_title_that_goes_on_after_the_name_of_its_series() {
@@ -1261,6 +1308,70 @@ fn a_release_that_is_written_like_the_catalogue_is_good() {
                 let is_right = ranked.verdict == Good || (is_vague && ranked.verdict == Doubtful);
                 if !is_right {
                     mistakes.push(mistake(&book, &ranked));
+                }
+            }
+        }
+    }
+    assert!(mistakes.is_empty(), "{}", mistakes.join("\n"));
+}
+
+/// What a catalogue writes in the title itself: "@" is the title, and "#" the
+/// series.
+const TITLES: [(&str, [&str; 6]); 2] = [
+    (
+        "en",
+        [
+            "@: #, Book 1",
+            "@ (#, Book 1)",
+            "#, Book 1: @",
+            "# 1 - @",
+            "@ (Unabridged Edition)",
+            "@: A Novel",
+        ],
+    ),
+    (
+        "fr",
+        [
+            "@ : # 1",
+            "@ (#, tome 1)",
+            "#, tome 1 : @",
+            "# 1 - @",
+            "@ (Version intégrale)",
+            "@ : un roman",
+        ],
+    ),
+];
+
+/// With all that the catalogue writes, and with the title alone, as most people do.
+#[test]
+fn a_title_with_more_than_the_title_in_it() {
+    let mut mistakes = Vec::new();
+    let mut count = 0;
+    let shapes = |language| TITLES.into_iter().filter(move |shapes| shapes.0 == language);
+    for (name, (series, is_same)) in NAMES
+        .into_iter()
+        .flat_map(|name| series(name).into_iter().map(move |series| (name, series)))
+        .filter(|(_, (series, _))| !series.is_empty())
+        // Not yet: "The Lantern 1 - I, Lantern", and a series that is called "English".
+        .filter(|(name, _)| !["I, Lantern", "II, Braise", "English Radio"].contains(&name.3))
+    {
+        let bare = volume(name, "", "", 1).metadata.title;
+        for (shape, rank) in
+            shapes(name.0).flat_map(|shapes| shapes.1).flat_map(|shape| [(shape, 1), (shape, 2)])
+        {
+            count += 1;
+            let whole = shape.replace('1', &rank.to_string()).replace('#', &series);
+            let whole = whole.replace('@', &bare);
+            let book = book(name.0, &whole, "Zoé Durand", &format!("{series}#{rank}"));
+            for (title, has_number) in [(&whole, shape.contains('1')), (&bare, false)] {
+                let releases = exact(name.0, title, &series, rank);
+                for release in releases.iter().skip(count % STEP).step_by(STEP) {
+                    let ranked = judge(&book, at(name.0, release));
+                    // It may be the first volume.
+                    let is_vague = rank > 1 && !has_number && (is_same || shape.contains('1'));
+                    if ranked.verdict != Good && !(is_vague && ranked.verdict == Doubtful) {
+                        mistakes.push(mistake(&book, &ranked));
+                    }
                 }
             }
         }

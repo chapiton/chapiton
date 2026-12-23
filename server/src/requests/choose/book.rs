@@ -185,8 +185,18 @@ impl Book {
         if names.is_empty() {
             // The series explains all of the title. "Lantern Saga" has no article,
             // but "The Lantern" keeps its own.
-            let series = text.runs(|role| matches!(role, Role::Series(_))).into_iter().next();
+            let series = self.name_in_series(&text);
             title_series = series.as_ref().and_then(|name| text.series(name.start));
+            // All of "The Lantern Trilogy" is not its first volume, "The Lantern".
+            let is_pack = |word: &Word| {
+                DICTIONARY.iter().any(|(sense, _, words)| {
+                    *sense == Sense::Pack && words.contains(&word.text.as_str())
+                })
+            };
+            let mut words = series.iter().flat_map(|name| &text.words[name.clone()]);
+            if let Some(rank) = title_series.filter(|_| words.any(is_pack)) {
+                self.series[rank].short = self.series[rank].name.clone();
+            }
             names.extend(series.map(|name| text.with_small_words(name)));
         }
         for range in &mut names {
@@ -206,9 +216,17 @@ impl Book {
         let is_kept = |at: usize| names.iter().any(|range| range.contains(&at));
         let mut phrases: Vec<&[Word]> =
             names.iter().map(|range| &text.words[range.clone()]).collect();
-        let is_number = phrases.is_empty() && self.series.is_empty();
+        // "Tome 2" is a volume of the series, but "512" may be the title of the
+        // fourth one.
+        let is_volume = |mark: &Mark| self.volumes.contains(&mark.number);
+        let is_other_number = !self.volumes.is_empty() && !text.marks.is_empty();
+        let is_number = phrases.is_empty()
+            && (self.series.is_empty() || (is_other_number && !text.marks.iter().any(is_volume)));
         if is_number {
-            phrases.push(&text.words);
+            // Not all that is beside it: "512 (Texte intégral)".
+            let numbers = text.runs(|role| role == Role::Number);
+            let ends = numbers.first().zip(numbers.last()).map(|(a, b)| a.start..b.end);
+            phrases.push(&text.words[ends.unwrap_or(0..text.words.len())]);
         }
         self.title = phrases.into_iter().map(|words| self.phrase(words)).collect();
         self.title_series = self.find_title_series().or(title_series);
@@ -239,6 +257,38 @@ impl Book {
             }));
             self.title_series = self.find_title_series();
         }
+    }
+
+    /// The name of the book in "Le Phare : Le Cycle du Phare 1" and "The Lantern
+    /// Saga, Book 1: The Lantern". It has none of the words that go with a series.
+    fn name_in_series(&self, text: &Text) -> Option<Range<usize>> {
+        let longest = self.series.iter().map(|series| series.name.len()).max()?;
+        let mut names = Vec::new();
+        for run in text.runs(|role| matches!(role, Role::Series(_))) {
+            // One name may follow another one: "Le Phare (Le Phare 1)".
+            let mut start = run.start;
+            while start < run.end {
+                let mut end = run.end;
+                let mut name = String::new();
+                for at in start..run.end {
+                    name.push_str(&text.words[at].text);
+                    if name.len() > longest {
+                        break;
+                    }
+                    if self.series.iter().any(|series| name == series.name || name == series.short)
+                    {
+                        end = at + 1;
+                    }
+                }
+                names.push(start..end);
+                start = end;
+            }
+        }
+        let first = names.first().and_then(|name| text.series(name.start));
+        names.retain(|name| text.series(name.start) == first);
+        // In "Lantern 1 - The Lantern", the first one is only the series.
+        let has_number = |name: &Range<usize>| text.role(name.end) == Some(Role::Number);
+        names.into_iter().min_by_key(|name| (name.len(), has_number(name)))
     }
 
     fn find_title_series(&self) -> Option<usize> {
