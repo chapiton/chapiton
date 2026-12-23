@@ -4,7 +4,7 @@
 //! folder beside its place, and one rename shows it. Whatever cuts this, the next run removes the
 //! hidden folder and starts again, or finds the book in its place and only reads it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::OptionalExtension;
 
@@ -24,29 +24,45 @@ mod titles;
 
 use place::Place;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shelved {
     /// The number of the book in the library.
     Done(i64),
-    /// The fault of the release, in a word that the page turns into a sentence.
+    /// Every file can be played, but it is not certain that they are this book. The download stays
+    /// where it is, and a person decides.
+    ///
+    /// - `doubtful_title`: its tags say the title with other words, or only the series. It may be
+    ///   another volume, that is as long as this one.
+    /// - `too_short`: a part of the book is missing, or it is another recording.
+    /// - `too_long`: there is more than this book, or it is another recording.
+    /// - `several_books`: nobody can tell for sure which files are the book.
+    /// - `unknown_book`: neither the files nor the catalogue say enough to recognise the book.
+    Doubtful(&'static str),
+    /// The fault of the release, in a word that the page turns into a sentence, as above.
     /// Everything else is an error, and is tried again.
     ///
     /// - `no_audio`: there is no audio file in it.
     /// - `format_not_supported`: there are only audio files that no browser plays.
     /// - `broken_file`: a file cannot be read, or its end is missing.
-    /// - `too_short`: a part of the book is missing, or it is another recording.
-    /// - `too_long`: there is more than this book, or it is another recording.
     /// - `other_title`: its tags name another book.
-    /// - `doubtful_title`: its tags say the title with other words, or only the series. It may be
-    ///   another volume, that is as long as this one.
     /// - `other_author`: its tags name another author.
-    /// - `several_books`: nobody can tell for sure which files are the book.
-    /// - `unknown_book`: neither the files nor the catalogue say enough to recognise the book.
+    /// - `too_short`: the numbers of the files say that one is missing.
+    /// - `several_books`: there are too many files to look at them all.
     Refused(&'static str),
 }
 
-/// What there is, or why the release is refused.
-type Checked<T> = std::result::Result<T, &'static str>;
+/// Who says that a download is the book that was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    /// Its files have to say it.
+    Nobody,
+    /// An administrator, who knows better than the tags and the durations. Only what cannot be
+    /// played is still refused.
+    Person,
+}
+
+/// What there is, or why it does not go in the library: never `Done`.
+type Checked<T> = std::result::Result<T, Shelved>;
 
 /// `source` is a file or a folder that Chapiton can read, and `folder` a row of
 /// `library_folder`.
@@ -58,23 +74,41 @@ pub async fn shelve(
     source: &Path,
     book: &Wanted,
     folder: i64,
+    trust: Trust,
 ) -> Result<Shelved> {
-    let sql = "select path, exists
-             (select 1 from item where folder_id = library_folder.id and missing_at is null)
-         from library_folder where id = ?1";
-    let read = |row: &rusqlite::Row| Ok((row.get::<_, String>(0)?, row.get(1)?));
-    let library = app.db.read(move |c| Ok(c.query_row(sql, [folder], read).optional()?));
-    let (root, has_books) = library.await?.ok_or(Error::NotFound)?;
-
+    let (root, has_books) = library_folder(app, folder).await?.ok_or(Error::NotFound)?;
     let (source, book, stop) = (source.to_owned(), book.clone(), task.stop.clone());
-    let work = move || put(Path::new(&root), has_books, &source, &book, &stop);
-    let put = tokio::task::spawn_blocking(work).await.map_err(|_| Error::Interrupted)?;
-    let path = match put? {
+    let put = on_a_thread(move || put(&root, has_books, &source, &book, trust, &stop));
+    let path = match put.await? {
         Ok(path) => path,
-        Err(code) => return Ok(Shelved::Refused(code)),
+        Err(answer) => return Ok(answer),
     };
     let item = run::new_book(app, task, folder, &path).await?;
     item.map(Shelved::Done).ok_or(Error::Conflict("the book is in the library but cannot be read"))
+}
+
+/// Takes away what a run that was cut left of this book, when no other run will do it.
+///
+/// Only for a heavy job too: the folder of a run that still goes on would leave.
+pub async fn clean(app: &App, book: &Wanted, folder: i64) -> Result<()> {
+    let Some((root, _)) = library_folder(app, folder).await? else { return Ok(()) };
+    let book = book.metadata.clone();
+    on_a_thread(move || Place::new(&root, &book)?.clean()).await
+}
+
+/// Its path, and whether there are books in it.
+async fn library_folder(app: &App, folder: i64) -> Result<Option<(PathBuf, bool)>> {
+    let sql = "select path, exists
+             (select 1 from item where folder_id = library_folder.id and missing_at is null)
+         from library_folder where id = ?1";
+    let read = |row: &rusqlite::Row| Ok((row.get::<_, String>(0)?.into(), row.get(1)?));
+    app.db.read(move |c| Ok(c.query_row(sql, [folder], read).optional()?)).await
+}
+
+async fn on_a_thread<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work).await.map_err(|_| Error::Interrupted)?
 }
 
 /// Gives the path of the book, relative to the folder of the library.
@@ -83,6 +117,7 @@ fn put(
     has_books: bool,
     source: &Path,
     book: &Wanted,
+    trust: Trust,
     stop: &Stop,
 ) -> Result<Checked<String>> {
     if has_books && !walk::has_files(root)? {
@@ -91,9 +126,9 @@ fn put(
     }
     let place = Place::new(root, &book.metadata)?;
     place.clean()?;
-    let files = match check::right_files(source, book, stop)? {
+    let files = match check::right_files(source, book, trust, stop)? {
         Ok(files) => files,
-        Err(code) => return Ok(Err(code)),
+        Err(answer) => return Ok(Err(answer)),
     };
     if let Some(path) = place.find(&files, &book.metadata)? {
         return Ok(Ok(path));
@@ -182,7 +217,11 @@ mod tests {
     }
 
     fn run(dir: &Path, source: &Path) -> Result<Checked<String>> {
-        put(&dir.join("books"), false, source, &book(), &Stop::default())
+        put(&dir.join("books"), false, source, &book(), Trust::Nobody, &Stop::default())
+    }
+
+    fn right_files(source: &Path) -> Result<Checked<check::Files>> {
+        check::right_files(source, &book(), Trust::Nobody, &Stop::default())
     }
 
     /// The content and the date of each file, and the folders that are empty.
@@ -278,7 +317,7 @@ mod tests {
         fs::create_dir(&library).unwrap();
         for source in downloads(dir.path()) {
             let place = Place::new(&library, &book().metadata).unwrap();
-            let right = check::right_files(&source, &book(), &Stop::default()).unwrap().unwrap();
+            let right = right_files(&source).unwrap().unwrap();
             // It leaves after it was checked.
             fs::remove_file(source.join("2.mp3")).unwrap();
             let failed = place.put(&right, &book().metadata, &Stop::default());
@@ -311,7 +350,7 @@ mod tests {
                 let source = &downloads(dir.path())[disk];
                 let place = Place::new(&library, &book().metadata).unwrap();
                 let stop = Stop::default();
-                let right = check::right_files(source, &book(), &stop).unwrap().unwrap();
+                let right = right_files(source).unwrap().unwrap();
 
                 // As large and as old as the one that was checked.
                 let (file, secret) = (source.join(name), dir.path().join("secret"));
@@ -372,7 +411,7 @@ mod tests {
             assert!(!came_in, "step {step:?}: {answer:?}");
             // Before the files are found, it is a link like any other.
             if matches!(step, None | Some(0..=2)) {
-                assert_eq!(answer.unwrap(), Err("no_audio"), "step {step:?}");
+                assert_eq!(answer.unwrap(), Err(Shelved::Refused("no_audio")), "step {step:?}");
             }
             if is_over {
                 break;
@@ -393,7 +432,7 @@ mod tests {
                 fs::rename(source.join(name), folder.join(name)).unwrap();
             }
             let place = Place::new(&library, &book().metadata).unwrap();
-            let right = check::right_files(source, &book(), &Stop::default()).unwrap().unwrap();
+            let right = right_files(source).unwrap().unwrap();
             // The very same files, but outside.
             fs::rename(&folder, dir.path().join("private")).unwrap();
             symlink(dir.path().join("private"), &folder).unwrap();

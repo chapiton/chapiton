@@ -20,7 +20,11 @@ use chapiton::{
     metadata::{self, Metadata, Volume},
     requests::{
         Wanted,
-        shelve::{Shelved, shelve},
+        shelve::{
+            self,
+            Shelved::{self, Doubtful, Refused},
+            Trust, shelve,
+        },
     },
     scan,
 };
@@ -72,30 +76,31 @@ impl Home {
 
     /// `source` is relative to the folder of the downloads.
     async fn try_shelve(&self, source: &str, book: &Wanted) -> chapiton::Result<Shelved> {
-        self.shelve_from(&self.downloads.join(source), book, Stop::default()).await
+        self.shelve_from(&self.downloads.join(source), book, Trust::Nobody, Stop::default()).await
     }
 
     async fn shelve_from(
         &self,
         source: &Path,
         book: &Wanted,
+        trust: Trust,
         stop: Stop,
     ) -> chapiton::Result<Shelved> {
         let task = Task { id: 0, key: "1".to_owned(), payload: Value::Null, stop };
-        shelve(
-            &self.server.app,
-            &task,
-            source,
-            book,
-            self.count("select id from library_folder").await,
-        )
-        .await
+        let folder = self.count("select id from library_folder").await;
+        shelve(&self.server.app, &task, source, book, folder, trust).await
+    }
+
+    /// A person said that it is the book.
+    async fn trust(&self, source: &str, book: &Wanted) -> Shelved {
+        let source = self.downloads.join(source);
+        self.shelve_from(&source, book, Trust::Person, Stop::default()).await.unwrap()
     }
 
     async fn shelve(&self, source: &str, book: &Wanted) -> i64 {
         match self.try_shelve(source, book).await.unwrap() {
             Shelved::Done(item) => item,
-            Shelved::Refused(code) => panic!("{source} is refused: {code}"),
+            answer => panic!("{source}: {answer:?}"),
         }
     }
 
@@ -284,7 +289,7 @@ async fn a_download_becomes_a_book() {
     // The tags do not say all of the title: only the catalogue is right.
     let refused = Wanted { metadata: book.clone(), duration_ms: 0 };
     let refused = home.try_shelve("Le.Phare-GROUP", &refused).await.unwrap();
-    assert_eq!(refused, Shelved::Refused("other_title"));
+    assert_eq!(refused, Refused("other_title"));
 
     let book = Metadata { title: "Le Phare".to_owned(), ..book };
     let book = Wanted { metadata: book, duration_ms: 3 * HOUR as i64 * 1000 };
@@ -334,9 +339,9 @@ async fn a_book_may_be_one_file() {
 }
 
 #[tokio::test]
-async fn what_is_not_the_book_is_refused() {
+async fn what_is_not_the_book_stays_out() {
     let home = Home::new().await;
-    let is = |code: &'static str, files: &[(&str, Vec<u8>)], book: &Wanted| {
+    let is = |expected: Shelved, files: &[(&str, Vec<u8>)], book: &Wanted| {
         let folder = format!("{:03}", fs::read_dir(&home.downloads).unwrap().count());
         fs::create_dir(home.downloads.join(&folder)).unwrap();
         for (name, content) in files {
@@ -345,41 +350,68 @@ async fn what_is_not_the_book_is_refused() {
         let (home, book) = (&home, book.clone());
         async move {
             let answer = home.try_shelve(&folder, &book).await.unwrap();
-            assert_eq!(answer, Shelved::Refused(code), "{folder}");
-            assert_eq!(home.names(), [""; 0], "{code}");
+            assert_eq!(answer, expected, "{folder}");
+            assert_eq!(home.names(), [""; 0], "{folder}");
         }
     };
     let phare = wanted("Le Phare", 3);
     let unknown = wanted("Le Phare", 0);
     let good = || wav(3 * HOUR, &album("Le Phare"));
 
-    is("no_audio", &[], &phare).await;
+    is(Refused("no_audio"), &[], &phare).await;
     let others = [("a.zip", good()), ("a.exe", good()), (".a.wav", good()), ("a.txt", good())];
-    is("no_audio", &others, &phare).await;
-    is("no_audio", &[("@eaDir/a.wav", good())], &phare).await;
-    is("format_not_supported", &[("a.aax", good()), ("b.txt", Vec::new())], &phare).await;
+    is(Refused("no_audio"), &others, &phare).await;
+    is(Refused("no_audio"), &[("@eaDir/a.wav", good())], &phare).await;
+    is(Refused("format_not_supported"), &[("a.aax", good()), ("b.txt", Vec::new())], &phare).await;
 
     let cut = |content: &[u8], length: usize| content[..length].to_vec();
-    is("broken_file", &[("a.wav", Vec::new())], &phare).await;
-    is("broken_file", &[("a.wav", b"MZ is a program".to_vec())], &phare).await;
-    is("broken_file", &[("1.wav", wav(HOUR, &[])), ("2.mp3", vec![0; 9000])], &phare).await;
-    is("broken_file", &[("1.wav", cut(&good(), 3 * HOUR - 10))], &phare).await;
+    is(Refused("broken_file"), &[("a.wav", Vec::new())], &phare).await;
+    is(Refused("broken_file"), &[("a.wav", b"MZ is a program".to_vec())], &phare).await;
+    is(Refused("broken_file"), &[("1.wav", wav(HOUR, &[])), ("2.mp3", vec![0; 9000])], &phare)
+        .await;
+    is(Refused("broken_file"), &[("1.wav", cut(&good(), 3 * HOUR - 10))], &phare).await;
     for (name, content) in [("a.m4b", M4B), ("a.flac", FLAC), ("a.opus", OPUS), ("a.mp3", VBR)] {
         let content = cut(content, content.len() / 4);
-        is("broken_file", &[(name, content)], &unknown).await;
+        is(Refused("broken_file"), &[(name, content)], &unknown).await;
     }
 
-    is("too_short", &[("a.wav", wav(HOUR, &[]))], &phare).await;
-    is("too_short", &[("a.wav", wav(HOUR, &album("Le Phare")))], &phare).await;
-    is("too_long", &[("a.wav", wav(5 * HOUR, &album("Le Phare")))], &phare).await;
-    is("too_long", &[("1.wav", good()), ("2.wav", wav(HOUR, &album("Le Phare")))], &phare).await;
+    is(Doubtful("too_short"), &[("a.wav", wav(HOUR, &[]))], &phare).await;
+    is(Doubtful("too_short"), &[("a.wav", wav(HOUR, &album("Le Phare")))], &phare).await;
+    is(Doubtful("too_long"), &[("a.wav", wav(5 * HOUR, &album("Le Phare")))], &phare).await;
+    is(
+        Doubtful("too_long"),
+        &[("1.wav", good()), ("2.wav", wav(HOUR, &album("Le Phare")))],
+        &phare,
+    )
+    .await;
+
+    // The numbers of the files tell that one was not downloaded.
+    let hour = |track| wav(HOUR, &[("TALB", "Le Phare"), ("TRCK", track)]);
+    for (expected, names) in [
+        (Refused("too_short"), ["01 Un.wav", "03 Trois.wav"]),
+        (Refused("too_short"), ["Phare - 02.wav", "Phare - 03.wav"]),
+        (Refused("too_short"), ["CD1/1.wav", "CD3/1.wav"]),
+        (Doubtful("too_short"), ["01 Un.wav", "02 Deux.wav"]),
+        (Doubtful("too_short"), ["CD1/1.wav", "CD2/2.wav"]),
+        (Doubtful("too_short"), ["Un.wav", "Trois.wav"]),
+        (Doubtful("too_short"), ["1984 a.wav", "1984 b.wav"]),
+    ] {
+        let file = |name| (name, wav(HOUR, &album("Le Phare")));
+        is(expected, &names.map(file), &phare).await;
+    }
+    is(Refused("too_short"), &[("a.wav", hour("1")), ("b.wav", hour("3/3"))], &phare).await;
+    is(Doubtful("too_short"), &[("a.wav", hour("1")), ("b.wav", hour("2"))], &phare).await;
 
     // One file is as long as the book, but what is beside it may be its end.
-    is("too_long", &[("Le Phare.wav", good()), ("2.wav", wav(HOUR, &[]))], &phare).await;
-    is("too_long", &[("1.wav", good()), ("Fin/1.wav", wav(HOUR, &album("Le Phare")))], &phare)
-        .await;
+    is(Doubtful("too_long"), &[("Le Phare.wav", good()), ("2.wav", wav(HOUR, &[]))], &phare).await;
+    is(
+        Doubtful("too_long"),
+        &[("1.wav", good()), ("Fin/1.wav", wav(HOUR, &album("Le Phare")))],
+        &phare,
+    )
+    .await;
     let untagged = [("Le Phare/1.wav", wav(3 * HOUR, &[])), ("Le Phare/Fin.wav", wav(HOUR, &[]))];
-    is("too_long", &untagged, &phare).await;
+    is(Doubtful("too_long"), &untagged, &phare).await;
 
     // As long as the book that was asked for, and with the right name outside.
     let saga = Wanted {
@@ -389,26 +421,43 @@ async fn what_is_not_the_book_is_refused() {
         },
         ..phare.clone()
     };
-    for (code, title) in [
-        ("doubtful_title", "Le Phare 2"),
-        ("doubtful_title", "Le Phare et la Mer"),
-        ("doubtful_title", "Le Phare (1/2)"),
-        ("doubtful_title", "Les Marées, tome 1"),
-        ("other_title", "Les Marées, tome 2"),
-        ("other_title", "La Pluie"),
+    for (expected, title) in [
+        (Doubtful("doubtful_title"), "Le Phare 2"),
+        (Doubtful("doubtful_title"), "Le Phare et la Mer"),
+        (Doubtful("doubtful_title"), "Le Phare (1/2)"),
+        (Doubtful("doubtful_title"), "Les Marées, tome 1"),
+        (Refused("other_title"), "Les Marées, tome 2"),
+        (Refused("other_title"), "La Pluie"),
     ] {
-        is(code, &[("Le Phare.wav", wav(3 * HOUR, &album(title)))], &saga).await;
+        is(expected, &[("Le Phare.wav", wav(3 * HOUR, &album(title)))], &saga).await;
         let title = [("TIT2", title)];
-        is(code, &[("Le Phare.wav", wav(3 * HOUR, &title))], &saga).await;
+        is(expected, &[("Le Phare.wav", wav(3 * HOUR, &title))], &saga).await;
     }
     let luc = [("TALB", "Le Phare"), ("TPE1", "Luc Martin")];
-    is("other_author", &[("a.wav", wav(3 * HOUR, &luc))], &phare).await;
+    is(Refused("other_author"), &[("a.wav", wav(3 * HOUR, &luc))], &phare).await;
+
+    // What is certain comes before what is not.
+    let luc = [("TALB", "Le Phare 2"), ("TPE1", "Luc Martin")];
+    is(Refused("other_author"), &[("a.wav", wav(3 * HOUR, &luc))], &phare).await;
+    let doubtful = [("1.wav", wav(HOUR, &album("Le Phare 2"))), ("3.wav", wav(HOUR, &[]))];
+    is(Refused("too_short"), &doubtful, &phare).await;
+
+    // It may be one of these files, that is not as long as it should be.
+    let pack = [("a.wav", wav(HOUR, &album("Le Phare"))), ("b.wav", wav(HOUR, &album("La Pluie")))];
+    is(Doubtful("several_books"), &pack, &phare).await;
+    is(Doubtful("several_books"), &pack, &unknown).await;
+    let zoe = [("TALB", "Le Phare"), ("TPE1", "Zoé Durand")];
+    let luc = [("TALB", "Le Phare"), ("TPE1", "Luc Martin")];
+    let people = [("a.wav", wav(HOUR, &zoe)), ("b.wav", wav(HOUR, &luc))];
+    is(Doubtful("several_books"), &people, &phare).await;
 
     // Twice the same one, and a book beside its parts.
     let two = [("a/a.wav", good()), ("b/b.wav", good())];
-    is("several_books", &two, &phare).await;
+    is(Doubtful("several_books"), &two, &phare).await;
+    let [one, other] = two;
+    is(Refused("broken_file"), &[one, other, ("c.wav", Vec::new())], &phare).await;
     let formats = [("a.wav", good()), ("b.mp3", mp3(&album("Le Phare")))];
-    is("several_books", &formats, &unknown).await;
+    is(Doubtful("several_books"), &formats, &unknown).await;
     // A scan would make two books of them.
     let albums = [
         ("a.wav", wav(HOUR, &album("Le Phare"))),
@@ -418,10 +467,137 @@ async fn what_is_not_the_book_is_refused() {
         metadata: Metadata { subtitle: "Le Phare".to_owned(), ..phare.metadata.clone() },
         ..phare.clone()
     };
-    is("several_books", &albums, &named_after).await;
+    is(Doubtful("several_books"), &albums, &named_after).await;
 
-    is("unknown_book", &[("a.wav", wav(3 * HOUR, &[]))], &unknown).await;
+    is(Doubtful("unknown_book"), &[("a.wav", wav(3 * HOUR, &[]))], &unknown).await;
     assert_eq!(home.count("select count(*) from item").await, 0);
+}
+
+#[tokio::test]
+async fn a_person_decides_what_is_doubtful() {
+    let home = Home::new().await;
+    // One second more for each: their sizes say which one is where.
+    let long = |more: usize, title| wav(3 * HOUR + more, &album(title));
+    let luc = wav(3 * HOUR, &[("TPE1", "Luc Martin")]);
+    for (index, (answer, files, hours)) in [
+        (Doubtful("doubtful_title"), vec![("a.wav", long(0, "Le Phare 2"))], 3),
+        (Doubtful("too_short"), vec![("a.wav", long(0, "Le Phare"))], 5),
+        (Doubtful("too_long"), vec![("a.wav", long(0, "Le Phare"))], 1),
+        (Doubtful("unknown_book"), vec![("a.wav", long(0, ""))], 0),
+        // All of them, in their order.
+        (
+            Doubtful("several_books"),
+            vec![
+                ("A/3.wav", long(2, "Le Phare")),
+                ("B/2.wav", long(1, "Le Phare")),
+                ("B/10.wav", long(0, "La Pluie")),
+            ],
+            3,
+        ),
+        (Refused("other_title"), vec![("a.wav", long(0, "La Pluie"))], 3),
+        (Refused("other_author"), vec![("a.wav", luc)], 3),
+        (
+            Refused("too_short"),
+            vec![("1.wav", long(1, "Le Phare")), ("3.wav", long(0, "Le Phare"))],
+            9,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = index.to_string();
+        for (name, content) in &files {
+            home.download(&format!("{source}/{name}"), content);
+        }
+        let before = states(&home.downloads);
+        let mut book = wanted("Le Phare", hours);
+        // Each one has a place of its own.
+        book.metadata.authors = vec![format!("Author {index}")];
+        assert_eq!(home.try_shelve(&source, &book).await.unwrap(), answer, "{source}");
+        let Shelved::Done(item) = home.trust(&source, &book).await else { panic!("{source}") };
+        assert_eq!(home.metadata(item).await, book.metadata);
+        let tracks = home.tracks(item).await;
+        let found = tracks.iter().map(|path| fs::read(home.library.join(path)).unwrap());
+        assert!(found.eq(files.into_iter().map(|(_, content)| content)), "{source}: {tracks:?}");
+        assert_eq!(states(&home.downloads), before);
+    }
+
+    // No word of a person makes a file whole.
+    let books = home.names();
+    let good = || long(0, "Le Phare");
+    for (index, (code, files)) in [
+        ("no_audio", vec![("a.txt", good())]),
+        ("format_not_supported", vec![("a.aax", good())]),
+        ("broken_file", vec![("a.wav", good()[..HOUR].to_vec())]),
+        ("broken_file", vec![("a/a.wav", good()), ("b/b.wav", good()), ("c.wav", Vec::new())]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (name, content) in files {
+            home.download(&format!("bad {index}/{name}"), content);
+        }
+        let answer = home.trust(&format!("bad {index}"), &wanted("Le Phare", 3)).await;
+        assert_eq!(answer, Refused(code));
+    }
+    assert_eq!(home.names(), books);
+}
+
+#[tokio::test]
+async fn what_a_cut_run_left_can_be_cleaned() {
+    let home = Home::new().await;
+    let (book, other) = (wanted("Le Phare", 3), wanted("La Pluie", 3));
+    let app = &home.server.app;
+    let folder = home.count("select id from library_folder").await;
+
+    // There is nothing.
+    shelve::clean(app, &book, folder).await.unwrap();
+    assert_eq!(home.names(), [""; 0]);
+
+    // The one of this book, and nothing else that is there. Its name is always the same.
+    home.download("a.wav", wav(3 * HOUR, &[]));
+    home.shelve("a.wav", &book).await;
+    home.shelve("a.wav", &other).await;
+    let there = home.books();
+    let left = |name: &str| home.library.join(format!("Zoé Durand/.chapiton-{name}"));
+    let [mine, not_mine] = ["530de6214be0ef09", "0000000000000000"].map(left);
+    for folder in [&mine, &not_mine] {
+        add(&folder.join("a.wav"), "x");
+        add(&folder.join("more/b.wav"), "x");
+    }
+    shelve::clean(app, &book, folder).await.unwrap();
+    assert!(!mine.exists() && not_mine.join("more/b.wav").exists());
+    fs::remove_dir_all(&not_mine).unwrap();
+    assert_eq!(home.books(), there);
+
+    // A link leaves, but what it leads to stays.
+    let elsewhere = home.downloads.join("elsewhere");
+    add(&elsewhere.join("a.wav"), "x");
+    symlink(&elsewhere, &mine).unwrap();
+    shelve::clean(app, &book, folder).await.unwrap();
+    assert!(elsewhere.join("a.wav").exists() && fs::symlink_metadata(&mine).is_err());
+    // Neither does it go through the folder of the author.
+    let author = home.library.join("Zoé Durand");
+    let away = home.downloads.join("away");
+    add(&mine.join("a.wav"), "x");
+    fs::rename(&author, &away).unwrap();
+    symlink(&away, &author).unwrap();
+    shelve::clean(app, &book, folder).await.unwrap();
+    assert!(mine.join("a.wav").exists());
+
+    // The disk of the library left, then its row.
+    let away = home.library.with_extension("away");
+    fs::rename(&home.library, &away).unwrap();
+    shelve::clean(app, &book, folder).await.unwrap();
+    assert!(!home.library.exists());
+    fs::create_dir(&home.library).unwrap();
+    shelve::clean(app, &book, folder).await.unwrap();
+    assert_eq!(home.names(), [""; 0]);
+    fs::remove_dir(&home.library).unwrap();
+    fs::rename(&away, &home.library).unwrap();
+    home.write("delete from library_folder").await;
+    shelve::clean(app, &book, folder).await.unwrap();
+    assert!(mine.join("a.wav").exists());
 }
 
 #[tokio::test]
@@ -446,7 +622,7 @@ async fn durations_may_differ_a_little() {
         let answer = home.try_shelve(&format!("{title}.wav"), &book).await.unwrap();
         match answer {
             Shelved::Done(_) => assert_eq!(code, "", "{title}"),
-            Shelved::Refused(refused) => assert_eq!(refused, code, "{title}"),
+            Doubtful(found) | Refused(found) => assert_eq!(found, code, "{title}"),
         }
     }
 }
@@ -624,7 +800,7 @@ async fn only_plain_files_are_taken() {
 
     symlink("Le Phare", home.downloads.join("link")).unwrap();
     let answer = home.try_shelve("link", &wanted("Le Vent", 1)).await.unwrap();
-    assert_eq!(answer, Shelved::Refused("no_audio"));
+    assert_eq!(answer, Refused("no_audio"));
 }
 
 #[tokio::test]
@@ -658,7 +834,7 @@ async fn what_may_pass_is_an_error_and_not_a_refusal() {
     home.download("c.wav", wav(HOUR, &[]));
     let stop = Stop::default();
     stop.now();
-    let answer = home.shelve_from(&home.downloads.join("c.wav"), &book, stop).await;
+    let answer = home.shelve_from(&home.downloads.join("c.wav"), &book, Trust::Nobody, stop).await;
     assert!(matches!(answer, Err(Error::Interrupted)));
     assert_eq!(home.names(), [""; 0]);
 
@@ -678,7 +854,8 @@ async fn what_may_pass_is_an_error_and_not_a_refusal() {
     // The administrator took the folder out of the library.
     home.write("delete from library_folder").await;
     let task = Task { id: 0, key: String::new(), payload: Value::Null, stop: Stop::default() };
-    let answer = shelve(&home.server.app, &task, &home.downloads.join("c.wav"), &book, 1).await;
+    let source = home.downloads.join("c.wav");
+    let answer = shelve(&home.server.app, &task, &source, &book, 1, Trust::Nobody).await;
     assert!(matches!(answer, Err(Error::NotFound)));
 }
 
@@ -726,7 +903,8 @@ async fn a_book_of_another_disk_is_copied() {
         add(&disk.path().join(name), content);
     }
     let before = states(disk.path());
-    let answer = home.shelve_from(disk.path(), &wanted("Le Phare", 3), Stop::default()).await;
+    let book = wanted("Le Phare", 3);
+    let answer = home.shelve_from(disk.path(), &book, Trust::Nobody, Stop::default()).await;
     let Ok(Shelved::Done(item)) = answer else { panic!("{answer:?}") };
     assert_eq!(home.count("select duration_ms / 1000 from item").await, 3 * HOUR as i64);
     for (path, content) in home.tracks(item).await.iter().zip(&sounds) {

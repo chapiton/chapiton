@@ -9,6 +9,8 @@ use std::{
 
 use super::{
     Checked,
+    Shelved::{self, Doubtful, Refused},
+    Trust,
     cut::is_cut,
     download::{self, Found, name, parent, without_disc, without_extension},
     titles::{Known, Says},
@@ -57,19 +59,27 @@ struct Sound {
     is_whole: bool,
 }
 
-pub fn right_files(source: &Path, book: &Wanted, stop: &Stop) -> Result<Checked<Files>> {
-    let Some(download) = download::read(source, stop)? else { return Ok(Err("several_books")) };
+pub fn right_files(
+    source: &Path,
+    book: &Wanted,
+    trust: Trust,
+    stop: &Stop,
+) -> Result<Checked<Files>> {
+    let Some(download) = download::read(source, stop)? else {
+        return Ok(Err(Refused("several_books")));
+    };
     if download.sounds.is_empty() {
-        return Ok(Err(if download.has_unplayable { "format_not_supported" } else { "no_audio" }));
+        let code = if download.has_unplayable { "format_not_supported" } else { "no_audio" };
+        return Ok(Err(Refused(code)));
     }
     let sounds = download.sounds.into_iter().map(|found| read(found, stop));
     let sounds: Vec<Sound> = sounds.collect::<Result<_>>()?;
     let around = source.file_name().unwrap_or_default().to_string_lossy();
     let around = if source.is_dir() { &around } else { without_extension(&around) };
     let judge = Judge { known: Known::new(&book.metadata), wanted_ms: book.duration_ms, around };
-    let chosen = match judge.choose(&sounds) {
+    let chosen = match judge.choose(&sounds, trust) {
         Ok(chosen) => chosen,
-        Err(code) => return Ok(Err(code)),
+        Err(answer) => return Ok(Err(answer)),
     };
     let is_chosen: HashSet<_> =
         chosen.iter().map(|index| sounds[*index].path().to_owned()).collect();
@@ -113,28 +123,46 @@ struct Judge<'a> {
 impl Judge<'_> {
     /// All the files if they are the book, else the only ones among them that are it without any
     /// doubt.
-    fn choose(&self, sounds: &[Sound]) -> Checked<BTreeSet<usize>> {
+    fn choose(&self, sounds: &[Sound], trust: Trust) -> Checked<BTreeSet<usize>> {
         let all: BTreeSet<_> = (0..sounds.len()).collect();
-        let examine = |part: &BTreeSet<usize>| {
-            let group: Vec<_> = part.iter().map(|index| &sounds[*index]).collect();
-            self.examine(&group, sounds)
-        };
-        let Err(code) = examine(&all) else { return Ok(all) };
-        if self.wanted_ms == 0 {
-            // One chapter that names the book would look like the whole of it.
-            return Err(code);
-        }
-        let mut right = parts(sounds);
-        right.retain(|part| examine(part) == Ok(true));
-        right.sort_by_key(BTreeSet::len);
-        let Some(largest) = right.pop() else { return Err(code) };
-        if !right.iter().all(|other| other.is_subset(&largest)) {
-            return Err("several_books");
-        }
+        let Err(answer) = self.examine(&all, sounds) else { return Ok(all) };
+        let mut right = self.right_parts(sounds);
+        let largest = right.pop().unwrap_or_default();
+        let is_only_one = right.iter().all(|other| other.is_subset(&largest));
         // What is left out may be the end of a longer edition, unless it is another book.
         let mut others = all.difference(&largest).map(|index| self.own_name(&sounds[*index]));
         let are_apart = others.all(|says| matches!(says, Says::Doubt | Says::AnotherBook));
-        if are_apart { Ok(largest) } else { Err(code) }
+        if !largest.is_empty() && is_only_one && are_apart {
+            return Ok(largest);
+        }
+        if sounds.iter().any(|sound| !sound.is_whole) {
+            return Err(Refused("broken_file"));
+        }
+        if trust == Trust::Person {
+            return Ok(all);
+        }
+        // Another title or another author, but not everywhere: only a person can tell.
+        let is_there = matches!(answer, Refused("other_title" | "other_author"))
+            && sounds.iter().any(|sound| self.may_be_in(sound));
+        Err(if !is_only_one || is_there { Doubtful("several_books") } else { answer })
+    }
+
+    /// The groups of files that are the book without any doubt, the largest one last.
+    fn right_parts(&self, sounds: &[Sound]) -> Vec<BTreeSet<usize>> {
+        if self.wanted_ms == 0 {
+            // One chapter that names the book would look like the whole of it.
+            return Vec::new();
+        }
+        let mut right = parts(sounds);
+        right.retain(|part| self.examine(part, sounds) == Ok(true));
+        right.sort_by_key(BTreeSet::len);
+        right
+    }
+
+    /// Whether this file names the book, and nobody else as its author.
+    fn may_be_in(&self, sound: &Sound) -> bool {
+        matches!(self.own_name(sound), Says::ThisBook | Says::Doubt)
+            && !self.known.are_others(&sound.authors)
     }
 
     /// The first thing that says which book this file is.
@@ -148,42 +176,44 @@ impl Judge<'_> {
     }
 
     /// Whether something names the book. If not, nothing says that it is another one.
-    fn examine(&self, group: &[&Sound], all: &[Sound]) -> Checked<bool> {
+    fn examine(&self, part: &BTreeSet<usize>, all: &[Sound]) -> Checked<bool> {
+        let group: Vec<_> = part.iter().map(|index| &all[*index]).collect();
         if group.iter().any(|sound| !sound.is_whole) {
-            return Err("broken_file");
+            return Err(Refused("broken_file"));
         }
         let has_asin = group.iter().all(|sound| self.known.is_asin(&sound.asin));
-        let says = if has_asin { Says::ThisBook } else { self.title(group) };
-        match says {
-            Says::AnotherBook => return Err("other_title"),
-            Says::Doubt => return Err("doubtful_title"),
-            Says::ThisBook | Says::Nothing => {}
-        }
-        if !has_asin && group.iter().any(|sound| self.known.are_others(&sound.authors)) {
-            return Err("other_author");
-        }
-        self.check_duration(group.iter().map(|sound| sound.track.duration_ms).sum())?;
+        let says = if has_asin { Says::ThisBook } else { self.title(&group) };
+        let has_other_author =
+            !has_asin && group.iter().any(|sound| self.known.are_others(&sound.authors));
         let formats: HashSet<_> = group.iter().map(|sound| &sound.track.codec).collect();
-        if are_separate(group) || self.wanted_ms == 0 && formats.len() > 1 {
-            return Err("several_books");
+        let is_unknown = self.wanted_ms == 0;
+        let problems = [
+            (says == Says::AnotherBook).then_some(Refused("other_title")),
+            has_other_author.then_some(Refused("other_author")),
+            (says == Says::Doubt).then_some(Doubtful("doubtful_title")),
+            self.wrong_duration(&group),
+            (are_separate(&group) || is_unknown && formats.len() > 1)
+                .then_some(Doubtful("several_books")),
+        ];
+        let problems: Vec<_> = problems.into_iter().flatten().collect();
+        // Nobody has to look at a doubt if something else is certain.
+        let certain = problems.iter().find(|problem| matches!(problem, Refused(_)));
+        if let Some(problem) = certain.or(problems.first()) {
+            return Err(*problem);
         }
-        let is_named = says == Says::ThisBook || self.is_named_outside(group, all);
-        if self.wanted_ms == 0 && !is_named {
-            return Err("unknown_book");
-        }
-        Ok(is_named)
+        let is_named = says == Says::ThisBook || self.is_named_outside(&group, all);
+        if is_unknown && !is_named { Err(Doubtful("unknown_book")) } else { Ok(is_named) }
     }
 
-    fn check_duration(&self, found: i64) -> Checked<()> {
+    fn wrong_duration(&self, group: &[&Sound]) -> Option<Shelved> {
+        let found: i64 = group.iter().map(|sound| sound.track.duration_ms).sum();
         let wanted = self.wanted_ms;
         let tolerance = |part: i64| TOLERANCE_MS.max(wanted / 100 * part);
         if wanted > 0 && found < wanted - tolerance(SHORTER) {
-            return Err("too_short");
+            let is_certain = has_a_gap(group);
+            return Some(if is_certain { Refused("too_short") } else { Doubtful("too_short") });
         }
-        if wanted > 0 && found > wanted + tolerance(LONGER) {
-            return Err("too_long");
-        }
-        Ok(())
+        (wanted > 0 && found > wanted + tolerance(LONGER)).then_some(Doubtful("too_long"))
     }
 
     /// What the tags say. A title that all the files share is the one of the book.
@@ -253,6 +283,32 @@ fn are_separate(group: &[&Sound]) -> bool {
     let albums = group.iter().map(|sound| text::key(&names::without_part(&sound.album)));
     let albums: HashSet<_> = albums.filter(|album| !album.is_empty()).collect();
     group.len() > 1 && albums.len() == group.len()
+}
+
+/// Whether the numbers of several files say that one of them is not there.
+fn has_a_gap(group: &[&Sound]) -> bool {
+    let mut discs: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    for sound in group {
+        let name = without_extension(name(sound.path()));
+        // "01 - Un" or "Le Phare - 01".
+        let mut words = name.split(|c: char| !c.is_ascii_digit());
+        let mut ends = [words.next(), words.next_back()].into_iter().flatten();
+        let track = sound.track.track.or_else(|| ends.find_map(|word| word.parse().ok()));
+        let disc = sound.track.disc.or(sound.found.file.disc).unwrap_or(1);
+        // Without a number for each one, nobody knows.
+        if track.is_none_or(|track| !discs.entry(disc).or_default().insert(track)) {
+            return false;
+        }
+    }
+    let is_broken = |numbers: &BTreeSet<u16>| {
+        numbers.iter().zip(numbers.iter().skip(1)).any(|(one, next)| next - one > 1)
+    };
+    // The second disc may start at 1, or go on from the first one.
+    let first_track = discs.values().flatten().min();
+    let starts_late = [first_track, discs.keys().next()].into_iter().flatten().any(|n| *n > 1);
+    let disc_numbers = discs.keys().copied().collect();
+    let mut numbers = discs.values().chain([&disc_numbers]);
+    group.len() > 1 && (starts_late || numbers.any(is_broken))
 }
 
 /// The deepest folder that holds all these files, without the one of a disc.
