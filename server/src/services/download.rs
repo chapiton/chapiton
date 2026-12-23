@@ -104,6 +104,14 @@ impl Program {
         }
     }
 
+    /// The id that `add` will give, if the program does not choose it.
+    pub fn known_id(self, torrent: &Torrent) -> Option<String> {
+        match self {
+            Self::Qbittorrent => Some(qbittorrent::id_of(torrent)),
+            Self::Torbox => None,
+        }
+    }
+
     /// Starts a download, and gives the id by which to ask for it. The same
     /// torrent gives the same id again, and is downloaded once.
     ///

@@ -269,14 +269,18 @@ fn state(name: &str) -> State {
     }
 }
 
+pub(super) fn id_of(torrent: &Torrent) -> String {
+    torrent.hashes().join("-")
+}
+
 pub(super) async fn add(app: &App, torrent: &Torrent) -> Result<String> {
-    let id = torrent.hashes().join("-");
+    let id = id_of(torrent);
     let all = list(app, None).await?.ok_or(problem(Problem::Failed))?;
-    let mut same = all.iter().filter(|row| row.is_one_of(torrent.hashes())).peekable();
-    if same.peek().is_some() {
+    let same: Vec<_> = all.iter().filter(|row| row.is_one_of(torrent.hashes())).collect();
+    if !same.is_empty() {
         // With another category it belongs to somebody: adding it again would
         // change it.
-        let is_ours = same.all(|row| row.category == CATEGORY);
+        let is_ours = same.iter().all(|row| row.category == CATEGORY);
         return if is_ours { Ok(id) } else { Err(problem(Problem::Taken)) };
     }
     let access = access(app, SERVICE).await?;
