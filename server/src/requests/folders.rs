@@ -230,6 +230,44 @@ mod tests {
     }
 
     #[test]
+    fn the_own_folder_needs_both_of_its_names() {
+        let home = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(home.path()).unwrap();
+        let known = [root.join("books")];
+        fs::create_dir_all(&known[0]).unwrap();
+        let files = [file("Salt.m4b", 20)];
+        let name = format!("/downloads/chapiton/{HASH}");
+        // The only one that matches, and it is of another program.
+        write(&root.join(HASH).join("Salt.m4b"), 20);
+        assert_eq!(find(&name, HASH, &files, &known), None);
+        let own = root.join("chapiton").join(HASH);
+        write(&own.join("Salt.m4b"), 20);
+        assert_eq!(find(&name, HASH, &files, &known), Some(own));
+        // The own folder of another torrent is a folder like any other.
+        let other = "f".repeat(40);
+        let only = root.join("chapiton").join(HASH).join("Salt.m4b");
+        assert_eq!(find(&name, &other, &files, &known), Some(only));
+    }
+
+    #[test]
+    fn a_folder_of_the_system_is_never_the_download() {
+        let home = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(home.path()).unwrap();
+        let known = [root.join("books")];
+        fs::create_dir_all(&known[0]).unwrap();
+        let size = fs::metadata("/usr/bin/env").unwrap().len() as i64;
+        for (target, path) in [("/usr/bin", "env"), ("/", "usr/bin/env")] {
+            let link = root.join("finished");
+            symlink(target, &link).unwrap();
+            let files = [file(path, size)];
+            for name in ["/downloads/finished", target] {
+                assert_eq!(find(name, HASH, &files, &known), None, "{name} {target}");
+            }
+            fs::remove_file(link).unwrap();
+        }
+    }
+
+    #[test]
     fn two_folders_that_are_the_same_need_a_person() {
         let home = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(home.path()).unwrap();

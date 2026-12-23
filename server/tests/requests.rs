@@ -1558,6 +1558,13 @@ async fn what_crashes_three_times_waits_for_a_person() {
     assert_eq!(world.first().await["reason"], "failed");
     assert_eq!(world.one::<i64>("select attempts from job where state = 'failed'").await, 3);
     fs::remove_file(panics).unwrap();
+    // Nobody doubts that it is the book: there is nothing to say about it.
+    let path = format!("/requests/{id}/confirm");
+    let (status, _) = world.admin(Method::POST, &path, world.seen().await).await;
+    assert_eq!(
+        (status, world.one("select trusted from download").await),
+        (StatusCode::CONFLICT, 0)
+    );
     world.post(&format!("/requests/{id}/retry"), Value::Null).await;
     world.until_state("done").await;
     assert_eq!(world.adds(), 1);
