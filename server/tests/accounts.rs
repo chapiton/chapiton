@@ -242,9 +242,10 @@ async fn guessing_a_password_is_slowed_down() {
     }
     assert!(statuses[..10].iter().all(|status| *status == StatusCode::UNAUTHORIZED));
     assert_eq!(statuses[10], StatusCode::TOO_MANY_REQUESTS);
-    // Many at once are all counted.
+    // Many at once are all counted. On another server: here both names may share a place.
+    let other = Server::start().await;
     let tries = (0..12).map(|_| {
-        anonymous(&server, Method::POST, session, credentials("listener", "wrong password"))
+        anonymous(&other, Method::POST, session, credentials("listener", "wrong password"))
     });
     let statuses = futures_util::future::join_all(tries).await;
     let refused = statuses.iter().filter(|status| **status == StatusCode::TOO_MANY_REQUESTS);
