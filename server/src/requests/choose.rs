@@ -13,7 +13,7 @@ use std::{cmp::Reverse, collections::HashMap, ops::RangeInclusive};
 
 use self::{
     book::{Book, language},
-    title::{Author, Number, Reading, Title},
+    title::{Number, Reading, Title},
     words::Sense,
 };
 use super::Wanted;
@@ -155,11 +155,11 @@ impl Opinion {
             Title::Missing if reading.has_series && reading.is_pack => {}
             Title::Missing | Title::Longer => self.refuse("other_title"),
         }
-        match reading.author {
-            Author::Named => {}
+        match (reading.has_author, reading.is_unclear) {
+            (true, _) => {}
+            (false, false) => self.doubt("author_missing"),
             // One of the words may be the name of somebody else.
-            Author::Missing if !reading.is_unclear => self.doubt("author_missing"),
-            Author::Missing | Author::Another => self.refuse("other_author"),
+            (false, true) => self.refuse("other_author"),
         }
         if reading.is_unclear {
             self.doubt("unknown_words");
@@ -182,7 +182,9 @@ impl Opinion {
             }
             return self.doubt(PACK);
         }
-        if book.is_pack && (!reading.is_pack || !reading.ranges.is_empty()) {
+        // "L'intégrale", "L'intégrale 2" and "Tomes 1 à 5": nobody writes in the
+        // same way which volumes it holds.
+        if book.is_pack {
             self.doubt("maybe_incomplete");
         }
         if is_another {

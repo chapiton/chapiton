@@ -212,7 +212,8 @@ only `Good` is taken without a person.
   the title, without a mark between them, it makes another title. So there is no list of what tells two books apart:
   nobody could finish it. A new word in the dictionary must be one that no title depends on.
 - A number is a volume, a part, or a doubt. The catalogue writes it in the title, in the subtitle or in the series:
-  `Book` finds it in all three.
+  `Book` finds it in all three. Two years ("1939-1949") tell which book it is, one year does not.
+- A book that is several volumes is always a doubt: nobody writes in the same way which volumes it holds.
 - The language is what the title names, else the one of its technical words ("lu par"), else the one of the site. But
   Prowlarr says "en-US" for the sites that hold every language. There, what says nothing is in English, unless its title
   or the other releases of the site show that it may not be.

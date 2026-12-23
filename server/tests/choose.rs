@@ -110,13 +110,19 @@ fn french_titles() {
             ("Anne Durand - Les Nuits de sel (lu par Zoé Petit) 12h30", Good, "other_narrator"),
             ("Anne Durand - Les Nuits de sel - 10 CD - MP3 128 - 350 Mo", Good, ""),
             ("Anne Durand - Les Nuits de sel [B0SALT0001] Voix Claire", Good, ""),
+            ("Anne Durand - Les Nuits de sel (version française)", Good, ""),
+            ("Anne Durand - Les Nuits de sel (1998) [2019]", Good, ""),
             // Another book of the same author.
             ("Anne Durand - Les Nuits", Wrong, "other_title"),
             ("Anne Durand - Les Nuits de sel et de cendre", Wrong, "other_title"),
             ("Anne Durand - Après les Nuits de sel", Wrong, "other_title"),
+            ("Anne Durand - Les Nuits de sel française", Wrong, "other_title"),
+            ("Anne Durand - Les Nuits de sel 1939-1949", Wrong, "other_title"),
+            ("Anne Durand - Les Nuits de sel (1939 - 1949)", Doubtful, "unknown_words"),
             ("Anne Durand - Les Nuits de sel : l'exil", Doubtful, "unknown_words"),
             ("Anne Durand - Contes - Les Nuits de sel", Doubtful, "unknown_words"),
             ("Anne Durand lu par Paul Retour aux Nuits de sel", Wrong, "other_title"),
+            ("Anne Durand lu par Retour aux Nuits de sel", Wrong, "other_title"),
             ("Résumé de Les Nuits de sel - Anne Durand", Wrong, "other_title"),
             // Another volume.
             ("Les Royaumes T02 - Le Jour de sel - Anne Durand", Wrong, "other_title"),
@@ -168,6 +174,7 @@ fn english_titles() {
         &road(),
         &[
             ("The Salt Road by Ada B. Fields [ENG / M4B]", Good, "m4b"),
+            ("The Salt Road by Ada B. Fields [ENG / M4B] [VIP]", Good, "m4b"),
             ("Ada B Fields - Tides 01 - The Salt Road (Unabridged) 64k", Good, ""),
             ("Ada Fields - The Salt Road", Good, ""),
             ("A.B. Fields - Salt Road, The (Tides, Book One)", Good, ""),
@@ -191,6 +198,7 @@ fn english_titles() {
             ("The Salt Road (Original Motion Picture Soundtrack)", Wrong, "music"),
             ("Ada Fields - The Salt Road [German]", Wrong, "other_language"),
             ("Ada Fields - The Salt Road, livre audio", Doubtful, "maybe_other_language"),
+            ("Ada Fields - The Salt Road [chapitres]", Doubtful, "maybe_other_language"),
             ("Ada Fields - La Route du sel", Wrong, "other_title"),
             ("Bob Fields - The Salt Road", Wrong, "other_author"),
             ("Fields of Salt Road", Wrong, "other_title"),
@@ -219,6 +227,10 @@ fn a_volume_that_has_the_name_of_its_series() {
             ("Hugo.Marchal.Cendre.2.64kbps.FRENCH.MP3", Wrong, "other_volume"),
             ("Hugo.Marchal.Cendre.64.MP3.FRENCH", Wrong, "other_volume"),
             ("Hugo Marchal - Cendre 2 CD FRENCH", Wrong, "other_volume"),
+            // The number is not the one of the word in the next brackets.
+            ("Hugo Marchal - Cendre 2 [chapitres] FRENCH", Wrong, "other_volume"),
+            ("Hugo Marchal - Cendre 1.5 (chapitres) FRENCH", Wrong, "other_volume"),
+            ("Hugo Marchal - Cendre - 12 chapitres - 1,2 Go FRENCH", Good, ""),
             // It ends like the name of a team.
             ("Hugo-Marchal-Cendre-FRENCH-MP3-BRAISE", Doubtful, "unknown_words"),
             ("Hugo.Marchal.Cendre.FRENCH.MP3-Braise", Doubtful, "unknown_words"),
@@ -280,6 +292,22 @@ fn titles_that_only_differ_by_a_number() {
             ("Anne Durand - 1988 FRENCH", Wrong, "other_title"),
         ],
     );
+    for title in ["Journal (1889-1939)", "Journal, 1889-1939", "Journal 1889-1939"] {
+        let years = book("fr", title, "Anne Durand", "");
+        check(
+            &years,
+            &[
+                ("Anne Durand - Journal (1889-1939) FRENCH", Good, ""),
+                ("Anne.Durand.Journal.1889-1939.FRENCH.MP3-NOTAG", Good, ""),
+            ],
+        );
+        for other in ["Journal (1939-1949)", "Journal 1939-1949", "Journal", "Journal (2019)"] {
+            assert_ne!(verdict(&years, &format!("Anne Durand - {other} FRENCH")), Good, "{other}");
+        }
+    }
+    let yearly = book("fr", "Contes de sel (2019)", "Anne Durand", "");
+    assert_eq!(verdict(&yearly, "Anne Durand - Contes de sel (2019)"), Good);
+    assert_eq!(verdict(&yearly, "Anne Durand - Contes de sel (2020)"), Doubtful);
 }
 
 /// The ways of a catalogue to write a title.
@@ -315,6 +343,8 @@ fn what_the_catalogue_adds_to_a_title() {
             ("Anne Durand - Les Royaumes", Doubtful, "volume_missing"),
         ],
     );
+    let trilogy = book("fr", "Le Jour de sel", "Anne Durand", "La Trilogie des Royaumes#2");
+    check(&trilogy, &[("Anne Durand - La Trilogie des Royaumes", Doubtful, "pack")]);
     let long = book("fr", "Sel : Une histoire des mers", "Anne Durand", "");
     check(
         &long,
@@ -327,12 +357,21 @@ fn what_the_catalogue_adds_to_a_title() {
     check(
         &whole,
         &[
-            ("Anne Durand - Les Royaumes (Intégrale)", Good, ""),
-            ("Anne Durand - Les Royaumes (3 tomes)", Good, ""),
+            ("Anne Durand - Les Royaumes (Intégrale)", Doubtful, "maybe_incomplete"),
+            ("Anne Durand - Les Royaumes (3 tomes)", Doubtful, "maybe_incomplete"),
             ("Anne Durand - Les Royaumes", Doubtful, "maybe_incomplete"),
             ("Anne Durand - Les Royaumes, tomes 1 et 2", Doubtful, "maybe_incomplete"),
         ],
     );
+    // Only some of the volumes.
+    for (title, series) in
+        [("Les Royaumes - L'intégrale 2", ""), ("Les Royaumes, l'intégrale", "Les Royaumes#4-6")]
+    {
+        let some = book("fr", title, "Anne Durand", series);
+        for release in ["Les Royaumes - Intégrale", "Les Royaumes - L'intégrale 1"] {
+            assert_ne!(verdict(&some, &format!("Anne Durand - {release}")), Good, "{release}");
+        }
+    }
     let translated = book("fr", "Le Vent", "Zoé Petit - traductrice|Ada Fields", "");
     check(
         &translated,
@@ -344,10 +383,34 @@ fn what_the_catalogue_adds_to_a_title() {
 }
 
 #[test]
+fn a_volume_that_only_the_subtitle_names() {
+    let with = |subtitle: &str| {
+        let mut book = book("fr", "Cendre", "Hugo Marchal", "");
+        book.metadata.subtitle = subtitle.to_owned();
+        book
+    };
+    for (subtitle, right, other) in [
+        ("Tome 2", "Cendre T02", "Cendre T01"),
+        ("Partie 1", "Cendre (1/2)", "Cendre (2/2)"),
+        ("Une enquête, tome 2", "Cendre, tome 2", "Cendre, tome 3"),
+    ] {
+        let book = with(subtitle);
+        assert_eq!(verdict(&book, &format!("Hugo Marchal - {right} FRENCH")), Good, "{right}");
+        assert_eq!(verdict(&book, &format!("Hugo Marchal - {other} FRENCH")), Wrong, "{other}");
+    }
+    for subtitle in ["Tome 2", "Partie 1", "L'intégrale"] {
+        assert_eq!(verdict(&with(subtitle), "Hugo Marchal - Cendre FRENCH"), Doubtful);
+    }
+    assert_eq!(verdict(&with("Une enquête"), "Hugo Marchal - Cendre FRENCH"), Good);
+}
+
+#[test]
 fn names_are_written_in_many_ways() {
     let game = book("en", "Martel's Game", "J. R. Saint-Aubin|Eva O'Neil", "");
     for title in [
         "J.R. Saint-Aubin & Eva O'Neil - Martel's Game",
+        "Martel's Game by J.R. Saint-Aubin and Eva O'Neil",
+        "Saint-Aubin et O'Neil - Martel's Game [ENG]",
         "JR Saint Aubin - Martels Game",
         "J R St-Aubin - Martel s Game",
         "SAINT-AUBIN J. R. - MARTEL’S GAME",
@@ -371,6 +434,36 @@ fn names_are_written_in_many_ways() {
     let wind = book("fr", "Le Vent", "Zoé Noir", "");
     assert_eq!(verdict(&wind, "Le Vent noir [MP3]"), Doubtful);
     assert_eq!(verdict(&wind, "Le Vent - Noir [MP3]"), Good);
+}
+
+#[test]
+fn who_reads_it() {
+    const WANTED: &str = "wanted_narrator";
+    const OTHER: &str = "other_narrator";
+    for (reader, verdict, reason) in [
+        ("Paul Morel", Good, WANTED),
+        ("P. Morel", Good, WANTED),
+        ("Zoé Morel", Good, OTHER),
+        ("Jean-Paul Petit", Good, OTHER),
+        // It is not only a name.
+        ("Zoé Petit extrait", Doubtful, "unknown_words"),
+        ("Zoé Petit CD1", Doubtful, "unknown_words"),
+        ("Zoé Petit 2", Doubtful, "unknown_words"),
+    ] {
+        let title = format!("Anne Durand - Les Nuits de sel, lu par {reader}");
+        let ranked = judge(&nights(), release(&title));
+        assert_eq!(ranked.verdict, verdict, "{title}");
+        assert!(ranked.reasons.contains(&reason), "{title}: {:?}", ranked.reasons);
+    }
+    // She may be the one who was asked for.
+    for (book, title) in [
+        (nights(), "Anne Durand - Les Nuits de sel, lu par l'auteur"),
+        (road(), "Ada Fields - The Salt Road, read by the author"),
+    ] {
+        let ranked = judge(&book, release(title));
+        assert_eq!(ranked.verdict, Good);
+        assert!(!ranked.reasons.contains(&OTHER) && !ranked.reasons.contains(&WANTED));
+    }
 }
 
 /// Nobody can know what a word means that is not known. Neither can the code.
@@ -471,6 +564,12 @@ fn the_other_releases_of_a_site_that_may_hold_every_language() {
         let named = [titles[0], "Ada Fields - Harbour [FRENCH]"].map(|title| at(site, title));
         assert_eq!(rank(&harbour, named.to_vec())[0].verdict, Good);
     }
+    // Unless the words of the title are English, or not at all.
+    let titles = ["Ada Fields - The Salt Road", "Ada Fields - The Salt Road, lu par Paul Morel"];
+    let ranked = rank(&road(), titles.map(release).to_vec());
+    assert_eq!((ranked[0].verdict, ranked[1].verdict), (Good, Doubtful));
+    let pond = book("en", "L\u{e9}man", "Ada Fields", "");
+    assert_eq!(verdict(&pond, "Ada Fields - Leman"), Doubtful);
     // When the site has a language, its other releases change nothing.
     let titles = ["Hugo Marchal - Cendre", "Hugo Marchal - Cendre (Unabridged)"];
     let ranked = rank(&ash(), titles.map(|title| at("fr-FR", title)).to_vec());
