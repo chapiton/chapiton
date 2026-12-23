@@ -6,7 +6,7 @@
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::{self, ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
@@ -158,23 +158,19 @@ impl Place {
         for (sound, name) in files.sounds.iter().zip(file_names(&files.sounds)) {
             stop.check()?;
             let target = self.hidden.join(name);
-            check_unchanged(&sound.source, sound)?;
-            step();
-            if link(&sound.source, &target).is_err() {
+            if !link(sound, &target)? {
                 // It is another disk, or one that has no links.
                 if !has_room {
                     check_room(&self.hidden, left.unsigned_abs())?;
                     has_room = true;
                 }
-                copy(&sound.source, &target, sound.file.size, stop)?;
+                copy(sound, &sound.open()?, &target, stop)?;
             }
-            // What was checked is what is there.
-            check_unchanged(&sound.source, sound)?;
             left -= sound.file.size;
         }
         if let Some(cover) = &files.cover {
             // Never linked: a person may put another picture in its place.
-            copy(&cover.source, &self.hidden.join(cover.name), cover.size, stop)?;
+            copy(&cover.found, &cover.file, &self.hidden.join(cover.name), stop)?;
         }
         step();
         let mut json = File::create_new(self.hidden.join(METADATA))?;
@@ -221,35 +217,40 @@ fn is_of_the_disk(error: &io::Error) -> bool {
     !matches!(error.kind(), NotFound | NotADirectory | IsADirectory | InvalidData)
 }
 
-fn check_unchanged(path: &Path, sound: &Found) -> Result<()> {
-    let is_file = fs::symlink_metadata(path)?.is_file();
-    let known = Some((sound.file.size, sound.file.modified_at));
-    if is_file && walk::size_and_date(path)? == known { Ok(()) } else { Err(CHANGED) }
-}
-
-/// Gives a second name to a file.
-fn link(source: &Path, target: &Path) -> io::Result<()> {
+/// Gives a second name to a file. `false` if the disk refuses, or if another file took its place.
+fn link(sound: &Found, target: &Path) -> io::Result<bool> {
+    step();
     #[cfg(test)]
-    if source.iter().any(|name| name == "other disk") {
-        return Err(ErrorKind::CrossesDevices.into());
+    if sound.source.iter().any(|name| name == "other disk") {
+        return Ok(false);
     }
-    fs::hard_link(source, target)
+    if fs::hard_link(&sound.source, target).is_err() {
+        return Ok(false);
+    }
+    // What was linked is what was checked.
+    if sound.is(&fs::symlink_metadata(target)?) {
+        return Ok(true);
+    }
+    fs::remove_file(target)?;
+    Ok(false)
 }
 
-fn copy(source: &Path, target: &Path, size: i64, stop: &Stop) -> Result<()> {
-    let mut from = File::open(source)?;
+/// `from` is this file, open.
+fn copy(found: &Found, mut from: &File, target: &Path, stop: &Stop) -> Result<()> {
+    from.rewind()?;
     // Refuses a file that is there: it may be the second name of a downloaded one.
     let mut to = File::create_new(target)?;
     let mut copied = 0;
     loop {
         stop.check()?;
         step();
-        match io::copy(&mut (&mut from).take(PIECE), &mut to)? {
+        match io::copy(&mut from.take(PIECE), &mut to)? {
             0 => break,
             piece => copied += piece,
         }
     }
-    if copied != size.unsigned_abs() {
+    // Nobody wrote in it meanwhile.
+    if copied != found.file.size.unsigned_abs() || !found.is(&from.metadata()?) {
         return Err(CHANGED);
     }
     Ok(to.sync_all()?)
@@ -476,6 +477,12 @@ mod tests {
         }
     }
 
+    fn add(root: &Path, path: &str) {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "x").unwrap();
+    }
+
     fn path(root: &Path, book: &Metadata) -> String {
         let place = Place::new(root, book).unwrap();
         place.path(&place.name)
@@ -512,11 +519,7 @@ mod tests {
     #[test]
     fn known_folders_are_used_but_not_those_of_a_book() {
         let dir = TempDir::new().unwrap();
-        let add = |path: &str| {
-            let path = dir.path().join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, "x").unwrap();
-        };
+        let add = |path: &str| add(dir.path(), path);
         add("zoe durand/Les Marees/01 - Le Vent/1.mp3");
         add("Luc Martin/Le Phare/1.mp3");
         add("Jean Petit/CD 1/1.mp3");
@@ -536,9 +539,10 @@ mod tests {
     #[test]
     fn files_keep_their_names_if_these_are_in_order() {
         let names = |paths: &[&str]| {
-            let found = |path: &&str| Found {
-                source: PathBuf::new(),
-                file: walk::File { path: (*path).to_owned(), size: 1, modified_at: 1, disc: None },
+            let dir = TempDir::new().unwrap();
+            let found = |path: &&str| {
+                add(dir.path(), path);
+                Found::new(dir.path().join(path), (*path).to_owned()).unwrap()
             };
             file_names(&paths.iter().map(found).collect::<Vec<_>>())
         };

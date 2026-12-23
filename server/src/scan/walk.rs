@@ -391,7 +391,7 @@ pub fn picture_rank(name: &str) -> Option<usize> {
     PICTURES.iter().position(|known| *known == stem)
 }
 
-fn modified_at(metadata: &Metadata) -> i64 {
+pub fn modified_at(metadata: &Metadata) -> i64 {
     let Ok(date) = metadata.modified() else { return 0 };
     match date.duration_since(UNIX_EPOCH) {
         Ok(elapsed) => elapsed.as_millis() as i64,

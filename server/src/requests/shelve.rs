@@ -110,8 +110,10 @@ use tests::step;
 #[allow(clippy::unwrap_used)]
 mod tests {
     use std::{
+        cell::RefCell,
         collections::BTreeMap,
         env, fs,
+        os::unix::fs::symlink,
         path::PathBuf,
         process::Command,
         sync::atomic::{AtomicUsize, Ordering},
@@ -130,8 +132,23 @@ mod tests {
 
     static LEFT: AtomicUsize = AtomicUsize::new(usize::MAX);
 
+    thread_local! {
+        /// What somebody does to the download, and after how many steps.
+        static MEANWHILE: RefCell<Option<(usize, Box<dyn FnOnce()>)>> = const { RefCell::new(None) };
+    }
+
     /// Dies there without any cleaning, as after a power cut.
     pub fn step() {
+        let now = MEANWHILE.with_borrow_mut(|meanwhile| match meanwhile {
+            Some((steps @ 1.., _)) => {
+                *steps -= 1;
+                None
+            }
+            meanwhile => meanwhile.take(),
+        });
+        if let Some((_, change)) = now {
+            change();
+        }
         if LEFT.fetch_sub(1, Ordering::SeqCst) == 0 {
             std::process::exit(DEAD);
         }
@@ -269,5 +286,56 @@ mod tests {
             assert!(matches!(failed, Err(Error::Conflict(_))), "{failed:?}");
             assert_eq!(names(&files(&library)), ["/"]);
         }
+    }
+
+    /// Whoever shares the download may change it at any time.
+    #[test]
+    fn what_was_not_checked_never_comes_in() {
+        let mut changes = 0;
+        for (disk, name, is_link) in [
+            (0, "cover.jpg", true),
+            (0, "cover.jpg", false),
+            (0, "2.mp3", true),
+            (0, "2.mp3", false),
+            (1, "2.mp3", true),
+            (1, "2.mp3", false),
+        ] {
+            for step in 0.. {
+                let dir = TempDir::new().unwrap();
+                let library = dir.path().join("books");
+                fs::create_dir(&library).unwrap();
+                let source = &downloads(dir.path())[disk];
+                let place = Place::new(&library, &book().metadata).unwrap();
+                let stop = Stop::default();
+                let right = check::right_files(source, &book(), &stop).unwrap().unwrap();
+
+                // As large and as old as the one that was checked.
+                let (file, secret) = (source.join(name), dir.path().join("secret"));
+                let mut content = fs::read(&file).unwrap();
+                content.reverse();
+                fs::write(&secret, &content).unwrap();
+                let date = fs::metadata(&file).unwrap().modified().unwrap();
+                fs::File::open(&secret).unwrap().set_modified(date).unwrap();
+                let change = move || {
+                    fs::remove_file(&file).unwrap();
+                    let change =
+                        if is_link { symlink(&secret, &file) } else { fs::rename(&secret, &file) };
+                    change.unwrap();
+                };
+                MEANWHILE.set(Some((step, Box::new(change))));
+                let put = place.put(&right, &book().metadata, &stop);
+                let is_over = MEANWHILE.take().is_some();
+
+                let found = files(&library);
+                assert!(!found.values().any(|(found, _)| *found == content), "{name}, step {step}");
+                let expected = if put.is_ok() { whole_book() } else { vec!["/".to_owned()] };
+                assert_eq!(names(&found), expected, "{name}, step {step}: {put:?}");
+                if is_over {
+                    break;
+                }
+                changes += 1;
+            }
+        }
+        assert!(changes >= 40, "only {changes} changes");
     }
 }

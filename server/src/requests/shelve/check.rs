@@ -2,8 +2,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs::File,
     mem::take,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use super::{
@@ -37,9 +38,10 @@ pub struct Files {
     pub cover: Option<Cover>,
 }
 
+/// Open since its first bytes said that it is a picture: nothing can take its place.
 pub struct Cover {
-    pub source: PathBuf,
-    pub size: i64,
+    pub found: Found,
+    pub file: File,
     /// Says what it is, whatever it was called.
     pub name: &'static str,
 }
@@ -84,8 +86,9 @@ pub fn right_files(source: &Path, book: &Wanted, stop: &Stop) -> Result<Checked<
 }
 
 fn read(found: Found, stop: &Stop) -> Result<Sound> {
-    let sound = match audio::read(&found.source, false, stop) {
-        Ok(sound) if is_cut(&found.source, &sound)? => None,
+    let file = found.open()?;
+    let sound = match audio::read_file(file.try_clone()?, &found.file.path, false, stop) {
+        Ok(sound) if is_cut(&file, &sound, stop)? => None,
         Ok(sound) => Some(sound),
         // Another error comes from the disk, and says nothing about the file.
         Err(Error::BadRequest(_)) => None,
@@ -260,22 +263,22 @@ fn find_cover(mut pictures: Vec<Found>, sounds: &[Found], stop: &Stop) -> Result
     let rank = |picture: &Found| walk::picture_rank(name(&picture.file.path));
     pictures.retain(|picture| (1..=cover::MAX_SIZE as i64).contains(&picture.file.size));
     let is_only_one = pictures.len() == 1;
-    let depth = |picture: &Found| picture.file.path.matches('/').count();
-    let named = pictures.iter().filter(|picture| rank(picture).is_some());
-    let mut found = named.min_by_key(|picture| (depth(picture), rank(picture)));
-    if found.is_none()
-        && is_only_one
-        && let Some(first) = sounds.first()
-    {
-        let has_inside = audio::read(&first.source, true, stop)?.picture.is_some();
-        found = pictures.first().filter(|_| !has_inside);
+    pictures.sort_by_key(|picture| {
+        (rank(picture).is_none(), picture.file.path.matches('/').count(), rank(picture))
+    });
+    let Some(found) = pictures.into_iter().next() else { return Ok(None) };
+    if rank(&found).is_none() {
+        let Some(first) = sounds.first().filter(|_| is_only_one) else { return Ok(None) };
+        if audio::read_file(first.open()?, &first.file.path, true, stop)?.picture.is_some() {
+            return Ok(None);
+        }
     }
-    let Some(Found { source, file }) = found else { return Ok(None) };
-    let name = match cover::kind_of(source)? {
+    let file = found.open()?;
+    let name = match cover::kind(&file)? {
         Some("image/jpeg") => "cover.jpg",
         Some("image/png") => "cover.png",
         Some(_) => "cover.webp",
         None => return Ok(None),
     };
-    Ok(Some(Cover { source: source.clone(), size: file.size, name }))
+    Ok(Some(Cover { found, file, name }))
 }

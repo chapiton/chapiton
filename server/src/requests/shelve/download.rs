@@ -3,6 +3,7 @@
 
 use std::{
     fs,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -27,10 +28,51 @@ pub struct Download {
     pub has_unplayable: bool,
 }
 
+/// A file as it was when it was found. What is read, copied or linked later is this very file, and
+/// not another one that took its place: whoever shares the folder could otherwise make the library
+/// show any file of this machine.
 pub struct Found {
     pub source: PathBuf,
     /// Its path is relative to the downloaded folder.
     pub file: File,
+    /// The number of its disk, and its number on this disk.
+    place: (u64, u64),
+}
+
+/// Refuses a link, and does not wait for what a pipe may say.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const PLAIN: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+/// The same values, without the library that knows them.
+#[cfg(target_os = "macos")]
+const PLAIN: i32 = 0x100 | 0x4;
+/// There, only the place of the file tells that it is another one.
+#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+const PLAIN: i32 = 0;
+
+impl Found {
+    pub fn new(source: PathBuf, path: String) -> Result<Self> {
+        let metadata = fs::symlink_metadata(&source)?;
+        let file = File {
+            disc: parent(&path).split('/').find_map(names::disc),
+            path,
+            size: metadata.len() as i64,
+            modified_at: walk::modified_at(&metadata),
+        };
+        let found = Self { source, file, place: (metadata.dev(), metadata.ino()) };
+        if metadata.is_file() { Ok(found) } else { Err(CHANGED) }
+    }
+
+    pub fn is(&self, metadata: &fs::Metadata) -> bool {
+        metadata.is_file()
+            && self.place == (metadata.dev(), metadata.ino())
+            && self.file.size == metadata.len() as i64
+            && self.file.modified_at == walk::modified_at(metadata)
+    }
+
+    pub fn open(&self) -> Result<fs::File> {
+        let file = fs::File::options().read(true).custom_flags(PLAIN).open(&self.source)?;
+        if self.is(&file.metadata()?) { Ok(file) } else { Err(CHANGED) }
+    }
 }
 
 /// The last part of a path.
@@ -108,11 +150,7 @@ impl Download {
         } else {
             return Ok(());
         };
-        let disc = parent(&path).split('/').find_map(names::disc);
-        let Some((size, modified_at)) = walk::size_and_date(&source)? else {
-            return Err(CHANGED);
-        };
-        list.push(Found { source, file: File { path, size, modified_at, disc } });
+        list.push(Found::new(source, path)?);
         Ok(())
     }
 }

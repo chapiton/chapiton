@@ -4,38 +4,39 @@
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
-    path::Path,
 };
 
-use crate::scan::audio::Sound;
+use crate::{Result, jobs::Stop, scan::audio::Sound};
 
 /// In bytes for each second. The lightest codecs for speech take three times more.
 const LIGHTEST: i64 = 250;
-/// Of the parts of a crafted file, that nobody could count.
-const MAX_PARTS: usize = 10_000;
+/// A file has one or two. One made of thousands of them would be read for hours.
+const MAX_TAGS: usize = 16;
+/// The same for the parts of a file. Some programs make one for every few seconds of sound.
+const MAX_PARTS: usize = 100_000;
 const LONGEST_OGG_PAGE: u64 = 27 + 255 + 255 * 255;
-/// Of a FLAC file that does not say how long its longest frame is.
+/// Many times more than any program writes.
 const LONGEST_FLAC_FRAME: u64 = 1024 * 1024;
 /// Between what an MP3 file announces and what it holds.
 const TOLERANCE_MS: i64 = 1000;
 
-pub fn is_cut(path: &Path, sound: &Sound) -> io::Result<bool> {
-    let file = File::open(path)?;
+pub fn is_cut(file: &File, sound: &Sound, stop: &Stop) -> Result<bool> {
     let size = file.metadata()?.len();
     let lightest = sound.duration_ms / 1000 * LIGHTEST;
     if sound.codec != "pcm" && size < lightest.unsigned_abs() {
         return Ok(true);
     }
-    let start = after_tags(&file)?;
-    let head = read(&file, start, 12)?;
-    match &head[..] {
-        [b'f', b'L', b'a', b'C', ..] => is_flac_cut(&file, start, size),
-        [b'O', b'g', b'g', b'S', ..] => is_ogg_cut(&file, size),
-        [b'R', b'I', b'F', b'F', ..] => is_chunk_cut(&file, size, u32::from_le_bytes),
-        [b'F', b'O', b'R', b'M', ..] => is_chunk_cut(&file, size, u32::from_be_bytes),
-        [_, _, _, _, b'f', b't', b'y', b'p', ..] => is_mp4_cut(&file, size),
-        _ => announces_more(&file, start, sound),
-    }
+    let Some(start) = after_tags(file)? else { return Ok(true) };
+    let head = read(file, start, 12)?;
+    let is_cut = match &head[..] {
+        [b'f', b'L', b'a', b'C', ..] => is_flac_cut(file, start, size)?,
+        [b'O', b'g', b'g', b'S', ..] => is_ogg_cut(file, size)?,
+        [b'R', b'I', b'F', b'F', ..] => is_chunk_cut(file, size, u32::from_le_bytes, stop)?,
+        [b'F', b'O', b'R', b'M', ..] => is_chunk_cut(file, size, u32::from_be_bytes, stop)?,
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] => is_mp4_cut(file, size, stop)?,
+        _ => announces_more(file, start, sound)?,
+    };
+    Ok(is_cut)
 }
 
 /// What there is at this place, `length` bytes at most.
@@ -50,26 +51,28 @@ fn number(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0, |number, &byte| number << 8 | u64::from(byte))
 }
 
-/// ID3 tags come before the sound, whatever the format.
-fn after_tags(file: &File) -> io::Result<u64> {
+/// ID3 tags come before the sound, whatever the format. `None` if there are only tags.
+fn after_tags(file: &File) -> io::Result<Option<u64>> {
     let mut at = 0;
-    loop {
+    for _ in 0..=MAX_TAGS {
         let head = read(file, at, 10)?;
         if head.len() < 10 || !head.starts_with(b"ID3") {
-            return Ok(at);
+            return Ok(Some(at));
         }
         let size = head[6..].iter().fold(0, |size, &byte| size << 7 | u64::from(byte & 0x7f));
         at += 10 + size + if head[5] & 0x10 == 0 { 0 } else { 10 };
     }
+    Ok(None)
 }
 
 /// Each part says its size, and the one that holds the sound ends after the end of the file.
-fn is_mp4_cut(file: &File, size: u64) -> io::Result<bool> {
+fn is_mp4_cut(file: &File, size: u64, stop: &Stop) -> Result<bool> {
     let mut at = 0;
     for _ in 0..MAX_PARTS {
+        stop.check()?;
         let head = read(file, at, 16)?;
         if head.len() < 8 {
-            break;
+            return Ok(false);
         }
         let length = match number(&head[..4]) {
             1 => number(&head[8..]),
@@ -77,23 +80,24 @@ fn is_mp4_cut(file: &File, size: u64) -> io::Result<bool> {
         };
         // 0 goes to the end of the file. Less than its own head makes no sense.
         if length < 8 {
-            break;
+            return Ok(false);
         }
         at = at.saturating_add(length);
         if at > size {
             return Ok(matches!(&head[4..8], b"mdat" | b"moov" | b"moof"));
         }
     }
-    Ok(false)
+    Ok(true)
 }
 
 /// The same in WAV and AIFF files.
-fn is_chunk_cut(file: &File, size: u64, number: fn([u8; 4]) -> u32) -> io::Result<bool> {
+fn is_chunk_cut(file: &File, size: u64, number: fn([u8; 4]) -> u32, stop: &Stop) -> Result<bool> {
     let mut at = 12;
     for _ in 0..MAX_PARTS {
+        stop.check()?;
         let head = read(file, at, 8)?;
-        let Some((name, length)) = head.split_first_chunk::<4>() else { break };
-        let Ok(length) = length.try_into().map(number) else { break };
+        let Some((name, length)) = head.split_first_chunk::<4>() else { return Ok(false) };
+        let Ok(length) = length.try_into().map(number) else { return Ok(false) };
         let end = at + 8 + u64::from(length);
         if matches!(name, b"data" | b"SSND") {
             // Who writes without knowing the length yet says the longest one.
@@ -102,7 +106,7 @@ fn is_chunk_cut(file: &File, size: u64, number: fn([u8; 4]) -> u32) -> io::Resul
         // Each one starts at an even place.
         at = end + u64::from(length % 2);
     }
-    Ok(false)
+    Ok(true)
 }
 
 /// The last page is whole, and says that it is the last one.
@@ -128,7 +132,7 @@ fn is_flac_cut(file: &File, start: u64, size: u64) -> io::Result<bool> {
     let samples = number(&info[10..18]) & 0xf_ffff_ffff;
     let longest = match number(&info[7..10]) {
         0 => LONGEST_FLAC_FRAME,
-        longest => longest,
+        longest => longest.min(LONGEST_FLAC_FRAME),
     };
     // Something else may follow the sound.
     let length = longest + 64 * 1024;
@@ -200,12 +204,12 @@ fn announces_more(file: &File, start: u64, sound: &Sound) -> io::Result<bool> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use std::fs;
+    use std::{fs, path::Path};
 
     use tempfile::TempDir;
 
     use super::*;
-    use crate::{jobs::Stop, scan::audio};
+    use crate::{Error, scan::audio};
 
     const VBR: &[u8] = include_bytes!("../../../tests/fixtures/vbr.mp3");
     const M4B: &[u8] = include_bytes!("../../../tests/fixtures/chapters.m4b");
@@ -214,7 +218,12 @@ mod tests {
     const PLAIN: &[u8] = include_bytes!("../../../tests/fixtures/plain.mp3");
 
     fn is_whole(path: &Path) -> bool {
-        audio::read(path, false, &Stop::default()).is_ok_and(|sound| !is_cut(path, &sound).unwrap())
+        let sound = audio::read(path, false, &Stop::default());
+        sound.is_ok_and(|sound| !is_cut(path, &sound))
+    }
+
+    fn is_cut(path: &Path, sound: &Sound) -> bool {
+        super::is_cut(&File::open(path).unwrap(), sound, &Stop::default()).unwrap()
     }
 
     #[test]
@@ -249,8 +258,33 @@ mod tests {
         let path = dir.path().join("a.mp3");
         fs::write(&path, PLAIN).unwrap();
         let mut sound = audio::read(&path, false, &Stop::default()).unwrap();
-        assert!(!is_cut(&path, &sound).unwrap());
+        assert!(!is_cut(&path, &sound));
         sound.duration_ms = 60_000;
-        assert!(is_cut(&path, &sound).unwrap());
+        assert!(is_cut(&path, &sound));
+    }
+
+    #[test]
+    fn a_file_made_to_be_long_to_read_is_broken() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("a");
+        let sound = Sound { codec: "aac", ..Sound::default() };
+        let tag = b"ID3\x04\0\0\0\0\0\0";
+        let (mp4, wav) = (b"\0\0\0\x08ftyp", b"RIFF\0\0\0\0WAVE");
+        let parts = MAX_PARTS + 1;
+        for (start, part, few, many) in [
+            (&b""[..], &tag[..], 2, MAX_TAGS + 1),
+            (mp4, b"\0\0\0\x08free", 1000, parts),
+            (wav, b"LIST\0\0\0\0", 1000, parts),
+        ] {
+            for (count, is_broken) in [(few, false), (many, true)] {
+                fs::write(&path, [start, &part.repeat(count)].concat()).unwrap();
+                assert_eq!(is_cut(&path, &sound), is_broken, "{count}");
+            }
+        }
+        // The longest of them ends as soon as it is asked to.
+        let stop = Stop::default();
+        stop.now();
+        let answer = super::is_cut(&File::open(&path).unwrap(), &sound, &stop);
+        assert!(matches!(answer, Err(Error::Interrupted)));
     }
 }
