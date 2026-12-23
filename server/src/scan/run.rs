@@ -6,6 +6,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    fs,
     mem::take,
     path::{Path, PathBuf},
     sync::Arc,
@@ -26,7 +27,7 @@ use super::{
     watch,
 };
 use crate::{
-    Error, Result,
+    Error, Result, access,
     app::{App, now_ms},
     jobs::{self, Stop, Task},
     metadata::{self, Metadata},
@@ -381,12 +382,20 @@ impl<'a> Scan<'a> {
         let known = self.app.db.read(move |c| identity::known(c, folder)).await?;
         let is_known = known.number.is_some();
         let opened = on_a_thread(self.stop, move |_| {
+            // The walk only says it to the page, like for any folder.
+            fs::read_dir(&root)?;
             Ok(match identity::look(&root, &known)? {
                 Ok(number) => Ok((Walk::new(&root, &start, &data_dir)?, number)),
                 Err(reason) => Err(reason),
             })
         });
-        let (walk, number) = match opened.await.unwrap_or(Err(Reason::FolderUnreadable)) {
+        let opened = opened.await.unwrap_or_else(|error| {
+            if let Error::Io(error) = error {
+                tracing::warn!("{}", access::refused(&self.root, None, &error));
+            }
+            Err(Reason::FolderUnreadable)
+        });
+        let (walk, number) = match opened {
             Ok(opened) => opened,
             Err(reason) => {
                 self.problem("", reason);
@@ -416,7 +425,10 @@ impl<'a> Scan<'a> {
         if !watch::RECURSIVE {
             is_whole = folders.len() + self.shelves.len() <= MAX_WATCHED;
             folders.append(&mut self.shelves);
-            folders.append(&mut self.leaves);
+            // All of them or none: each costs 700 bytes, and nobody can rely on some of them.
+            if folders.len() + self.leaves.len() <= MAX_WATCHED {
+                folders.append(&mut self.leaves);
+            }
             folders.truncate(MAX_WATCHED);
         }
         let folders = folders.into_iter().collect();

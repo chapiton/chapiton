@@ -46,13 +46,13 @@ pub struct Found {
 }
 
 /// Refuses a link, and does not wait for what a pipe may say.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(target_os = "linux")]
 const PLAIN: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 /// The same values, without the library that knows them.
 #[cfg(target_os = "macos")]
 const PLAIN: i32 = 0x100 | 0x4;
 /// There, only the place of the file tells that it is another one.
-#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const PLAIN: i32 = 0;
 
 impl Found {

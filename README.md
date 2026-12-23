@@ -15,6 +15,24 @@ database, while using as little memory as possible. It is written in Rust, not i
 > This is the very beginning, and the page cannot sign in yet: only the API can be used. Do not expose it to the
 > internet.
 
+## Install
+
+You need Docker with Compose, on arm64 or x86-64. The image is 6.5 MB to download.
+
+1. Copy [`compose.yaml`](compose.yaml) into an empty folder, and write the folder of your books in it.
+2. `docker compose up -d`
+3. Open `http://ADDRESS-OF-THE-MACHINE:7733` with the code that `docker compose logs chapiton` shows. Each start makes a
+   new one: the last one counts.
+
+No version is published yet. Until then, this makes the image that the file asks for, in a copy of this project:
+
+```bash
+docker build -t ghcr.io/chapiton/chapiton:0.1.0 .
+```
+
+[More about Docker](docs/docker.md): the user who owns the books, an example with qBittorrent and Prowlarr, updates,
+backups, a reverse proxy, and how much memory it takes.
+
 ## Build and run
 
 You need [Rust](https://rustup.rs), Node 24 or later and [pnpm](https://pnpm.io). Build the page first: the server
@@ -25,20 +43,15 @@ cd web && pnpm install && pnpm build && cd ..
 cargo run --release -p chapiton
 ```
 
-Then open <http://127.0.0.1:7733>. With Docker instead:
+Then open <http://127.0.0.1:7733>.
 
-```bash
-docker build -t chapiton .
-docker run -p 127.0.0.1:7733:7733 -v chapiton:/data chapiton
-```
-
-| Variable | Default | |
-|---|---|---|
-| `CHAPITON_LISTEN` | `127.0.0.1:7733` | Address and port. The image listens on every address of its container |
-| `CHAPITON_DATA` | `data` | Folder of the database. Keep it on a local disk, not on a network share |
-| `CHAPITON_HOSTS` | | Domain names of the server, separated by commas. Needed behind a reverse proxy: other names are refused |
-| `CHAPITON_BOOKS` | | Folder of the first library, created when the server first starts |
-| `CHAPITON_LOG` | `info` | Level of the log: `warn`, `debug`… |
+| Variable | Default | In the image | |
+|---|---|---|---|
+| `CHAPITON_LISTEN` | `127.0.0.1:7733` | `0.0.0.0:7733` | Address and port |
+| `CHAPITON_DATA` | `data` | `/data` | Folder of the database. Keep it on a local disk, not on a network share |
+| `CHAPITON_BOOKS` | | `/books` | Folder of the first library, which is made when the server first starts |
+| `CHAPITON_HOSTS` | | | Names that people type in the browser, separated by commas. Others are refused, an address is not |
+| `CHAPITON_LOG` | `info` | | Level of the log: `warn`, `debug`… |
 
 When it first starts, the server writes a code in its log. The first administrator needs it to create their account. If
 they lose their password: `chapiton reset-password NAME`.
@@ -50,7 +63,7 @@ they lose their password: `chapiton reset-password NAME`.
 | [`server/`](server) | The server, in Rust: axum and SQLite |
 | [`web/`](web) | The page, in Svelte 5, built to static files |
 | [`bench/`](bench) | Starts the real server on 10,000 books and fails if it uses too much memory |
-| [`docs/`](docs) | [Roadmap](docs/roadmap.md), [design rules](docs/architecture.md) and [problems to avoid](docs/lessons.md) |
+| [`docs/`](docs) | [Docker](docs/docker.md), [roadmap](docs/roadmap.md), [design rules](docs/architecture.md) and [problems to avoid](docs/lessons.md) |
 
 ```bash
 cargo test                                    # server

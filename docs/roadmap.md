@@ -34,8 +34,10 @@ in a file that can be found by itself or tested with a button.
 
 ## 2. Container image
 
-- Done: small image, not root, health check, clean stop. Tested on arm64.
-- To do: test on x86-64, choose the user that owns the files, mount the books, a compose example, publish the versions.
+- Done: one static program of 10 to 12 MB for arm64 and x86-64, started on both. Any user, never root, on a read-only
+  system. A [compose file](../compose.yaml) of its own, and [an example with qBittorrent and Prowlarr](docker.md).
+- To do: publish the first version (`.github/workflows/publish.yml`, started by hand), measure the memory on x86-64, and
+  bring the rest under its limit of 8 MiB: it is about 9 on Linux.
 
 ## 3. Page
 

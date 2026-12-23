@@ -270,7 +270,7 @@ fn check_room(folder: &Path, needed: u64) -> Result<()> {
 }
 
 /// `None` if the system does not say it. The copy then fails by itself on a full disk.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn free_space(folder: &Path) -> Option<u64> {
     use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
@@ -286,7 +286,7 @@ fn free_space(folder: &Path) -> Option<u64> {
     disk.f_bavail.checked_mul(disk.f_frsize)
 }
 
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[cfg(not(target_os = "linux"))]
 fn free_space(_folder: &Path) -> Option<u64> {
     None
 }
@@ -428,6 +428,15 @@ mod tests {
 
     use super::{super::download, *};
     use crate::metadata::Volume;
+
+    /// Other systems find it out while they copy.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_that_has_no_room_does_not_begin() {
+        let dir = TempDir::new().unwrap();
+        assert!(free_space(dir.path()).is_some());
+        assert!(matches!(check_room(dir.path(), u64::MAX), Err(Error::DiskFull)));
+    }
 
     #[test]
     fn two_recordings_of_a_title_are_two_books() {
