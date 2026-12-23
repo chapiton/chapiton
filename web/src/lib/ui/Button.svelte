@@ -39,7 +39,7 @@
 		gap: 0.75rem;
 		box-sizing: border-box;
 		min-block-size: 3.75rem;
-		padding: 0.5rem 1.5rem;
+		padding: 0.5rem min(1.5rem, 7.5vw);
 		border: 3px solid var(--line);
 		border-radius: 2rem;
 		background: transparent;

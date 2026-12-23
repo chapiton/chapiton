@@ -101,6 +101,27 @@ test('everything by keyboard, in the order of the eye', async ({ page, chapiton 
 	]);
 });
 
+test('the keyboard goes on from the title when its button is gone', async ({ page, chapiton }) => {
+	test.skip(!chapiton.knowsPasskeys, 'this server does not know the invitations');
+	await setUp(page, chapiton);
+	await call(page, 'POST', '/invitations', { name: 'Marcel' });
+	await page.goto('/settings/people');
+	await page.getByRole('button', { name: 'Annuler Marcel' }).press('Enter');
+	await expect(page.getByText('Invitation annulée')).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Personnes' })).toBeFocused();
+});
+
+test('a switch says whether it is on in the colours of the system', async ({ page, chapiton }) => {
+	await page.emulateMedia({ forcedColors: 'active' });
+	await setUp(page, chapiton);
+	await page.goto('/display');
+	const look = async (name: string) =>
+		(await page.getByRole('switch', { name }).screenshot()).toString('base64');
+	// The tests ask for less motion: this one is on.
+	await expect(page.getByRole('switch', { name: 'Moins d’animations' })).toBeChecked();
+	expect(await look('Moins d’animations')).not.toBe(await look('Contraste renforcé'));
+});
+
 test('the header stays in one line, however long the name', async ({ page, chapiton }) => {
 	const name = 'Marie-Antoinette de la Bibliothèque';
 	await setUp(page, chapiton, name);

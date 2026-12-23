@@ -44,6 +44,11 @@
 		min-block-size: 4.25rem;
 	}
 
+	/* With a very large text, the button goes below. */
+	div {
+		flex-wrap: wrap;
+	}
+
 	a {
 		box-sizing: border-box;
 		padding-block: 0.5rem;
@@ -56,7 +61,7 @@
 	}
 
 	.words {
-		flex: 1;
+		flex: 1 1 7rem;
 		min-inline-size: 0;
 		display: flex;
 		flex-direction: column;

@@ -199,7 +199,7 @@
 		position: absolute;
 		inset: calc(max(1.125rem, env(safe-area-inset-top, 0px)) + 3.75rem) var(--gutter) auto auto;
 		box-sizing: border-box;
-		min-inline-size: 15rem;
+		min-inline-size: min(15rem, 100vw - 2 * var(--gutter));
 		max-inline-size: calc(100vw - 2 * var(--gutter));
 		margin: 0;
 		padding: 0.5rem;
@@ -297,6 +297,8 @@
 		block-size: 1.5rem;
 		background: var(--flame);
 		clip-path: polygon(0 0, 100% 0, 100% 100%, 50% calc(100% - 0.5rem), 0 100%);
+		/* Where the system chooses the colours, it would be gone. */
+		forced-color-adjust: none;
 	}
 
 	/* In one line: a long name gives way. */

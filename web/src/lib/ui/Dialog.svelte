@@ -35,12 +35,18 @@
 		box-sizing: border-box;
 		inline-size: min(28rem, 100vw - 2rem);
 		max-block-size: calc(100dvh - 2rem);
-		padding: 1.5rem;
+		/* With a very large text, the place is for the words. */
+		padding: min(1.5rem, 7.5vw);
 		overflow-y: auto;
 		border: 2px solid var(--line);
 		border-radius: 1.25rem;
 		background: var(--ground);
 		color: var(--ink);
+	}
+
+	/* What does not fit is scrolled to: nothing is squeezed. */
+	dialog > :global(*) {
+		flex: none;
 	}
 
 	dialog::backdrop {

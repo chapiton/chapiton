@@ -227,9 +227,21 @@ const screens: Record<string, Screen> = {
 	}
 };
 
-/** Whatever is wider than the screen, or cut by what holds it. */
+/** Whatever is wider than the screen, or cut by what holds it. Nobody can scroll
+ * to what begins before the screen, and nobody reads one letter per line. */
 const lost = (page: Page) =>
 	page.evaluate(() => {
+		const isBefore = (element: Element) => {
+			const { left, right } = element.getBoundingClientRect();
+			return left < -1 && right > 1;
+		};
+		const isNarrow = (element: Element) => {
+			const text = [...element.childNodes].find(({ nodeType }) => nodeType === Node.TEXT_NODE);
+			if (!text || text.textContent!.trim().length < 4 || !element.checkVisibility()) return false;
+			const { clipPath, fontSize } = getComputedStyle(element);
+			const { width } = element.getBoundingClientRect();
+			return clipPath === 'none' && element.tagName !== 'TITLE' && width < 2 * parseFloat(fontSize);
+		};
 		const isCut = (element: Element) => {
 			const { overflowX, clipPath } = getComputedStyle(element);
 			return (
@@ -242,7 +254,9 @@ const lost = (page: Page) =>
 		const { scrollWidth, clientWidth } = document.documentElement;
 		return [
 			...(scrollWidth > clientWidth ? [`the page: ${scrollWidth} > ${clientWidth}`] : []),
-			...[...document.body.querySelectorAll('*')].filter(isCut).map((cut) => cut.outerHTML)
+			...[...document.body.querySelectorAll('*')]
+				.filter((element) => isCut(element) || isBefore(element) || isNarrow(element))
+				.map((cut) => cut.outerHTML)
 		];
 	});
 

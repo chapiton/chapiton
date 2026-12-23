@@ -81,4 +81,19 @@
 		background: var(--ground);
 		translate: 1.75rem;
 	}
+
+	/* The system chooses the colours, and only keeps its own. */
+	@media (forced-colors: active) {
+		input::before {
+			background: CanvasText;
+		}
+
+		input:checked {
+			background: Highlight;
+		}
+
+		input:checked::before {
+			background: Canvas;
+		}
+	}
 </style>
