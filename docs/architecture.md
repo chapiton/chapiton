@@ -208,7 +208,11 @@ only `Good` is taken without a person.
 - **Each word of a title needs a reason to be there.** The book explains some of them (title, series, author, reader),
   the dictionary of `choose/words.rs` explains how releases are made, and one word that is left makes a doubt. Beside
   the title, without a mark between them, it makes another title. So there is no list of what tells two books apart:
-  nobody could finish it. A new word in the dictionary must be one that no title depends on.
+  nobody could finish it. A new word in the dictionary must be one that no title depends on, or always make a doubt, or
+  be a `Label`: "[Policier]" is a genre, "Le Vent policier" is another title.
+- **Small words count like the others**: "Le Jour de la nuit" is not "Le Jour et la nuit", and one author may write "Une
+  nuit" and "La Nuit". They are only left out between the name of a series and the rest of a title: "Zoé Marin à l'école"
+  is also "Zoé Marin 1 - L'école".
 - A number is a volume, a part, or a doubt. The catalogue writes it in the title, in the subtitle or in the series:
   `Book` finds it in all three. Two years ("1939-1949") tell which book it is, one year does not.
 - A book that is several volumes is always a doubt: nobody writes in the same way which volumes it holds.
