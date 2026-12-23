@@ -393,6 +393,13 @@ fn a_volume_that_is_not_the_first_must_say_its_number() {
             ],
         );
     }
+    // This number is not the one of the volume, so it is a part of the title.
+    for (title, series) in
+        [("Sector 51: A Story of Salt", "Sector#3"), ("Tides: II, Embers", "Tides#1")]
+    {
+        let third = book("en", title, "Ada Fields", series);
+        assert_eq!(verdict(&third, &format!("Ada Fields - {title} [MP3]")), Good, "{title}");
+    }
     // Here it is no volume.
     let sector = book("en", "Sector 51", "Ada Fields", "");
     assert_eq!(verdict(&sector, "Ada Fields - Sector 51 [MP3]"), Good);

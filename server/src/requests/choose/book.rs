@@ -232,8 +232,13 @@ impl Book {
         self.title_series = self.find_title_series().or(title_series);
         // "Les Marées, tome 2" and "(Tome 2 des Marées)", but not "2" in "Le Phare 2
         // (Les Marées)".
+        let numbers: Vec<_> = self.series.iter().map(|series| series.number).collect();
         let is_of_series = |mark: &Mark| {
-            let is_series = |at: usize| text.series(at).is_some();
+            // "Sector 51" is not the third volume of "Sector".
+            let is_series = |at: usize| {
+                let number = text.series(at).map(|series| numbers[series]);
+                number.is_some_and(|number| number.is_none_or(|number| number == mark.number))
+            };
             let has_only_series = |part: &Range<usize>| {
                 part.contains(&mark.at) && part.clone().any(is_series) && !part.clone().any(is_kept)
             };
