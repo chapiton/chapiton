@@ -10,6 +10,7 @@ mod common;
 use std::{
     collections::HashMap,
     fs, io, mem,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex, Once},
@@ -327,6 +328,8 @@ fn qbittorrent(state: &mut Programs, path: &str, seen: &Seen) -> Response {
             let file = |(index, (name, content)): (usize, (&str, Vec<u8>))| json!({ "index": index, "name": name, "size": content.len(), "priority": 1 });
             answer(files.map(file).collect())
         }
+        "torrents/add" if state.down.contains(&"full") => failure(429, json!(null)),
+        "torrents/add" if state.down.contains(&"qbittorrent add") => failure(500, json!(null)),
         "torrents/add" => {
             let hash = hash_in(&seen.text());
             state.done.push(format!("qbittorrent add {hash}"));
@@ -387,6 +390,9 @@ fn torbox(state: &mut Programs, path: &str, seen: &Seen) -> Response {
             Some(at) => said(state.items[at].clone()),
             None => refused(404),
         },
+        "torrents/createtorrent" if state.down.contains(&"full") => {
+            failure(429, json!({ "success": false, "error": "ACTIVE_LIMIT", "detail": "hush" }))
+        }
         "torrents/createtorrent" => {
             let hash = hash_in(&seen.text());
             state.done.push(format!("torbox add {hash}"));
@@ -814,6 +820,29 @@ impl World {
         self.until(&sql).await;
     }
 
+    /// Somebody else has a download, which is looked at.
+    async fn a_look(&self) {
+        let (kind, ends) = (WATCH.name, "state in ('queued', 'running')");
+        let look = format!("insert into job (kind, run_at, created_at) values ('{kind}', 0, 0)");
+        self.change(&look).await;
+        let is_over = format!("not exists (select 1 from job where kind = '{kind}' and {ends})");
+        self.until(&is_over).await;
+    }
+
+    /// The torrents that the server keeps on its disk.
+    fn torrents(&self) -> Vec<PathBuf> {
+        let folder = fs::read_dir(self.server.dir.path().join("torrents"));
+        folder.into_iter().flatten().map(|entry| entry.unwrap().path()).collect()
+    }
+
+    async fn until_no_torrent(&self) {
+        let start = Instant::now();
+        while !self.torrents().is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(5), "never: no torrent is left");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     /// How many downloads were ever started.
     fn adds(&self) -> usize {
         self.programs(|programs| programs.count("qbittorrent add") + programs.count("torbox add"))
@@ -1102,14 +1131,25 @@ async fn a_private_torrent_goes_to_torbox_only_if_an_administrator_said_so() {
 
 #[tokio::test]
 async fn a_private_torrent_of_a_public_site_is_private() {
-    let mut hidden = known("Good one", 'a');
-    INFO_HASH.clone_into(&mut hidden.hash);
-    let world = World::with(&ALL_PROGRAMS, vec![hidden]).await;
+    let world = World::with(&ALL_PROGRAMS, vec![as_file("Good one")]).await;
     world.ask(SALT).await;
     world.until_state("downloading").await;
     assert_eq!(world.first().await["download"]["program"], "qbittorrent");
     assert_eq!(world.programs(|programs| programs.count("torbox add")), 0);
     world.no_secret_came_out().await;
+
+    // Only its file tells it, and one fetch is enough to know it.
+    let world = World::with(&["prowlarr", "torbox"], vec![as_file("Good one")]).await;
+    world.ask(SALT).await;
+    for searches in 1..=5 {
+        world.until(&format!("(select searches = {searches} from request)")).await;
+        let detail = &world.first().await["detail"];
+        assert_eq!(*detail, json!({ "service": "torbox", "problem": "private_torrent" }));
+        world.change("update request set looked_at = 0").await;
+        world.next_job().await;
+    }
+    assert_eq!(world.programs(|programs| programs.count("prowlarr file")), 1);
+    assert_eq!(world.adds(), 0);
 }
 
 #[tokio::test]
@@ -1204,6 +1244,149 @@ async fn a_private_torrent_that_no_program_may_have_is_not_fetched() {
     assert_eq!(world.first().await["download"]["program"], "qbittorrent");
     assert_eq!(world.programs(|programs| programs.count("prowlarr file")), 1);
     world.no_secret_came_out().await;
+}
+
+/// A release that has no magnet: Prowlarr fetches a file for it.
+fn as_file(title: &'static str) -> Known {
+    Known { hash: INFO_HASH.to_owned(), ..known(title, 'a') }
+}
+
+/// A tracker punishes the person whose account fetches the same one all day.
+#[tokio::test]
+async fn a_torrent_is_fetched_once_for_all_its_attempts() {
+    for (program, indexer) in [("qbittorrent", 2), ("torbox", 1)] {
+        let release = Known { indexer, ..as_file("Good one") };
+        let world = World::with(&["prowlarr", program], vec![release]).await;
+        let rule = json!({ "programs": [program], "private_to_torbox": true });
+        world.admin(Method::PUT, &format!("/requests/trackers/{indexer}"), rule).await;
+        let fetches = || world.programs(|programs| programs.count("prowlarr file"));
+        world.programs(|programs| programs.down.push(program));
+        world.ask(SALT).await;
+        // It looked dead long ago, and gets another chance.
+        world.until("exists (select 1 from found_release)").await;
+        let again = "select asin, found_release.release_key, 'failed', 0
+             from found_release join request on request.id = request_id";
+        world.change(&format!("insert into refused_release {again}")).await;
+        for failures in 1..=20 {
+            world.until(&format!("(select failures = {failures} from request)")).await;
+            if failures == 10 {
+                // Nobody would have taken it.
+                assert_eq!((fetches(), world.torrents().len()), (0, 0), "{program}");
+                world.programs(|programs| programs.down = vec!["full"]);
+            }
+            world.a_look().await;
+            // Six hours later. A tracker counts the searches too.
+            world.change("update request set looked_at = 0").await;
+            world.next_job().await;
+        }
+        world.until("(select failures = 21 from request)").await;
+        let detail = &world.first().await["detail"];
+        assert_eq!(*detail, json!({ "service": program, "problem": "busy" }));
+        assert_eq!(fetches(), 1, "{program}");
+        assert_eq!(world.programs(|programs| programs.queries.len()), 1, "{program}");
+
+        // It opens the account of the person on the tracker.
+        let secret = b"https://t.example/hush/a/b/c";
+        let holds =
+            |path: &Path| fs::read(path).unwrap().windows(secret.len()).any(|part| part == secret);
+        let kept = world.torrents();
+        assert_eq!(kept.len(), 1);
+        assert!(holds(&kept[0]));
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&kept[0]), mode(kept[0].parent().unwrap())), (0o600, 0o700));
+        let backup = world.back_up().await;
+        assert!(!holds(&world.server.dir.path().join("backups").join(backup)));
+
+        world.programs(|programs| programs.down.clear());
+        world.next_job().await;
+        world.until_state("downloading").await;
+        world.until_no_torrent().await;
+        assert_eq!((fetches(), world.adds()), (1, 1), "{program}");
+        world.no_secret_came_out().await;
+    }
+}
+
+#[tokio::test]
+async fn a_torrent_is_kept_while_a_person_has_something_to_do() {
+    let world = World::start(vec![as_file("Good one")]).await;
+    world.programs(|programs| programs.down.push("full"));
+    let id = world.ask(SALT).await;
+    world.until("(select failures = 1 from request)").await;
+    let folder: String = world.one("select path from library_folder").await;
+    world.change("delete from library_folder").await;
+    world.next_job().await;
+    world.until_reason("no_folder").await;
+    world.a_look().await;
+    world.change(&format!("insert into library_folder values (7, 1, '{folder}')")).await;
+    world.programs(|programs| programs.down.clear());
+    world.post(&format!("/requests/{id}/retry"), Value::Null).await;
+    world.until_state("downloading").await;
+    assert_eq!(world.programs(|programs| programs.count("prowlarr file")), 1);
+}
+
+/// The disk may have kept half of it.
+#[tokio::test]
+async fn a_kept_torrent_that_is_damaged_is_fetched_again() {
+    let world = World::start(vec![as_file("Good one")]).await;
+    world.programs(|programs| programs.down.push("full"));
+    world.ask(SALT).await;
+    world.until("(select failures = 1 from request)").await;
+    fs::write(&world.torrents()[0], "d8:announce28:https://t.exam").unwrap();
+    world.programs(|programs| programs.down.clear());
+    world.next_job().await;
+    world.until_state("downloading").await;
+    assert_eq!(world.programs(|programs| programs.count("prowlarr file")), 2);
+}
+
+#[tokio::test]
+async fn the_torrent_of_what_is_given_up_does_not_stay() {
+    for end in ["refused", "taken back", "by hand", "dead", "restored"] {
+        let mut world = World::start(vec![as_file("Good 1"), known("Good 2", 'b')]).await;
+        let backup = world.back_up().await;
+        world.programs(|programs| programs.down.push("full"));
+        let id = world.ask(SALT).await;
+        world.until("(select failures = 1 from request)").await;
+        assert_eq!(world.torrents().len(), 1, "{end}");
+        match end {
+            "refused" => world.post(&format!("/requests/{id}/refuse"), json!({})).await,
+            "taken back" => {
+                world.take_back(id).await;
+                // The look that saw it leave has ended.
+                let next =
+                    format!("select 1 from job where kind = '{}' and state = 'queued'", WATCH.name);
+                world
+                    .until(&format!(
+                        "exists ({next}) and (select doubt_at is not null from download)"
+                    ))
+                    .await;
+                assert_eq!(world.torrents().len(), 1, "somebody may want it again");
+                world.an_hour_passes().await;
+            }
+            "by hand" => {
+                by_hand(&world).await;
+                world.next_job().await;
+            }
+            "dead" => {
+                world.programs(|programs| programs.down = vec!["qbittorrent add"]);
+                for failures in 1..=5 {
+                    world.until(&format!("(select failures = {failures} from request)")).await;
+                    world.next_job().await;
+                }
+                world.until("exists (select 1 from refused_release)").await;
+            }
+            _ => world.restore(&backup).await,
+        }
+        world.until_no_torrent().await;
+        assert_eq!(world.programs(|programs| programs.count("prowlarr file")), 1, "{end}");
+    }
+
+    // No program was ever asked for it.
+    let world = World::with(&["prowlarr", "torbox"], vec![as_file("Good one")]).await;
+    let id = world.ask(SALT).await;
+    world.until("(select searches = 1 from request)").await;
+    assert_eq!(world.torrents().len(), 1);
+    world.post(&format!("/requests/{id}/refuse"), json!({})).await;
+    world.until_no_torrent().await;
 }
 
 /// Prowlarr may take a minute to give a torrent. What an administrator takes back

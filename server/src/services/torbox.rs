@@ -6,6 +6,7 @@
 use std::{
     collections::HashSet,
     future::Future,
+    io,
     path::{Path, PathBuf},
     pin::pin,
     sync::Arc,
@@ -61,7 +62,7 @@ use super::{
     public::{self, MAX_REDIRECTIONS},
     settings::{Access, Secret, access, save_key},
     short,
-    torrent::{Source, check_hash},
+    torrent::{self, Source, check_hash},
 };
 use crate::{
     Error, Result,
@@ -385,24 +386,19 @@ struct OnDisk(PathBuf);
 
 impl OnDisk {
     async fn write(path: PathBuf, content: &[u8]) -> Result<Self> {
-        // The server may have been killed before it removed the last one.
-        let _ = fs::remove_file(&path).await;
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&path).await?;
         let on_disk = Self(path);
-        file.write_all(content).await?;
-        file.flush().await?;
+        torrent::write(&on_disk.0, content).await?;
         Ok(on_disk)
     }
 }
 
 impl Drop for OnDisk {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_file(&self.0) {
-            tracing::warn!(%error, "a torrent file stays on the disk");
+        match std::fs::remove_file(&self.0) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                tracing::warn!(%error, "a torrent file stays on the disk");
+            }
+            _ => {}
         }
     }
 }

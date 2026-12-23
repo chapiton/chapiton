@@ -131,6 +131,15 @@ impl Program {
         }
     }
 
+    /// Whether it works now. Any number will do: that it does not have this one
+    /// is an answer. A program without a free place tells it only to a torrent.
+    pub async fn answers(self, app: &App) -> Result<()> {
+        match self.states(app, &["1".to_owned()]).await?.pop() {
+            Some(Err(problem)) => Err(Error::Outside(self.service(), problem)),
+            _ => Ok(()),
+        }
+    }
+
     /// Gives one answer for each id, in the same order.
     pub async fn states(self, app: &App, ids: &[String]) -> Result<Vec<Said>> {
         if ids.is_empty() {

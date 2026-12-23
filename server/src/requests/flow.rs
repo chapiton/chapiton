@@ -22,6 +22,7 @@ use super::{
     editions, folders,
     settings::{self, Rule},
     shelve::{Shelved, Trust},
+    torrents,
 };
 use crate::{
     Error, Result,
@@ -29,7 +30,7 @@ use crate::{
     jobs::{self, Kind, Task},
     metadata::Metadata,
     services::{
-        Download, Link, PrivateToTorbox, Problem, Program, Removed, Said, Service,
+        Download, Link, Place, PrivateToTorbox, Problem, Program, Removed, Service,
         State as Progress, Torrent, is_known, is_set,
         prowlarr::{self, Release},
         torbox,
@@ -82,7 +83,7 @@ const LONGEST_PAUSE: i64 = HOUR;
 /// look like a program that fails.
 const MAX_FAILURES: i64 = 5;
 /// A release that only seemed dead may be tried again after this.
-const FAILED_FOR_MS: i64 = 7 * DAY;
+pub const FAILED_FOR_MS: i64 = 7 * DAY;
 /// How many times to ask a program that may have the torrent in spite of its
 /// answer, before the next program gets it too.
 const SAME_PROGRAM: i64 = 3;
@@ -263,6 +264,9 @@ pub fn refuse_release(t: &Transaction, asin: &str, release: &str, reason: &str) 
 /// The request does not want what was fetched for it. What qBittorrent has whole
 /// goes on serving others, unless an administrator says otherwise.
 pub fn let_go(t: &Transaction, request: i64, remove_files: bool) -> Result<()> {
+    // The torrent of one of these may be on the disk.
+    let sql = "select 1 from found_release where request_id = ?1";
+    let mut leaves = t.prepare_cached(sql)?.exists([request])?;
     let mut statement = t.prepare_cached(
         "select id, program, state, title, folder from download
          where request_id = ?1 and state <> 'leaving'",
@@ -284,6 +288,9 @@ pub fn let_go(t: &Transaction, request: i64, remove_files: bool) -> Result<()> {
              where id = ?1",
         )?
         .execute(params![id, remove_files])?;
+        leaves = true;
+    }
+    if leaves {
         jobs::enqueue(t, &WATCH, "", &Value::Null, Duration::ZERO)?;
     }
     Ok(())
@@ -374,6 +381,8 @@ pub fn resume(t: &Transaction, id: i64) -> Result<()> {
 /// is decided then, not by the backup: what a program said before does not count.
 pub fn keep_what_was_leaving(t: &Transaction) -> Result<()> {
     t.execute("update download set stays = state = 'leaving', doubt_at = null", [])?;
+    // The torrents that were kept for the content that is lost.
+    jobs::enqueue(t, &WATCH, "", &Value::Null, Duration::ZERO)?;
     Ok(())
 }
 
@@ -478,16 +487,7 @@ async fn search(app: &App, task: &Task) -> Result<()> {
         match look(app, &request).await {
             Ok(is_sure) => looked = Some(is_sure),
             Err(Error::Outside(service, problem)) => {
-                let this = request.clone();
-                app.db
-                    .write(move |t| {
-                        // An administrator may have refused it meanwhile.
-                        if is_searching(t, this.id)? {
-                            service_trouble(t, &this, &SEARCH, service, problem)?;
-                        }
-                        Ok(())
-                    })
-                    .await?;
+                not_now(app, &request, service, problem).await?;
                 break;
             }
             Err(error) => return Err(error),
@@ -495,6 +495,20 @@ async fn search(app: &App, task: &Task) -> Result<()> {
     }
     app.jobs.wake();
     Ok(())
+}
+
+/// The search goes on later, when this program works again.
+async fn not_now(app: &App, request: &Request, service: Service, problem: Problem) -> Result<()> {
+    let request = request.clone();
+    app.db
+        .write(move |t| {
+            // An administrator may have refused it meanwhile.
+            if is_searching(t, request.id)? {
+                service_trouble(t, &request, &SEARCH, service, problem)?;
+            }
+            Ok(())
+        })
+        .await
 }
 
 /// What may have changed since the last search is checked here, before each one.
@@ -791,15 +805,13 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
         return not_set(&rule);
     }
     // A tracker counts each fetch: what is known now is not learned with one.
-    if allowed(&found, &rule, set, found.private).is_empty() {
+    let programs = allowed(&found, &rule, set, found.private);
+    if programs.is_empty() {
         return Ok(PRIVATE);
     }
-    let torrent = match prowlarr::torrent(app, &found.link).await {
+    let torrent = match fetch(app, request, &found, &programs).await? {
         Ok(torrent) => torrent,
-        Err(Error::Outside(service, problem)) => {
-            return blame(app, request, &found, service, problem).await;
-        }
-        Err(error) => return Err(error),
+        Err(step) => return Ok(step),
     };
     // Prowlarr may take a minute, and so may the turn of this release: only what an
     // administrator says now counts.
@@ -835,6 +847,56 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
         Some((service, problem)) => blame(app, request, &found, service, problem).await,
         None => Ok(PRIVATE),
     }
+}
+
+/// The torrent of a release, or why this is over for now. A file is fetched once,
+/// when a program works that may have it.
+async fn fetch(
+    app: &App,
+    request: &Request,
+    found: &Found,
+    programs: &[Program],
+) -> Result<std::result::Result<Torrent, Step>> {
+    let is_file = matches!(found.link.place, Place::Prowlarr { .. });
+    let name = torrents::name(&found.key, &found.indexer, found.indexer_id, found.private)?;
+    if is_file {
+        if let Some(torrent) = torrents::read(app, &name, found.link.private).await? {
+            return Ok(Ok(torrent));
+        }
+        if let Some((service, problem)) = trouble_of_all(app, programs).await? {
+            if found.asked.is_none() {
+                // This release is the next one again, without another search.
+                let (id, release, program) = (request.id, found.clone(), programs[0]);
+                app.db.write(move |t| begin(t, id, &release, program, "")).await?;
+            }
+            not_now(app, request, service, problem).await?;
+            return Ok(Err(Step::Ended));
+        }
+    }
+    match prowlarr::torrent(app, &found.link).await {
+        Ok(torrent) => {
+            if is_file {
+                torrents::keep(app, &name, &torrent).await?;
+            }
+            Ok(Ok(torrent))
+        }
+        Err(Error::Outside(service, problem)) => {
+            blame(app, request, found, service, problem).await.map(Err)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// That of the first one, if none of them works.
+async fn trouble_of_all(app: &App, programs: &[Program]) -> Result<Option<Unusable>> {
+    let mut first = None;
+    for program in programs {
+        match program.answers(app).await {
+            Err(Error::Outside(service, problem)) => first = first.or(Some((service, problem))),
+            answer => return answer.map(|()| None),
+        }
+    }
+    Ok(first)
 }
 
 /// The one place that decides it, from what an administrator said about the
@@ -883,12 +945,9 @@ async fn is_strange(app: &App, service: Service, problem: Problem) -> bool {
     if !matches!(problem, Problem::Failed | Problem::NoAnswer) {
         return false;
     }
-    // Any number will do: that it does not have this one is an answer.
-    let one = ["1".to_owned()];
-    let says = |answers: Result<Vec<Said>>| answers.is_ok_and(|all| all.iter().all(Said::is_ok));
     match service {
-        Service::Torbox => says(Program::Torbox.states(app, &one).await),
-        Service::Qbittorrent => says(Program::Qbittorrent.states(app, &one).await),
+        Service::Torbox => Program::Torbox.answers(app).await.is_ok(),
+        Service::Qbittorrent => Program::Qbittorrent.answers(app).await.is_ok(),
         _ => prowlarr::indexers(app).await.is_ok(),
     }
 }
@@ -1169,6 +1228,9 @@ async fn watch(app: &App, task: &Task) -> Result<()> {
             task.stop.check()?;
             tracing::warn!(%error, download, "a download that nobody wants stays for now");
         }
+    }
+    if let Err(error) = torrents::clean(app).await {
+        tracing::warn!(%error, "a torrent that nobody needs stays on the disk for now");
     }
     let look = app.requests.rules().look * if moves { 1 } else { SLOWER };
     app.db
@@ -1661,7 +1723,6 @@ fn disk_trouble(t: &Transaction, request: &Request, reason: &str, detail: &Value
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::Place;
 
     #[test]
     fn a_torrent_that_a_private_site_has_is_private() {
