@@ -80,13 +80,17 @@ pub async fn shelve(
     folder: i64,
     trust: Trust,
 ) -> Result<Shelved> {
-    let (root, known) = library_folder(app, folder).await?.ok_or(Error::NotFound)?;
+    let place = Folder::read(app, folder).await?.ok_or(Error::NotFound)?;
+    let is_known = place.known.number.is_some();
     let (source, book, stop) = (source.to_owned(), book.clone(), task.stop.clone());
-    let put = on_a_thread(move || put(&root, &known, &source, &book, trust, &stop));
-    let path = match put.await? {
-        Ok(path) => path,
-        Err(answer) => return Ok(answer),
-    };
+    let (path, number) =
+        match on_a_thread(move || put(&place, &source, &book, trust, &stop)).await? {
+            Ok(put) => put,
+            Err(answer) => return Ok(answer),
+        };
+    if !is_known && number.is_some() {
+        app.db.write(move |t| identity::remember(t, folder, number)).await?;
+    }
     let item = run::new_book(app, task, folder, &path).await?;
     item.map(Shelved::Done).ok_or(Error::Conflict("the book is in the library but cannot be read"))
 }
@@ -95,18 +99,39 @@ pub async fn shelve(
 ///
 /// Only for a heavy job too: the folder of a run that still goes on would leave.
 pub async fn clean(app: &App, book: &Wanted, folder: i64) -> Result<()> {
-    let Some((root, _)) = library_folder(app, folder).await? else { return Ok(()) };
+    let Some(folder) = Folder::read(app, folder).await? else { return Ok(()) };
     let book = book.metadata.clone();
-    on_a_thread(move || Place::new(&root, &book)?.clean()).await
+    on_a_thread(move || Place::new(&folder.root, &book)?.clean()).await
 }
 
-async fn library_folder(app: &App, folder: i64) -> Result<Option<(PathBuf, identity::Known)>> {
-    let sql = "select path from library_folder where id = ?1";
-    let read = app.db.read(move |c| {
-        let path: Option<String> = c.query_row(sql, [folder], |row| row.get(0)).optional()?;
-        path.map(|path| Ok((path.into(), identity::known(c, folder)?))).transpose()
-    });
-    read.await
+/// Where the book goes.
+struct Folder {
+    /// Its name.
+    library: String,
+    root: PathBuf,
+    known: identity::Known,
+}
+
+impl Folder {
+    async fn read(app: &App, id: i64) -> Result<Option<Self>> {
+        let sql = "select name, path from library_folder
+             join library on library.id = library_id where library_folder.id = ?1";
+        let read = app.db.read(move |c| {
+            let names = c.query_row(sql, [id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+            let Some((library, root)): Option<(String, String)> = names else { return Ok(None) };
+            Ok(Some(Self { library, root: root.into(), known: identity::known(c, id)? }))
+        });
+        read.await
+    }
+
+    /// Gives its number. If it is another folder, the book would be hidden under the disk once it
+    /// is back. The scan has the same rule.
+    fn check(&self) -> Result<Option<u64>> {
+        identity::look(&self.root, &self.known)?.map_err(|_| Error::OtherFolder {
+            library: self.library.clone(),
+            folder: self.root.display().to_string(),
+        })
+    }
 }
 
 async fn on_a_thread<T: Send + 'static>(
@@ -115,41 +140,33 @@ async fn on_a_thread<T: Send + 'static>(
     tokio::task::spawn_blocking(work).await.map_err(|_| Error::Interrupted)?
 }
 
-/// Gives the path of the book, relative to the folder of the library.
+/// Gives the path of the book, relative to the folder of the library, and the number of this folder.
 fn put(
-    root: &Path,
-    known: &identity::Known,
+    folder: &Folder,
     source: &Path,
     book: &Wanted,
     trust: Trust,
     stop: &Stop,
-) -> Result<Checked<String>> {
-    // The book would be hidden under the disk once it is back. The scan has the same rule.
-    let check_disk = || {
-        identity::look(root, known)?.map_err(|_| {
-            Error::Conflict(
-                "the folder of the library is not the one that was there: bring its disk back, or \
-                 accept the folder as it is",
-            )
-        })
-    };
-    check_disk()?;
-    let place = Place::new(root, &book.metadata)?;
+) -> Result<Checked<(String, Option<u64>)>> {
+    let number = folder.check()?;
+    let place = Place::new(&folder.root, &book.metadata)?;
     place.clean()?;
     let files = match check::right_files(source, book, trust, stop)? {
         Ok(files) => files,
         Err(answer) => return Ok(Err(answer)),
     };
     if let Some(path) = place.find(&files, &book.metadata)? {
-        return Ok(Ok(path));
+        return Ok(Ok((path, number)));
     }
     // Reading the download may have taken minutes.
-    if check_disk()?.is_none() {
+    let number = folder.check()?.or_else(|| {
         step();
-        // Some shares only let one write further down: such a library stays without it.
-        let _ = identity::write(root);
-    }
-    place.put(&files, &book.metadata, stop).map(Ok)
+        // Some shares only let one write further down, or there is a file that nobody can read:
+        // such a library stays without a number.
+        identity::write(&folder.root).ok()
+    });
+    let path = place.put(&files, &book.metadata, stop)?;
+    Ok(Ok((path, number)))
 }
 
 /// Before and after each change of the disk. In a test, the server may die there.
@@ -233,8 +250,13 @@ mod tests {
     }
 
     fn run(dir: &Path, source: &Path) -> Result<Checked<String>> {
-        let known = identity::Known::default();
-        put(&dir.join("books"), &known, source, &book(), Trust::Nobody, &Stop::default())
+        put_in(&dir.join("books"), identity::Known::default(), source)
+    }
+
+    fn put_in(root: &Path, known: identity::Known, source: &Path) -> Result<Checked<String>> {
+        let folder = Folder { library: "Livres".to_owned(), root: root.to_owned(), known };
+        let put = put(&folder, source, &book(), Trust::Nobody, &Stop::default())?;
+        Ok(put.map(|(path, _)| path))
     }
 
     fn right_files(source: &Path) -> Result<Checked<check::Files>> {
@@ -343,9 +365,9 @@ mod tests {
             fs::create_dir(folder).unwrap();
         };
         MEANWHILE.set(Some((1, Box::new(leave))));
-        let known = identity::Known { number: None, has_books: true };
-        let answer = put(&library, &known, source, &book(), Trust::Nobody, &Stop::default());
-        assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}");
+        let known = identity::Known { number: None, books: vec![("1.mp3".to_owned(), 1)] };
+        let answer = put_in(&library, known, source);
+        assert!(matches!(answer, Err(Error::OtherFolder { .. })), "{answer:?}");
         assert_eq!(names(&files(&library)), ["/"]);
     }
 

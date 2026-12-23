@@ -14,9 +14,8 @@ use crate::{
 /// What programs write instead of an author.
 const NOBODY: [&str; 6] =
     ["various", "various artists", "audible", "audiobook", "audiobooks", "livre audio"];
-/// After a number, these are in titles: "61 Hours", "11 Minutes". The short ones, "12 h", are not.
-const UNITS: [&str; 9] =
-    ["hour", "hours", "heure", "heures", "minutes", "chapters", "chapitres", "discs", "disques"];
+/// After a number, these may be in a title: "13 chapitres".
+const UNITS: [&str; 4] = ["chapters", "chapitres", "discs", "disques"];
 /// Words, and signs between them. No title has so many of them with all its notes.
 const MAX_PIECES: usize = 100;
 /// Whoever comes after so many others is not the author.
@@ -27,6 +26,7 @@ type Name = Vec<String>;
 /// What a name may say of the book.
 pub struct Known {
     book: Book,
+    duration_ms: i64,
     title: String,
     year: String,
     asin: String,
@@ -44,6 +44,7 @@ impl Known {
         others.push(words(&book.publisher));
         Self {
             book: Book::new(wanted),
+            duration_ms: wanted.duration_ms,
             title: key(&book.title),
             year: book.year.map(|year| year.to_string()).unwrap_or_default(),
             asin: book.asin.as_deref().unwrap_or_default().trim().to_lowercase(),
@@ -65,7 +66,7 @@ impl Known {
         if words(name).iter().any(|word| self.is_asin(word)) {
             return Says::ThisBook;
         }
-        let says = choose::says(name, &self.book);
+        let says = choose::says(name, &self.book, self.duration_ms);
         // Whatever the title is made of, the same words are never those of another book.
         if key(name) == self.title {
             return says.min(Says::Less);
@@ -73,7 +74,7 @@ impl Known {
         if says == Says::Nothing && self.may_be_a_title(name) { Says::Doubt } else { says }
     }
 
-    /// "1984" and "61 Hours" are also books. Beside a title, they say how a release was made.
+    /// "1984" and "13 chapitres" may be books. Beside a title, they say how a release was made.
     fn may_be_a_title(&self, name: &str) -> bool {
         let words = words(name);
         let mut next = words.iter().skip(1);
@@ -129,7 +130,7 @@ mod tests {
             series: vec![Volume { name: series.to_owned(), number: number.to_owned() }],
             ..Metadata::default()
         };
-        Wanted { metadata, duration_ms: 1 }
+        Wanted { metadata, duration_ms: (21 * 60 + 2) * 60 * 1000 }
     }
 
     #[test]
@@ -202,6 +203,31 @@ mod tests {
             for name in names {
                 assert_eq!(known.says(name), says, "{name}");
             }
+        }
+    }
+
+    /// "61 Hours" says how long a book lasts, or is the title of another one.
+    #[test]
+    fn what_a_duration_says() {
+        let same = ["Le Phare - 21 Hours", "Le Phare 21h02", "Le Phare [21:02:15]"];
+        let other = ["Le Phare - 61 Hours", "Le Phare 11 h", "Le Phare - 11 Minutes"];
+        let mut book = book("Le Phare", "", "");
+        for says_duration in [Says::ThisBook, Says::Doubt] {
+            let known = Known::new(&book);
+            for name in same {
+                assert_eq!(known.says(name), says_duration, "{name}");
+            }
+            for name in other.into_iter().chain(["61 Hours", "Zoé Durand - 12 h 30", "11 min"]) {
+                assert_eq!(known.says(name), Says::Doubt, "{name}");
+            }
+            assert_eq!(known.says("Le Phare"), Says::ThisBook);
+            // Now nobody knows how long it is.
+            book.duration_ms = 0;
+        }
+        for duration_ms in [0, book.duration_ms, 1] {
+            book.metadata.title = "61 Hours".to_owned();
+            let known = Known::new(&Wanted { metadata: book.metadata.clone(), duration_ms });
+            assert_eq!(known.says("Zoé Durand - 61 Hours"), Says::ThisBook);
         }
     }
 
