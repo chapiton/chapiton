@@ -295,7 +295,14 @@ fn skip_given_numbers(t: &Transaction) -> Result<()> {
         [],
     )?;
     let date = now_ms() * NUMBERS_PER_MS;
-    t.execute("update sqlite_sequence set seq = max(seq, ?1)", [date])?;
+    // One that is above the date already comes from a clock that was wrong once,
+    // or is now. It goes much further than people fill a table, and each time by
+    // another distance: the same backup may be restored again.
+    let mut random = [0; 5];
+    getrandom::fill(&mut random).map_err(|_| Error::Interrupted)?;
+    let far = random.iter().fold(1, |far, &byte| far << 8 | i64::from(byte));
+    let sql = "update sqlite_sequence set seq = iif(seq < ?1, ?1, seq + ?2)";
+    t.execute(sql, [date, far])?;
     Ok(())
 }
 

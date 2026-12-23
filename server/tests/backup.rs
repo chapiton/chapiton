@@ -779,6 +779,30 @@ async fn no_number_comes_back_after_a_restore() {
     check("a lost database", restored());
 }
 
+/// An earlier restore was made while the clock was ahead, or it is behind now.
+#[tokio::test]
+async fn numbers_above_the_date_do_not_come_back_either() {
+    let server = library().await;
+    let name = back_up(&server).await;
+    let backup = server.dir.path().join("ahead.db");
+    let ahead = forged(&server, &name, "update sqlite_sequence set seq = 1 << 50");
+    fs::write(&backup, ahead).unwrap();
+    let data = server.dir.path().join("another place");
+    let mut given = vec![1 << 50];
+    for _ in 0..3 {
+        let output = command(&data, &backup);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let new = one_of_each(&Db::connect(&data.join("chapiton.db")).unwrap()).unwrap();
+        for ((table, _), new) in NUMBERED.iter().zip(new) {
+            let is_far = given.iter().all(|other: &i64| other.abs_diff(new) > 1000);
+            assert!(is_far && new < 1 << 53, "{table}: {new} after {given:?}");
+        }
+        let (table, last) = counters(&open(&data.join("chapiton.db"))).swap_remove(0);
+        assert!(last > 1 << 50, "{table}: {last} went back");
+        given.push(last);
+    }
+}
+
 /// Made before the numbers were counted, or changed by hand.
 #[tokio::test]
 async fn a_backup_that_does_not_know_which_numbers_were_given_is_restored() {
@@ -836,6 +860,7 @@ fn wrong_files(server: &Server, name: &str) -> Vec<(&'static str, Vec<u8>)> {
                      values (9223372036854775807, 1, '', '', 0)",
             ),
         ),
+        ("more than a page can read", changed("update sqlite_sequence set seq = (1 << 52) + 1")),
         (
             "a number that is a word",
             changed("update sqlite_sequence set seq = 'x' where name = 'session'"),

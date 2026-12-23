@@ -58,7 +58,8 @@ library, and that a small home machine does not notice.
   sittings do not: nothing is changed by their number. A test asks for this choice for each new table.
 - **After a restore the next numbers start above the date**, in milliseconds, times 16. The backup does not know what
   was given after it, and the database that knows may be lost. The server never gives 16 numbers in a millisecond, so
-  none is ever higher than the date. A web page still reads these numbers exactly.
+  none is ever higher than the date. A web page still reads these numbers exactly. If the clock was wrong once, a number
+  may be above the date: then the next ones start much further, each time at another distance.
 - An insert with `on conflict` takes a number even if it adds nothing. This does no harm, but it writes: work that
   comes back looks first (`jobs::enqueue`).
 
