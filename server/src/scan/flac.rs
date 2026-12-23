@@ -22,6 +22,9 @@ pub struct Flac {
     held: Option<(u64, u64)>,
     /// Whether nothing is missing from the last frame, and nothing but zeros follows it.
     is_ended: bool,
+    /// Whether the file is longer than these frames can be. Several sounds that were joined without
+    /// being encoded again keep their own numbers, and the last frame only counts its own sound.
+    is_joined: bool,
 }
 
 impl Flac {
@@ -74,16 +77,26 @@ impl Flac {
             }
             length *= 4;
         };
+        let held = last.map(|(last, _)| (first, last));
+        let samples = held.map_or(0, |(first, last)| last.saturating_sub(first));
+        let frames = samples / number(&info[..2]).max(1) + 1;
+        let most = frames.saturating_mul(number(&info[7..10]));
         Ok(Some(Self {
             sample_rate: number(&info[10..13]) >> 4,
             announced,
-            held: last.map(|(last, _)| (first, last)),
+            held,
             is_ended: last.is_some_and(|(_, is_ended)| is_ended),
+            is_joined: announced > 0 && most > 0 && size.saturating_sub(sound) > most,
         }))
     }
 
     pub fn duration_ms(&self) -> i64 {
-        let samples = self.held.map_or(self.announced, |(first, last)| last.saturating_sub(first));
+        let held = self.held.map(|(first, last)| last.saturating_sub(first));
+        // Both are less than what a joined file holds.
+        let samples = match held {
+            Some(held) if self.is_joined => held.max(self.announced),
+            held => held.unwrap_or(self.announced),
+        };
         (samples * 1000).checked_div(self.sample_rate).unwrap_or_default().cast_signed()
     }
 
@@ -186,6 +199,17 @@ mod tests {
             ([frames(0, 5), vec![1; 9]].concat(), 5 * 64, true),
             (frames(0, 0), 1000, true),
             ([frames(0, 0), zeros(300_000)].concat(), 1000, true),
+            // Joined with a shorter sound, many times: the length of the first one is kept.
+            ([SILENCE, &SILENCE[START..START + 55].repeat(2000)].concat(), 1000, false),
+            // With a longer one, which counts more than the 5000 samples of the first one.
+            (
+                [&SILENCE[..24], b"\x13\x88", &SILENCE[26..], &SILENCE[START..].repeat(600)]
+                    .concat(),
+                1000,
+                false,
+            ),
+            // The end is missing, and zeros up to the size that it should have do not hide it.
+            ([frames(0, 5), SILENCE[START..START + 10].to_vec(), zeros(200)].concat(), 1000, true),
             // What is before the sound is not looked at.
             ([&SILENCE[..5000], &SILENCE[START..], &SILENCE[5178..START]].concat(), 1000, true),
             // It says nothing.
@@ -200,6 +224,15 @@ mod tests {
             ([SILENCE, &zeros(40_000_000)].concat(), 1000, true),
             // It looks like a frame that is one hour later.
             ([SILENCE, b"\xff\xf8\xa5\x08\xf0\x90\x80\x80\x5a"].concat(), 1000, false),
+            // Even more so if the start says nothing, but here the sum is wrong.
+            (silent([SILENCE, b"\xff\xf8\xa5\x08\xf0\x90\x80\x80\x5b"].concat()), 1000, false),
+            // Frames of any length count samples: these are at 0 and at 2048.
+            (
+                [&frames(0, 0), &b"\xff\xf9\xa5\x08\0\xbc\xff\xf9\xa5\x08\xe0\xa0\x80\xec"[..]]
+                    .concat(),
+                3 * 64,
+                true,
+            ),
         ] {
             let flac = read(&content).unwrap();
             let found = (flac.duration_ms(), flac.is_cut());

@@ -240,7 +240,8 @@ only `Good` is taken without a person.
   an error, and is tried again.
 - **A file is broken only when it holds less than it announces.** One that was made through a pipe, in fragments, or
   cut out of a longer one without being encoded again announces nothing, or the length of another file. The scan
-  measures what it holds (`scan/flac.rs`, `scan/streamed.rs`), and the duration decides, as for an MP3 file.
+  measures what it holds (`scan/flac.rs`, `scan/streamed.rs`), and the duration decides, as for an MP3 file. FLAC files
+  that were joined without being encoded again count from the start in each part: they keep the longest length known.
 - **One sign alone never refuses.** There are three: the name of the release, which was accepted before, its tags and
   its duration. `check.rs` has one table for the last two. Tags that name another book are a doubt if the duration is
   right, and a refusal if not. Another volume of the series, without the title, is refused in both cases.
