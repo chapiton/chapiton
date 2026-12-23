@@ -40,7 +40,8 @@ library, and that a small home machine does not notice.
 - The first administrator proves that they can read the log of the server, where the setup code is.
 - The page gets a cookie that no script can read. The apps get a token, and no cookie: one app may hold two accounts,
   and the cookie of the second would take the place of the first. The database only has the hash.
-- Hashing a password takes 7 MiB, so one at a time.
+- Hashing a password takes 7 MiB, so one at a time. 16 strangers may wait for their turn, and apart from them 16 people
+  who showed a session or a code. So a stranger who keeps all the places only prevents the sign-ins with a password.
 - An account has a password, passkeys, or both. Without a password its hash is an empty text: no password is right, and
   the answer takes as long as any other. The last way in cannot be removed.
 - **The whole origin of a passkey is kept, with its port**, and a sign-in must come from exactly there. Another program

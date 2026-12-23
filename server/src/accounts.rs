@@ -60,7 +60,7 @@ const PAUSE: Duration = Duration::from_secs(30);
 /// After this long without a try, the count starts again.
 const FORGET: Duration = Duration::from_secs(15 * 60);
 const PLACES: usize = 1024;
-/// People who may wait for their password to be checked at the same time.
+/// People who may wait for a password at the same time, of each kind.
 const WAITING: usize = 16;
 
 /// No letter or digit that looks like another one.
@@ -124,19 +124,20 @@ impl FromRequestParts<App> for Proven {
     }
 }
 
-/// Wrong tries, counted by name.
+/// One kind of people: the wrong tries, counted by name, and those who wait.
 ///
 /// A name falls in one of a fixed number of places, that nobody can predict:
 /// trying many names can neither fill the memory nor make a count forgotten.
 struct Tries {
     places: Mutex<Vec<(u32, Instant)>>,
     hasher: RandomState,
+    waiting: Semaphore,
 }
 
 impl Default for Tries {
     fn default() -> Self {
         let places = Mutex::new(vec![(0, Instant::now()); PLACES]);
-        Self { places, hasher: RandomState::new() }
+        Self { places, hasher: RandomState::new(), waiting: Semaphore::new(WAITING) }
     }
 }
 
@@ -171,12 +172,11 @@ impl Tries {
 pub(crate) struct Gate {
     /// Of anyone, by the name they typed.
     strangers: Tries,
-    /// Of people who are signed in and change their password. Apart, so that a
-    /// stranger who tries their name does not prevent it.
+    /// Of people who showed a session or a code. Apart, so that no stranger
+    /// prevents it by trying their name, or by keeping all the places.
     owners: Tries,
     /// Hashing takes 7 MiB on purpose: one at a time.
     hashing: Arc<Semaphore>,
-    waiting: Semaphore,
     /// Proves that the first visitor can read the log of the server.
     setup_code: Mutex<Option<String>>,
     challenges: Challenges,
@@ -188,7 +188,6 @@ impl Default for Gate {
             strangers: Tries::default(),
             owners: Tries::default(),
             hashing: Arc::new(Semaphore::new(1)),
-            waiting: Semaphore::new(WAITING),
             setup_code: Mutex::default(),
             challenges: Challenges::default(),
         }
@@ -197,11 +196,11 @@ impl Default for Gate {
 
 impl Gate {
     pub(crate) async fn hash(&self, password: String) -> Result<String> {
-        self.blocking(move || hash_password(&password)).await?
+        self.blocking(&self.owners, move || hash_password(&password)).await?
     }
 
-    async fn verify(&self, password: String, hash: String) -> Result<bool> {
-        self.blocking(move || {
+    async fn verify(&self, who: &Tries, password: String, hash: String) -> Result<bool> {
+        self.blocking(who, move || {
             PasswordHash::new(&hash)
                 .is_ok_and(|hash| argon2().verify_password(password.as_bytes(), &hash).is_ok())
         })
@@ -210,9 +209,10 @@ impl Gate {
 
     async fn blocking<T: Send + 'static>(
         &self,
+        who: &Tries,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T> {
-        let _place = self.waiting.try_acquire().map_err(|_| Error::TooManyTries)?;
+        let _place = who.waiting.try_acquire().map_err(|_| Error::TooManyTries)?;
         let permit = Arc::clone(&self.hashing).acquire_owned().await;
         let permit = permit.map_err(|_| Error::Interrupted)?;
         // The permit goes with the work: a client that leaves does not let a
@@ -732,16 +732,21 @@ pub async fn check_credentials(app: &App, name: &str, password: String) -> Resul
         .db
         .read(move |c| Ok(c.prepare_cached(sql)?.query_row([wanted], Checked::read).optional()?))
         .await?;
-    let checked = verify(app, found, password).await?;
+    let checked = verify(app, &app.gate.strangers, found, password).await?;
     app.gate.strangers.forget(&key);
     Ok(checked)
 }
 
-async fn verify(app: &App, found: Option<Checked>, password: String) -> Result<Checked> {
+async fn verify(
+    app: &App,
+    who: &Tries,
+    found: Option<Checked>,
+    password: String,
+) -> Result<Checked> {
     // An account without a password is like no account at all.
     let found = found.filter(|found| !found.hash.is_empty());
     let hash = found.as_ref().map_or_else(no_one, |found| found.hash.clone());
-    let right = password.len() <= MAX_PASSWORD && app.gate.verify(password, hash).await?;
+    let right = password.len() <= MAX_PASSWORD && app.gate.verify(who, password, hash).await?;
     found.filter(|_| right).ok_or(Error::WrongPassword)
 }
 
@@ -787,7 +792,7 @@ async fn check_own_password(app: &App, user: &User, password: String) -> Result<
     app.gate.owners.count(&owner)?;
     let sql = "select id, password from user where id = ?1";
     let found = app.db.read(move |c| Ok(c.query_row(sql, [id], Checked::read).optional()?)).await?;
-    let known = verify(app, found, password).await?;
+    let known = verify(app, &app.gate.owners, found, password).await?;
     app.gate.owners.forget(&owner);
     Ok(known)
 }

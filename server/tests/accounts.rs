@@ -2,6 +2,11 @@
 
 mod common;
 
+use std::{
+    sync::atomic::{AtomicBool, Ordering::SeqCst},
+    time::Duration,
+};
+
 use axum::http::{Method, StatusCode};
 use chapiton::{
     Error,
@@ -11,6 +16,7 @@ use chapiton::{
 use common::{ADMIN, Address, LISTENER, Server, addresses};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
+use tokio::{sync::Notify, time::sleep};
 
 const PASSWORD: &str = "correct horse";
 
@@ -211,6 +217,44 @@ async fn guessing_a_password_is_slowed_down() {
     let form = credentials("admin", "wrong password");
     let status = anonymous(&server, Method::POST, session, form).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// Anyone can keep all the places where a name and a password wait.
+#[tokio::test]
+async fn strangers_do_not_take_the_places_of_those_who_are_known() {
+    let server = Server::start().await;
+    let password = Some(json!({ "new": PASSWORD }));
+    let set = server.call(&server.admin, Method::POST, "/api/v1/me/password", password).await;
+    assert_eq!(set.0, StatusCode::NO_CONTENT);
+    let invitation = Some(json!({ "name": "Max" }));
+    let made = server.call(&server.admin, Method::POST, "/api/v1/invitations", invitation).await;
+    let (is_over, was_full) = (AtomicBool::new(false), Notify::new());
+    let strangers = join_all((0..40).map(async |stranger| {
+        for number in (0..).take_while(|_| !is_over.load(SeqCst)) {
+            let form = credentials(&format!("{stranger} {number}"), "wrong password");
+            let status = anonymous(&server, Method::POST, "/api/v1/session", form).await;
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                was_full.notify_one();
+                sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }));
+    let known = async {
+        let mut statuses = Vec::new();
+        for _ in 0..3 {
+            was_full.notified().await;
+            let proof = Some(json!({ "password": PASSWORD }));
+            let proof = server.call(&server.admin, Method::POST, "/api/v1/me/proof", proof).await;
+            statuses.push(proof.0);
+        }
+        let form = json!({ "code": made.1["code"], "name": "Max", "password": PASSWORD });
+        let invitation = "/api/v1/invitation";
+        statuses.push(anonymous(&server, Method::POST, invitation, Some(form)).await);
+        is_over.store(true, SeqCst);
+        statuses
+    };
+    let ((), statuses) = tokio::join!(async { drop(strangers.await) }, known);
+    assert!(statuses.iter().all(|status| status.is_success()), "{statuses:?}");
 }
 
 #[tokio::test]
