@@ -1,5 +1,5 @@
 create table user (
-    id         integer primary key,
+    id         integer primary key autoincrement,
     name       text    not null,
     -- The name without case or accents: "Zoé" and "zoe" are the same account.
     key        text    not null unique,
@@ -11,7 +11,7 @@ create table user (
 
 -- One row for each device that is signed in. The token itself is never stored.
 create table session (
-    id           integer primary key,
+    id           integer primary key autoincrement,
     token_hash   blob    not null unique,
     user_id      integer not null references user (id) on delete cascade,
     device       text    not null default '',

@@ -45,9 +45,27 @@ library, and that a small home machine does not notice.
   need more than one request, the device corrects them itself: the server would keep the end of the first one.
 - A tap on "finished" or "not finished" may be up to one minute older than the last position: the clock of another device
   is often a little late. A position may not.
-- A book that was only marked, then marked back, keeps its row at 0, off the home page. The row holds the date when the
-  book was started, and tells an import that somebody decided.
+- A book that was only marked, then marked back, keeps its row at 0, off the home page, with the date when the book was
+  started. If an import brought the book, the row still has the date of that place, and the next import leaves it alone:
+  what the person said since stays. A book that was only marked here takes what an import says.
 - A player reports every 10 to 30 seconds, when it stops, and just before a jump.
+
+## Numbers
+
+- **The number of what was removed never comes back.** SQLite gives the last number again, and a phone that was offline,
+  a page that stayed open or a scan that runs would change what came after. So accounts, sessions, libraries, their
+  folders, books, files, bookmarks, lists, jobs, requests and downloads have `autoincrement`. People, series and
+  sittings do not: nothing is changed by their number. A test asks for this choice for each new table.
+- **After a restore the next numbers start above the date**, in milliseconds, times 16. The backup does not know what
+  was given after it, and the database that knows may be lost. On average the server gives far less than 16 numbers in a
+  millisecond, so they stay below the date. Inside one large transaction it may give more.
+- A number can be above the date all the same, mostly because the clock was wrong once. Then the next ones start much
+  further, each time at another distance, but never above 2^52: a web page reads numbers exactly up to 2^53, and a
+  backup with higher ones is refused.
+- Numbers cannot help with a backup of another server, or with a server that starts empty without a restore: there, a
+  number that a phone kept may be another book.
+- An insert with `on conflict` takes a number even if it adds nothing. This does no harm, but it writes: work that
+  comes back looks first (`jobs::enqueue`).
 
 ## Files
 
@@ -128,6 +146,8 @@ library, and that a small home machine does not notice.
 - A server without an administrator may have lost its database. It makes no copy, and when it starts the daily ones that
   it finds lose the end `-daily` of their name: the server never deletes them.
 - The database and its copies hold password hashes: only their owner can read them (0600).
+- **A file of a backup is kept like a password**, also one that was downloaded. It holds the keys and the password of
+  Prowlarr, qBittorrent and TorBox in clear text, so that a restore brings everything back.
 - A file that comes from elsewhere is never used as it is: only its rows are written in new tables. This also brings it
   to the version of the server.
 - A restore is one transaction of the writer. Before it, the requests that run are dropped, as if their clients had

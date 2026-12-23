@@ -1,7 +1,7 @@
 alter table library add column scanned_at integer;
 
 create table library_folder (
-    id         integer primary key,
+    id         integer primary key autoincrement,
     library_id integer not null references library (id) on delete cascade,
     path       text    not null unique
 ) strict;
@@ -108,7 +108,7 @@ end;
 
 -- Audio files, in the order of listening.
 create table file (
-    id          integer primary key,
+    id          integer primary key autoincrement,
     item_id     integer not null references item (id) on delete cascade,
     position    integer not null,
     -- Relative to the library folder, like item.path.

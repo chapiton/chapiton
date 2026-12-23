@@ -54,7 +54,8 @@ create index request_person_by_request on request_person (request_id);
 
 -- What was fetched for a request. A request has one that is active at most.
 create table download (
-    id          integer primary key,
+    -- As above: a job may still follow one whose request was removed.
+    id          integer primary key autoincrement,
     request_id  integer not null references request (id) on delete cascade,
     program     text    not null check (program in ('qbittorrent', 'torbox')),
     -- How the program names it.
