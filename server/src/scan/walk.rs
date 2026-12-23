@@ -12,7 +12,7 @@ use std::{
 use sha2::{Digest, Sha256};
 
 use super::{Problem, Reason, audio, names};
-use crate::{catalog::mime, text};
+use crate::{Result, catalog::mime, jobs::Stop, text};
 
 /// Not for people: thumbnails, bins and the like of file servers and systems.
 const IGNORED: [&str; 7] = [
@@ -139,16 +139,17 @@ pub struct Walk {
     pub is_empty: bool,
 }
 
-impl Iterator for Walk {
-    type Item = Book;
-
+impl Walk {
     /// Reads one more folder. `None` when there is none left.
-    fn next(&mut self) -> Option<Book> {
-        let path = self.pending.pop()?;
+    pub fn next(&mut self, stop: &Stop) -> Result<Option<Book>> {
+        let Some(path) = self.pending.pop() else { return Ok(None) };
         let mut book = Book { path: path.clone(), ..Book::default() };
         let mut best = (u8::MAX, usize::MAX);
         let first = self.pending.len();
-        if self.read(&path, None, &mut book, &mut best).is_err() {
+        let read = self.read(&path, None, &mut book, &mut best, stop);
+        // Giving up says nothing about the folder.
+        stop.check()?;
+        if read.is_err() {
             // A folder read in part would look like a book that lost files.
             self.problem(&path, Reason::FolderUnreadable);
             self.unreadable.push(path.clone());
@@ -162,11 +163,9 @@ impl Iterator for Walk {
         // "Le Phare.mp3" comes before "Le Phare 2.mp3".
         let name = |path: &str| text::natural(path.rsplit_once('.').map_or(path, |(name, _)| name));
         book.sounds.sort_by_cached_key(|file| (file.disc, name(&file.path)));
-        Some(book)
+        Ok(Some(book))
     }
-}
 
-impl Walk {
     /// `start` is the path of one book, empty for all of them.
     pub fn new(root: &Path, start: &str, data_dir: &Path) -> io::Result<Self> {
         let real = fs::canonicalize(root)?;
@@ -211,6 +210,7 @@ impl Walk {
         disc: Option<u16>,
         book: &mut Book,
         best: &mut (u8, usize),
+        stop: &Stop,
     ) -> io::Result<()> {
         let place = self.root.join(folder);
         book.changed_at = book.changed_at.max(modified_at(&fs::metadata(&place)?));
@@ -221,6 +221,8 @@ impl Walk {
         // In order, so that two scans find the same thing.
         entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         for (name, entry) in entries {
+            // Thousands of books may be side by side on a slow share.
+            stop.check().map_err(io::Error::other)?;
             let Some(name) = name.to_str() else {
                 let path = Path::new(folder).join(&name);
                 self.problem(&path.to_string_lossy(), Reason::NameNotUtf8);
@@ -233,7 +235,7 @@ impl Walk {
             let Some(is_folder) = self.is_folder(&entry, name, &path)? else { continue };
             if is_folder {
                 match names::disc(name).filter(|_| !folder.is_empty()) {
-                    Some(number) => self.read(&path, disc.or(Some(number)), book, best)?,
+                    Some(number) => self.read(&path, disc.or(Some(number)), book, best, stop)?,
                     None => self.pending.push(path),
                 }
                 continue;

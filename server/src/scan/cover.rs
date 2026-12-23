@@ -17,7 +17,7 @@ use png::Transformations;
 use sha2::{Digest, Sha256};
 
 use super::book::Picture;
-use crate::{Error, Result};
+use crate::{Error, Result, jobs::Stop};
 
 pub const MAX_SIZE: u64 = 10 * 1024 * 1024;
 pub const TOO_LARGE: Error = Error::BadRequest("a picture has at most 10 MiB");
@@ -155,13 +155,14 @@ fn number(file: &mut File) -> Result<i64> {
 }
 
 /// Removes the pictures that no book shows any more.
-pub fn sweep(data_dir: &Path, used: &HashSet<i64>) -> Result<()> {
+pub fn sweep(data_dir: &Path, used: &HashSet<i64>, stop: &Stop) -> Result<()> {
     let entries = match fs::read_dir(folder(data_dir)) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
     for entry in entries {
+        stop.check()?;
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();

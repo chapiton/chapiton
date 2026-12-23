@@ -302,13 +302,13 @@ mod tests {
         let task = Task { id: 0, key: "1".into(), payload: Value::Null, stop: Default::default() };
         (scan::LIBRARY.run)(app.clone(), task).await.unwrap();
         let read = app.db.read(|c| {
-            let next = "select run_at from job where kind = 'scan' and key = '1'";
+            let jobs = "select count(*) from job";
             let outcome: Option<Value> = settings::get(c, &run::setting(1))?;
-            Ok((outcome.unwrap(), c.query_row(next, [], |row| row.get::<_, i64>(0))?))
+            Ok((outcome.unwrap(), c.query_row(jobs, [], |row| row.get::<_, i64>(0))?))
         });
-        let (outcome, next) = read.await.unwrap();
+        let (outcome, jobs) = read.await.unwrap();
         assert_eq!(outcome["problems"], json!([{ "path": path, "reason": "not_watched" }]));
-        // The regular scan goes on.
-        assert!(next > crate::app::now_ms() + 5 * 60 * 60 * 1000);
+        // Looking again in a minute would change nothing.
+        assert_eq!(jobs, 0);
     }
 }

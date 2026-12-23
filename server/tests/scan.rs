@@ -6,8 +6,10 @@ mod common;
 
 use std::{
     fs::{self, File},
+    io::Read,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
 };
@@ -17,13 +19,15 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use chapiton::{
-    Error, http,
-    jobs::{Kind, Stop, Task},
+    Error, accounts,
+    app::App,
+    http,
+    jobs::{self, Kind, Stop, Task},
     scan::{self, walk::Walk},
 };
-use common::{LISTENER, Server};
+use common::{ADMIN, LISTENER, Server};
 use http_body_util::BodyExt;
-use rusqlite::params;
+use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -156,15 +160,30 @@ impl Home {
     }
 }
 
-/// The runner is elsewhere: this is what it does with a job.
+/// What the runner does with a job, without waiting for it.
 async fn job(server: &Server, kind: &Kind, key: i64, stop: &Stop) -> chapiton::Result<()> {
     let (name, key) = (kind.name, key.to_string());
     let task = Task { id: 0, key: key.clone(), payload: Value::Null, stop: stop.clone() };
     let taken = server.app.db.write(move |t| {
-        Ok(t.execute("delete from job where kind = ?1 and key = ?2", [name, &*key])?)
+        t.execute("delete from job where kind = ?1 and key = ?2", [name, &*key])?;
+        jobs::plan(t)
     });
     taken.await.unwrap();
     (kind.run)(server.app.clone(), task).await
+}
+
+/// Waits for what the runner does by itself.
+async fn until(app: &App, sql: &'static str) {
+    let is_true = async || {
+        let read = app.db.read(move |c| Ok(c.query_row(sql, [], |row| row.get(0))?));
+        read.await.unwrap()
+    };
+    let wait = async {
+        while !is_true().await {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait).await.expect(sql);
 }
 
 /// As if everything written a moment ago was written yesterday, each file at
@@ -874,11 +893,15 @@ async fn a_scan_that_stops_in_the_middle_loses_nothing() {
 
     // The files of one book may take minutes.
     let mut walk = Walk::new(&home.root, "Anne Durand/3", home.server.dir.path()).unwrap();
-    let book = walk.next().unwrap();
+    let book = walk.next(&Stop::default()).unwrap().unwrap();
     let read = scan::book::read(&home.root, &book, Vec::new(), false, &stop);
     assert!(matches!(read, Err(Error::Interrupted)));
     let separate = scan::book::are_separate(&home.root, &book.sounds, |_| true, &stop);
     assert!(matches!(separate, Err(Error::Interrupted)));
+    // So may the names of one folder.
+    let mut walk = Walk::new(&home.root, "", home.server.dir.path()).unwrap();
+    assert!(matches!(walk.next(&stop), Err(Error::Interrupted)));
+    assert!(walk.remaining() == 0 && walk.unreadable.is_empty() && walk.problems.is_empty());
 
     // As when the server stops: the work is dropped wherever it was.
     for millis in 1..=15 {
@@ -1528,6 +1551,49 @@ async fn one_book_is_read_again_when_somebody_asks() {
     assert_eq!(problems(&home, &outcome), vec![]);
 }
 
+/// Somebody asks while a scan reads the book for another reason, and writes it
+/// down after that.
+#[tokio::test]
+async fn a_request_that_comes_during_a_scan_is_not_lost() {
+    let home = Home::new().await;
+    home.add("Le Phare/1.mp3", mp3(&[("TALB", "Le Phare")]));
+    home.add("Le Phare/2.mp3", PLAIN);
+    home.scan().await;
+    let covers = home.server.dir.path().join("covers");
+    assert!(!covers.exists());
+    home.add("Le Phare/cover.jpg", picture(9, 9));
+    settle(&home.root);
+
+    // The scan makes the cover once it has read what the database knows. Until
+    // then it writes nothing.
+    let (sender, first) = tokio::sync::oneshot::channel();
+    let app = home.server.app.clone();
+    let request = tokio::spawn(async move {
+        let work = app.db.write(move |t| {
+            sender.send(()).unwrap();
+            let end = SystemTime::now() + Duration::from_secs(10);
+            while !covers.exists() {
+                assert!(SystemTime::now() < end, "the scan does not read the book");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(t.execute("update item set fingerprint = null", [])?)
+        });
+        work.await.unwrap()
+    });
+    first.await.unwrap();
+    let (key, stop) = (home.library.to_string(), Stop::default());
+    let task = Task { id: 0, key, payload: Value::Null, stop };
+    (scan::LIBRARY.run)(home.server.app.clone(), task).await.unwrap();
+    assert_eq!(request.await.unwrap(), 1);
+
+    poison(&home.root.join("Le Phare/2.mp3"));
+    let broken = pairs(&[("Le Phare/2.mp3", "file_broken")]);
+    assert_eq!(problems(&home, &home.scan().await), broken, "nothing was read again");
+    // Once is enough.
+    poison(&home.root.join("Le Phare/1.mp3"));
+    assert_eq!(problems(&home, &home.scan().await), broken);
+}
+
 #[tokio::test]
 async fn a_link_never_leaves_the_library() {
     let home = Home::new().await;
@@ -2152,7 +2218,7 @@ async fn the_first_library_is_made_at_the_start() {
     let server = Server::start().await;
     let dir = TempDir::new().unwrap();
     let books = dir.path().join("Mes livres");
-    scan::start(&server.app, Some(books.clone())).await.unwrap();
+    scan::start(&server.app, Some(books.clone())).await;
     let libraries = async || server.get("/api/v1/libraries").await.1["libraries"].clone();
     let count = async || {
         let count = server
@@ -2164,17 +2230,17 @@ async fn the_first_library_is_made_at_the_start() {
     assert_eq!(count().await, 0_i64, "its folder does not exist: {}", libraries().await);
 
     fs::create_dir(&books).unwrap();
-    scan::start(&server.app, Some(books.clone())).await.unwrap();
-    scan::start(&server.app, Some(books.clone())).await.unwrap();
-    scan::start(&server.app, None).await.unwrap();
+    scan::start(&server.app, Some(books.clone())).await;
+    scan::start(&server.app, Some(books.clone())).await;
+    scan::start(&server.app, None).await;
     assert_eq!(count().await, 1);
     let (_, library) = server.call(&server.admin, Method::GET, "/api/v1/libraries/1", None).await;
     assert_eq!((&library["name"], &library["folders"]), (&json!("Mes livres"), &json!([books])));
 
-    // Each time, one scan waits and no more, whatever happened to the others.
+    // One scan waits and no more, whatever happened to the others.
     let jobs = async || {
         let read = server.app.db.read(|c| {
-            let sql = "select group_concat(kind || key), min(run_at) from job";
+            let sql = "select group_concat(key), min(run_at) from job where kind = 'scan'";
             Ok(c.query_row(sql, [], |row| {
                 Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<i64>>(1)?))
             })?)
@@ -2182,22 +2248,34 @@ async fn the_first_library_is_made_at_the_start() {
         read.await.unwrap()
     };
     let first = jobs().await;
-    assert_eq!(first.0.as_deref(), Some("scan1"));
-    scan::schedule(&server.app, scan::EVERY).await.unwrap();
+    assert_eq!(first.0.as_deref(), Some("1"));
+    // The runner asks each time that it looks at the queue.
+    let plan = |t: &rusqlite::Transaction| {
+        let before = t.total_changes();
+        scan::plan(t)?;
+        Ok(t.total_changes() - before)
+    };
+    assert_eq!(server.app.db.write(plan).await.unwrap(), 0);
     assert_eq!(jobs().await, first, "the one that waits is not put off");
     server.app.db.write(|t| Ok(t.execute("delete from job", [])?)).await.unwrap();
-    scan::schedule(&server.app, scan::EVERY).await.unwrap();
+    assert_eq!(server.app.db.write(plan).await.unwrap(), 1);
+    assert_eq!(server.app.db.write(plan).await.unwrap(), 0);
     let (names, at) = jobs().await;
-    assert_eq!(names.as_deref(), Some("scan1"));
+    assert_eq!(names.as_deref(), Some("1"));
     let hours = (at.unwrap() - chapiton::app::now_ms()) as f64 / 3_600_000.0;
     assert!((5.9..=6.0).contains(&hours), "{hours}");
+    // Nobody knows what changed while the server was stopped.
+    scan::start(&server.app, None).await;
+    let (names, at) = jobs().await;
+    assert_eq!(names.as_deref(), Some("1"));
+    assert!(at.unwrap() <= chapiton::app::now_ms());
 }
 
 #[tokio::test]
 async fn a_change_in_a_folder_queues_a_scan() {
     let home = Home::new().await;
     home.add("Anne Durand/Le Phare/1.mp3", PLAIN);
-    scan::start(&home.server.app, None).await.unwrap();
+    scan::start(&home.server.app, None).await;
     // It learns which folders to watch, and looks again at once if they are new.
     home.scan().await;
     assert_eq!(home.next_scan().await, 1);
@@ -2215,4 +2293,192 @@ async fn a_change_in_a_folder_queues_a_scan() {
         home.scan().await;
         home.scan().await;
     }
+}
+
+const DONE: &str = "select count(*) = 1 from job where kind = 'scan' and state = 'done'";
+
+#[tokio::test]
+async fn a_scan_that_somebody_cancels_comes_back() {
+    let home = Home::new().await;
+    let app = home.server.app.clone();
+    home.add("Le Phare/1.mp3", PLAIN);
+    settle(&home.root);
+    scan::start(&app, None).await;
+    jobs::start(&app);
+    until(&app, DONE).await;
+    let is_planned = "select count(*) = 1 from job where kind = 'scan' and state = 'queued'";
+    until(&app, is_planned).await;
+
+    let next = home.rows("select key, id from job where kind = 'scan' and state = 'queued'").await;
+    let uri = format!("/jobs/{}", next[0].1);
+    let status = home.admin(Method::DELETE, &uri, Value::Null).await.0;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    until(&app, is_planned).await;
+    assert_eq!(home.next_scan().await, 6 * 60);
+}
+
+/// The backup has no picture, and the disk went on without it.
+#[tokio::test]
+async fn a_restore_is_followed_by_a_scan() {
+    let mut home = Home::new().await;
+    let app = home.server.app.clone();
+    home.add("Le Phare/1.mp3", mp3(&[("TALB", "Le Phare")]));
+    home.add("Le Phare/cover.jpg", picture(20, 20));
+    home.add("Les Dunes/1.m4b", M4B);
+    home.add("La Mer/1.mp3", VBR);
+    settle(&home.root);
+    scan::start(&app, None).await;
+    jobs::start(&app);
+    until(&app, DONE).await;
+    let (phare, dunes) = (home.id("Le Phare").await, home.id("Les Dunes").await);
+    let mer = home.id("La Mer").await;
+    home.listen(phare, 700).await;
+    home.listen(mer, 300).await;
+    let covers = [home.book(phare).await["cover"].clone(), home.book(dunes).await["cover"].clone()];
+    assert!(covers.iter().all(|cover| *cover != 0), "{covers:?}");
+    let (status, backup) = home.admin(Method::POST, "/backups", Value::Null).await;
+    assert_eq!(status, StatusCode::CREATED, "{backup}");
+
+    let uri = format!("/libraries/{}?lose_positions=true", home.library);
+    assert_eq!(home.admin(Method::DELETE, &uri, Value::Null).await.0, StatusCode::NO_CONTENT);
+    fs::remove_dir_all(home.server.dir.path().join("covers")).unwrap();
+    home.rename("Le Phare", "Anne Durand/Le Phare");
+    fs::remove_dir_all(home.root.join("La Mer")).unwrap();
+    home.add("Le Givre/1.mp3", mp3(&[("TALB", "Le Givre")]));
+    settle(&home.root);
+
+    let uri = format!("/backups/{}/restore", backup["name"].as_str().unwrap());
+    let (status, answer) = home.admin(Method::POST, &uri, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let sessions = app.db.write(|t| {
+        let session = |user| accounts::create_session(t, user, "");
+        Ok((session(ADMIN)?, session(LISTENER)?))
+    });
+    (home.server.admin, home.server.listener) = sessions.await.unwrap();
+    // Not in six hours. Until then a picture is not there, and that is all.
+    let end = SystemTime::now() + Duration::from_secs(10);
+    for item in [phare, dunes] {
+        let uri = format!("/api/v1/items/{item}/cover");
+        loop {
+            let status = home.server.get(&uri).await.0;
+            if status == StatusCode::OK {
+                break;
+            }
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert!(SystemTime::now() < end, "no scan made the cover again");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+    until(&app, "select count(*) = 2 from job where kind = 'scan' and state = 'done'").await;
+
+    let givre = home.id("Le Givre").await;
+    let books = [("Anne Durand/Le Phare", phare), ("Le Givre", givre), ("Les Dunes", dunes)];
+    assert_eq!(home.books().await, books.map(|(path, id)| (path.to_owned(), id)));
+    let places = [("Anne Durand/Le Phare", 700), ("La Mer", 300)];
+    assert_eq!(home.positions().await, places.map(|(path, at)| (path.to_owned(), at)));
+    assert!(home.book(mer).await["missing_at"].is_number());
+    let after = [home.book(phare).await["cover"].clone(), home.book(dunes).await["cover"].clone()];
+    assert_eq!(after, covers);
+}
+
+/// Enough to stop a scan in the middle.
+const MANY: usize = 200;
+const STOPPED: &str = "select state = 'queued' and attempts = 0
+     and (select count(*) between 6 and 199 from item) from job where kind = 'scan'";
+
+/// A first scan may last for hours: a restore does not wait for its end.
+#[tokio::test]
+async fn a_restore_stops_a_scan_that_starts_again_after_it() {
+    let home = Home::new().await;
+    for number in 0..MANY {
+        home.add(&format!("{number}/1.mp3"), PLAIN);
+    }
+    settle(&home.root);
+    let app = home.server.app.clone();
+    let (_, backup) = home.admin(Method::POST, "/backups", Value::Null).await;
+    scan::start(&app, None).await;
+    jobs::start(&app);
+    until(&app, "select count(*) > 5 from item").await;
+
+    let uri = format!("/backups/{}/restore", backup["name"].as_str().unwrap());
+    let (status, answer) = home.admin(Method::POST, &uri, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let saved = answer["saved_as"].as_str().unwrap();
+    assert!(tells(&home.server.dir.path().join("backups").join(saved), STOPPED));
+
+    until(&app, DONE).await;
+    assert_eq!(home.books().await.len(), MANY);
+}
+
+/// What a database says, from outside.
+fn tells(database: &Path, sql: &str) -> bool {
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY);
+    connection.and_then(|c| c.query_row(sql, [], |row| row.get(0))).unwrap_or(false)
+}
+
+/// The program itself. It never outlives its test.
+struct Program(Child);
+
+impl Program {
+    fn start(data: &Path, books: &Path) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_chapiton"));
+        command.env("CHAPITON_DATA", data).env("CHAPITON_BOOKS", books);
+        command.env("CHAPITON_LISTEN", "127.0.0.1:0").stdout(Stdio::piped());
+        Self(command.spawn().unwrap())
+    }
+
+    /// As the system does it. Gives what the program said.
+    fn stop(mut self) -> String {
+        let pid = self.0.id().to_string();
+        assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+        let (status, mut said) = (self.0.wait().unwrap(), String::new());
+        self.0.stdout.take().unwrap().read_to_string(&mut said).unwrap();
+        assert_eq!(status.code(), Some(0), "{said}");
+        said
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn the_real_server_stops_in_the_middle_of_a_scan_and_goes_on_later() {
+    let dir = TempDir::new().unwrap();
+    let (data, books) = (dir.path().join("data"), dir.path().join("books"));
+    for number in 0..MANY {
+        fs::create_dir_all(books.join(number.to_string())).unwrap();
+        fs::write(books.join(format!("{number}/1.mp3")), PLAIN).unwrap();
+    }
+    settle(&books);
+    let database = data.join("chapiton.db");
+    let until = |sql| {
+        let end = SystemTime::now() + Duration::from_secs(10);
+        while !tells(&database, sql) {
+            assert!(SystemTime::now() < end, "never: {sql}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    let program = Program::start(&data, &books);
+    until("select count(*) > 5 from item");
+    let said = program.stop();
+    assert!(!said.contains("WARN") && !said.contains("ERROR"), "{said}");
+    assert!(tells(&database, STOPPED));
+    let connection = Connection::open(&database).unwrap();
+    let mut known = connection.prepare("select path from item").unwrap();
+    for path in known.query_map([], |row| row.get::<_, String>(0)).unwrap() {
+        poison(&books.join(path.unwrap()).join("1.mp3"));
+    }
+
+    let program = Program::start(&data, &books);
+    until(DONE);
+    program.stop();
+    // What was found before the stop was not opened again.
+    let is_whole = "select count(*) = 200 and (select value like '%\"problems\":[]%' from setting
+                        where key like 'scan.%') from item where missing_at is null";
+    assert!(tells(&database, is_whole));
 }

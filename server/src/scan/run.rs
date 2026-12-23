@@ -175,14 +175,10 @@ pub async fn one_book(app: &App, task: &Task, item: i64) -> Result<bool> {
 /// thread holds one.
 async fn on_a_thread<T: Send + 'static>(
     stop: &Stop,
-    work: impl FnOnce() -> Result<T> + Send + 'static,
+    work: impl FnOnce(&Stop) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let stop = stop.clone();
-    blocking(move || {
-        let _stop = stop;
-        work()
-    })
-    .await
+    blocking(move || work(&stop)).await
 }
 
 impl Outcome {
@@ -206,13 +202,19 @@ async fn forget_lost_covers(app: &App, stop: &Stop, library: i64) -> Result<()> 
         })
         .await?;
     let data_dir = app.data_dir.clone();
-    // An error does not say that it left.
-    let is_lost = move |(_, cover): &(i64, i64)| {
-        matches!(cover::original(&data_dir, *cover).try_exists(), Ok(false))
-    };
-    let find = move || Ok(covers.into_iter().filter(is_lost).collect::<Vec<_>>());
-    let lost = on_a_thread(stop, find).await?;
-    for (item, cover) in lost {
+    let lost = on_a_thread(stop, move |stop| {
+        let mut lost = Vec::new();
+        for (item, cover) in covers {
+            stop.check()?;
+            // An error does not say that it left.
+            if matches!(cover::original(&data_dir, cover).try_exists(), Ok(false)) {
+                lost.push((item, cover));
+            }
+        }
+        Ok(lost)
+    });
+    for (item, cover) in lost.await? {
+        stop.check()?;
         app.db
             .write(move |t| {
                 let sql = "update item set cover = 0, color = '', fingerprint = null
@@ -239,7 +241,7 @@ async fn remove_old_covers(app: &App, stop: &Stop) -> Result<()> {
         })
         .await?;
     let data_dir = app.data_dir.clone();
-    on_a_thread(stop, move || cover::sweep(&data_dir, &used)).await
+    on_a_thread(stop, move |stop| cover::sweep(&data_dir, &used, stop)).await
 }
 
 struct Scan<'a> {
@@ -346,8 +348,8 @@ impl<'a> Scan<'a> {
     }
 
     async fn next(&self, mut walk: Walk) -> Result<(Walk, Option<Book>)> {
-        on_a_thread(self.stop, move || {
-            let found = walk.next();
+        on_a_thread(self.stop, move |stop| {
+            let found = walk.next(stop)?;
             Ok((walk, found))
         })
         .await
@@ -359,7 +361,7 @@ impl<'a> Scan<'a> {
         let (root, start) = (self.root.clone(), start.to_owned());
         let data_dir = self.app.data_dir.clone();
         let Ok(walk) =
-            on_a_thread(self.stop, move || Ok(Walk::new(&root, &start, &data_dir)?)).await
+            on_a_thread(self.stop, move |_| Ok(Walk::new(&root, &start, &data_dir)?)).await
         else {
             self.problem("", Reason::FolderUnreadable);
             return Ok(None);
@@ -400,7 +402,7 @@ impl<'a> Scan<'a> {
         }
         let folders = folders.into_iter().collect();
         let (watch, library) = (Arc::clone(&self.app.watch), self.library);
-        let has_new = on_a_thread(self.stop, move || {
+        let has_new = on_a_thread(self.stop, move |_| {
             watch.keep(&libraries);
             Ok(watch.follow(library, folders))
         })
@@ -533,10 +535,10 @@ impl<'a> Scan<'a> {
         if let Some(decided) = decided {
             return Ok((book, Ok(decided)));
         }
-        let (root, stop) = (self.root.clone(), self.stop.clone());
-        on_a_thread(self.stop, move || {
+        let root = self.root.clone();
+        on_a_thread(self.stop, move |stop| {
             let is_new = |file: &walk::File| !known.iter().any(|track| track.is(file));
-            let is_separate = book::are_separate(&root, &book.sounds, is_new, &stop)?;
+            let is_separate = book::are_separate(&root, &book.sounds, is_new, stop)?;
             Ok((book, is_separate))
         })
         .await
@@ -591,9 +593,8 @@ impl<'a> Scan<'a> {
     async fn read(&mut self, book: Book, found: Found) -> Result<()> {
         let known = found.known.as_ref().map(|known| known.id);
         let (root, data_dir) = (self.root.clone(), self.app.data_dir.clone());
-        let stop = self.stop.clone();
-        let (book, mut content, is_another, cover) = on_a_thread(self.stop, move || {
-            let (content, is_another, cover) = read_files(&root, &data_dir, &book, found, &stop)?;
+        let (book, mut content, is_another, cover) = on_a_thread(self.stop, move |stop| {
+            let (content, is_another, cover) = read_files(&root, &data_dir, &book, found, stop)?;
             Ok((book, content, is_another, cover))
         })
         .await?;
@@ -669,7 +670,7 @@ impl<'a> Scan<'a> {
             })
             .await?;
         let path = book.sounds.first().map(|file| self.root.join(&file.path)).unwrap_or_default();
-        on_a_thread(self.stop, move || {
+        on_a_thread(self.stop, move |_| {
             let mut candidates = candidates.into_iter();
             let found =
                 candidates.find(|(_, tracks, root)| is_gone(root.as_deref(), tracks, &path));
@@ -805,10 +806,80 @@ fn store_cover(data_dir: &Path, content: &mut Content, root: &Path) -> Option<Co
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use std::fs;
+    use std::{
+        fs,
+        sync::{Mutex, mpsc},
+    };
+
+    use serde_json::Value;
 
     use super::*;
-    use crate::db::Db;
+    use crate::{
+        Error,
+        db::Db,
+        jobs::{Kind, Rules},
+    };
+
+    /// A share that does not answer holds a thread for minutes. The job lasts as
+    /// long as it does, or a restore would go on beside it.
+    #[tokio::test]
+    async fn a_thread_that_reads_is_a_part_of_the_job() {
+        static SHARE: Mutex<Vec<mpsc::Sender<()>>> = Mutex::new(Vec::new());
+        static KIND: Kind = Kind {
+            name: "read",
+            heavy: true,
+            timeout: Duration::from_secs(60),
+            attempts: 3,
+            run: |_, task| {
+                Box::pin(async move {
+                    let (sender, answer) = mpsc::channel();
+                    SHARE.lock().unwrap().push(sender);
+                    let read = move |_: &Stop| {
+                        let _ = answer.recv_timeout(Duration::from_secs(10));
+                        Ok(())
+                    };
+                    on_a_thread(&task.stop, read).await
+                })
+            },
+        };
+        let is_asked = async || {
+            while SHARE.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let home = tempfile::tempdir().unwrap();
+        let app = App::new(Db::open(&home.path().join("test.db")).unwrap().0, home.path());
+        let (kinds, grace) = (vec![&KIND].leak(), Duration::from_millis(10));
+        jobs::start_with(&app, Rules { kinds, grace, ..Rules::default() });
+        jobs::add(&app, &KIND, String::new(), Value::Null).await.unwrap();
+        is_asked().await;
+        assert!(!app.jobs.halt().await.ended);
+        SHARE.lock().unwrap().clear();
+        // Now it may start again.
+        tokio::time::timeout(Duration::from_secs(5), is_asked()).await.unwrap();
+        SHARE.lock().unwrap().clear();
+    }
+
+    /// There is a file for each book, and the disk may be slow.
+    #[tokio::test]
+    async fn looking_at_the_covers_stops_too() {
+        let home = tempfile::tempdir().unwrap();
+        let app = App::new(Db::open(&home.path().join("test.db")).unwrap().0, home.path());
+        let book = "insert into library (id, name, created_at) values (1, 'Livres', 1);
+             insert into item (library_id, title, sort_title, added_at, cover)
+                 values (1, '', '', 1, 8)";
+        app.db.write(|t| Ok(t.execute_batch(book)?)).await.unwrap();
+        let (used, old) = (cover::original(home.path(), 8), cover::original(home.path(), 9));
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(used, "?").unwrap();
+        fs::write(old, "?").unwrap();
+        let stop = Stop::default();
+        stop.now();
+        let found = forget_lost_covers(&app, &stop, 1).await;
+        assert!(matches!(found, Err(Error::Interrupted)));
+        let removed = remove_old_covers(&app, &stop).await;
+        assert!(matches!(removed, Err(Error::Interrupted)));
+    }
 
     /// A share that leaves during a scan has no file any more, or no folder.
     #[tokio::test]

@@ -49,7 +49,8 @@ pub const KINDS: &[&Kind] = &[&backup::DAILY, &import::KIND, &scan::LIBRARY, &sc
 /// restore, a cancel, when such a job starts, and at least every few hours. So a
 /// date that was written while the clock was ahead is corrected too.
 pub fn plan(t: &Transaction) -> Result<()> {
-    backup::plan(t)
+    backup::plan(t)?;
+    scan::plan(t)
 }
 
 pub type Running = Pin<Box<dyn Future<Output = Result<()>> + Send>>;

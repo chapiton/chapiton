@@ -40,7 +40,7 @@ pub mod watch;
 pub const QUIET: Duration = Duration::from_secs(60);
 /// Network shares do not say what changes, so every library is scanned again
 /// after this time.
-pub const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// Of the names and the paths that an administrator sends.
 const MAX_BODY: usize = 64 * 1024;
 
@@ -54,8 +54,6 @@ pub static LIBRARY: Kind = Kind {
     run: |app, task| {
         Box::pin(async move {
             let library = task.key.parse().map_err(|_| Error::NotFound)?;
-            // The next one first: nothing that goes wrong here stops them.
-            app.db.write(move |t| queue(t, Some(library), EVERY)).await?;
             if run::library(&app, &task, library).await.or_else(removed)? {
                 app.db.write(move |t| queue(t, Some(library), QUIET)).await?;
                 app.jobs.wake();
@@ -92,7 +90,7 @@ fn removed(error: Error) -> Result<bool> {
 
 /// Queues the scan of a library, or of all of them. A scan that waits already
 /// only comes sooner.
-fn queue(t: &Transaction, library: Option<i64>, delay: Duration) -> Result<()> {
+pub(crate) fn queue(t: &Transaction, library: Option<i64>, delay: Duration) -> Result<()> {
     let mut statement = t.prepare_cached("select id from library where ?1 is null or id = ?1")?;
     let libraries: Vec<i64> = statement
         .query_map(params![library], |row| row.get(0))?
@@ -103,19 +101,13 @@ fn queue(t: &Transaction, library: Option<i64>, delay: Duration) -> Result<()> {
     Ok(())
 }
 
-/// Makes sure that each library is scanned after this delay at the latest. Each
-/// scan queues the next one, and this mends the chain wherever it was cut: at
-/// once when the server starts or when a backup came back, and with `EVERY`
-/// after somebody cancelled a scan. It may be called at any time.
-pub async fn schedule(app: &App, delay: Duration) -> Result<()> {
-    app.db.write(move |t| queue(t, None, delay)).await?;
-    app.jobs.wake();
-    Ok(())
+pub fn plan(t: &Transaction) -> Result<()> {
+    queue(t, None, EVERY)
 }
 
-/// Called once, when the server starts. `books` is the folder of the first
-/// library, if there is none yet.
-pub async fn start(app: &App, books: Option<PathBuf>) -> Result<()> {
+/// Called when the server starts, before its first job. `books` is the folder
+/// of the first library, if there is none yet.
+pub async fn start(app: &App, books: Option<PathBuf>) {
     app.watch.start(app);
     if let Some(books) = books
         && let Err(error) = libraries::create_first(app, &books).await
@@ -123,7 +115,9 @@ pub async fn start(app: &App, books: Option<PathBuf>) -> Result<()> {
         tracing::warn!(path = %books.display(), %error, "CHAPITON_BOOKS cannot be a library");
     }
     // Things changed while the server was stopped.
-    schedule(app, Duration::ZERO).await
+    if let Err(error) = app.db.write(|t| queue(t, None, Duration::ZERO)).await {
+        tracing::warn!(%error, "the libraries are not scanned now, but in a few hours");
+    }
 }
 
 /// Work on files stays off the threads that answer requests.

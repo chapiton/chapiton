@@ -200,8 +200,9 @@ pub fn write(
         // Nothing equals only zeros: the book is read again next time.
         fingerprint[..32].fill(0);
     }
-    // Somebody asked to read all its files: that is not done yet.
-    let is_still_asked = content.retry && is_asked == Some(true);
+    // Somebody asked to read all its files, maybe during this scan, and that is
+    // not done yet.
+    let is_still_asked = is_asked == Some(true) && (content.retry || !content.complete);
     let fingerprint = (!is_still_asked).then_some(fingerprint);
     t.prepare_cached(
         "update item set library_id = ?2, folder_id = ?3, path = ?4, fingerprint = ?5,

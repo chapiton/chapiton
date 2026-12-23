@@ -98,8 +98,10 @@ library, and that a small home machine does not notice.
   a picture. A few hundred kB can ask for gigabytes.
 - The watcher only makes the page right sooner. Network shares say nothing, so every library is scanned every six hours.
   It adds jobs and writes nothing else.
-- A cover is named after its content. Its address never shows another picture, and a browser asks for it once. One that
-  is lost, because an old backup came back, is made again by the next scan.
+- **A start and a restore scan everything at once.** The disk went on without the database, and the backups have no
+  cover. The address of a lost cover is a 404 until the scan has made it again.
+- A request to read a book again stays until all its files were read, even if it comes while a scan reads them.
+- A cover is named after its content. Its address never shows another picture, and a browser asks for it once.
 
 ## Background jobs
 

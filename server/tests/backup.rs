@@ -736,7 +736,9 @@ async fn a_file_that_is_not_a_backup_changes_nothing() {
 #[tokio::test]
 async fn a_restore_replaces_everything_and_can_be_undone() {
     let server = library().await;
-    jobs::start(&server.app);
+    // Not the scan that follows a restore, which writes what it finds.
+    let rules = Rules { kinds: vec![&DAILY].leak(), ..Rules::default() };
+    jobs::start_with(&server.app, rules);
     let old = content_of(&server).await;
     let name = back_up(&server).await;
     change(
@@ -913,7 +915,7 @@ async fn nothing_crosses_a_restore() {
 async fn a_job_that_ran_during_the_backup_starts_again_after_the_restore() {
     static RUNS: AtomicI64 = AtomicI64::new(0);
     static KIND: Kind = Kind {
-        name: "scan",
+        name: "merge",
         heavy: true,
         timeout: Duration::from_secs(60),
         attempts: 3,
@@ -929,10 +931,10 @@ async fn a_job_that_ran_during_the_backup_starts_again_after_the_restore() {
     jobs::start_with(&server.app, rules);
     let name = back_up(&server).await;
     let running = "insert into job (kind, state, attempts, run_at, created_at)
-                       values ('scan', 'running', 1, 0, 0)";
+                       values ('merge', 'running', 1, 0, 0)";
     fs::write(folder(&server).join(BROUGHT), forged(&server, &name, running)).unwrap();
     assert_eq!(restore(&server, BROUGHT).await.0, StatusCode::OK);
-    until(&server, "select count(*) = 1 from job where kind = 'scan' and state = 'done'").await;
+    until(&server, "select count(*) = 1 from job where kind = 'merge' and state = 'done'").await;
     assert_eq!(RUNS.load(SeqCst), 1);
 }
 
