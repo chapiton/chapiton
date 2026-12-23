@@ -112,6 +112,11 @@ fn french_titles() {
             ("Anne Durand - Les Nuits de sel [B0SALT0001] Voix Claire", Good, ""),
             ("Anne Durand - Les Nuits de sel (version française)", Good, ""),
             ("Anne Durand - Les Nuits de sel (1998) [2019]", Good, ""),
+            ("Anne Durand - Les Nuits de sel [Policier] (web mp3)", Good, ""),
+            ("Anne Durand - Les Nuits de sel - Science-Fiction - CD", Good, ""),
+            ("Anne Durand - Les Nuits de sel (éditions Voix Claire)", Good, ""),
+            ("Anne Durand - Les Nuits de sel [CD audio] Voix Claire Éditions", Good, ""),
+            ("Anne Durand - Les Nuits de sel - narr. Paul Morel", Good, "wanted_narrator"),
             // Another book of the same author.
             ("Anne Durand - Les Nuits", Wrong, "other_title"),
             ("Anne Durand - Les Nuits de sel et de cendre", Wrong, "other_title"),
@@ -120,6 +125,14 @@ fn french_titles() {
             ("Anne Durand - Les Nuits de sel 1939-1949", Wrong, "other_title"),
             ("Anne Durand - Les Nuits de sel (1939 - 1949)", Doubtful, "unknown_words"),
             ("Anne Durand - Les Nuits de sel : l'exil", Doubtful, "unknown_words"),
+            // A genre explains nothing when it is a part of a name.
+            ("Anne Durand - Les Nuits de sel policier", Wrong, "other_title"),
+            ("Anne Durand - Les Nuits de sel - Policier normand", Doubtful, "unknown_words"),
+            ("Anne Durand - Les Nuits de sel [MP3] 10.05.12", Doubtful, "unknown_words"),
+            ("Anne Durand - Les Nuits de sel (éditions Sonores)", Doubtful, "unknown_words"),
+            // The title is also there alone.
+            ("Anne Durand - Cycle des Nuits de sel - Les Nuits de sel", Doubtful, "unknown_words"),
+            ("Anne Durand - French Nuits de sel - Les Nuits de sel", Doubtful, "unknown_words"),
             ("Anne Durand - Contes - Les Nuits de sel", Doubtful, "unknown_words"),
             ("Anne Durand lu par Paul Retour aux Nuits de sel", Wrong, "other_title"),
             ("Anne Durand lu par Retour aux Nuits de sel", Wrong, "other_title"),
@@ -143,6 +156,9 @@ fn french_titles() {
             ("Paul Durand - Les Nuits de sel", Wrong, "other_author"),
             ("Durand Paul - Les Nuits de sel", Wrong, "other_author"),
             ("Les Nuits de sel [MP3]", Doubtful, "author_missing"),
+            // These words are not a name.
+            ("Les Nuits de sel [Inédit]", Doubtful, "author_missing"),
+            ("Les Nuits de sel - lecture du soir", Doubtful, "author_missing"),
             // Another thing.
             ("Anne Durand - Les Nuits de sel.epub", Wrong, "ebook"),
             ("Anne Durand - Les Nuits de sel [PDF, MOBI]", Wrong, "ebook"),
@@ -153,8 +169,13 @@ fn french_titles() {
             ("Les.Nuits.de.sel.2021.FRENCH.1080p.WEB-DL.x264-TEAM", Wrong, "film"),
             ("Les Nuits de sel - Bande originale - FLAC", Wrong, "music"),
             ("Anne Durand - Les Nuits de sel (version abrégée)", Doubtful, "abridged"),
-            ("Anne Durand - Les Nuits de sel - extrait", Doubtful, "unknown_words"),
-            ("Anne Durand - Les Nuits de sel - CD 1", Doubtful, ""),
+            ("Anne Durand - Les Nuits de sel - extrait", Doubtful, "abridged"),
+            ("Anne Durand - Les Nuits de sel - CD 1", Doubtful, "maybe_incomplete"),
+            ("Anne Durand - Les Nuits de sel CD1", Doubtful, "maybe_incomplete"),
+            ("CD 1 Les Nuits de sel - Anne Durand", Doubtful, "maybe_incomplete"),
+            ("Disque 2/8 - Les Nuits de sel - Anne Durand", Doubtful, "maybe_incomplete"),
+            ("Anne Durand - Les Nuits de sel (CD1-4)", Doubtful, "maybe_incomplete"),
+            ("CD #1 Les Nuits de sel - Anne Durand", Doubtful, "unknown_words"),
             ("Anne Durand - Les Nuits de sel - Chapitres 1 à 12", Doubtful, ""),
             // Another language.
             ("Anne Durand - Les Nuits de sel [ENG]", Wrong, "other_language"),
@@ -199,6 +220,8 @@ fn english_titles() {
             ("Ada Fields - The Salt Road [German]", Wrong, "other_language"),
             ("Ada Fields - The Salt Road, livre audio", Doubtful, "maybe_other_language"),
             ("Ada Fields - The Salt Road [chapitres]", Doubtful, "maybe_other_language"),
+            ("Ada Fields - The Salt Road [Policier]", Doubtful, "maybe_other_language"),
+            ("Ada Fields - Tides Chronicles, Book 1 - The Salt Road [Sci-Fi]", Good, ""),
             ("Ada Fields - La Route du sel", Wrong, "other_title"),
             ("Bob Fields - The Salt Road", Wrong, "other_author"),
             ("Fields of Salt Road", Wrong, "other_title"),
@@ -215,10 +238,16 @@ fn a_volume_that_has_the_name_of_its_series() {
             ("Hugo Marchal - Cendre, tome 1", Good, ""),
             ("Hugo Marchal - Le cycle de Cendre T1 - Cendre", Good, ""),
             ("Hugo Marchal - Le cycle de Cendre, livre audio", Doubtful, "pack"),
+            ("Hugo Marchal - Les chroniques de Cendre, livre audio", Doubtful, "pack"),
             ("Hugo Marchal - La trilogie Cendre, livre audio", Doubtful, "pack"),
             ("Hugo Marchal - Cendre 2 FRENCH", Wrong, "other_volume"),
             ("Hugo Marchal - Cendre II FRENCH", Wrong, "other_volume"),
             ("Hugo Marchal - Cendre 1.5 FRENCH", Wrong, "other_volume"),
+            ("Hugo Marchal - Cendre 1,2,3 FRENCH", Doubtful, "pack"),
+            ("Hugo Marchal - Cendre 1.2.3 FRENCH", Doubtful, "pack"),
+            ("Hugo.Marchal.Cendre.1.2.3.FRENCH", Doubtful, "pack"),
+            ("Hugo Marchal - Cendre 2,3,4 FRENCH", Wrong, "other_volume"),
+            ("Hugo Marchal - Cendre T1.-.T3 FRENCH", Doubtful, "pack"),
             ("Hugo Marchal - Cendre et Braise FRENCH", Wrong, "other_title"),
             ("Hugo Marchal - Cendre & Braise FRENCH", Wrong, "other_title"),
             ("Hugo Marchal - Le Retour de Cendre FRENCH", Wrong, "other_title"),
@@ -227,6 +256,10 @@ fn a_volume_that_has_the_name_of_its_series() {
             ("Hugo.Marchal.Cendre.2.64kbps.FRENCH.MP3", Wrong, "other_volume"),
             ("Hugo.Marchal.Cendre.64.MP3.FRENCH", Wrong, "other_volume"),
             ("Hugo Marchal - Cendre 2 CD FRENCH", Wrong, "other_volume"),
+            ("Hugo Marchal - Cendre 1-5 CD FRENCH", Doubtful, "pack"),
+            ("Hugo Marchal - Cendre 1,2,3 CD FRENCH", Doubtful, "pack"),
+            ("Hugo Marchal - Cendre 1.2.3 CD FRENCH", Doubtful, "pack"),
+            ("Hugo Marchal - Cendre 1-5 chapitres FRENCH", Doubtful, "pack"),
             // The number is not the one of the word in the next brackets.
             ("Hugo Marchal - Cendre 2 [chapitres] FRENCH", Wrong, "other_volume"),
             ("Hugo Marchal - Cendre 1.5 (chapitres) FRENCH", Wrong, "other_volume"),
@@ -308,6 +341,61 @@ fn titles_that_only_differ_by_a_number() {
     let yearly = book("fr", "Contes de sel (2019)", "Anne Durand", "");
     assert_eq!(verdict(&yearly, "Anne Durand - Contes de sel (2019)"), Good);
     assert_eq!(verdict(&yearly, "Anne Durand - Contes de sel (2020)"), Doubtful);
+}
+
+#[test]
+fn a_title_that_starts_with_a_letter_is_not_a_volume() {
+    let first_person = book("en", "I, Lantern", "Ada Fields", "Lantern#0.1");
+    check(
+        &first_person,
+        &[
+            ("Ada Fields - I, Lantern", Good, ""),
+            ("Ada Fields - Lantern 0.1 - I, Lantern", Good, ""),
+            ("Ada.Fields.I.Lantern.AUDIOBOOK.MP3", Good, ""),
+            ("Ada Fields - Lantern 1 - The Glass Shore", Wrong, "other_volume"),
+            ("Ada Fields - Lantern I", Wrong, "other_volume"),
+            ("Ada Fields - Lantern", Wrong, "other_title"),
+        ],
+    );
+    let alone = book("en", "I, Lantern", "Ada Fields", "");
+    for title in ["Ada Fields - Lantern 1", "Ada Fields - Lantern", "Ada Fields - Lantern I"] {
+        assert_eq!(verdict(&alone, title), Wrong, "{title}");
+    }
+    let third = book("fr", "III : Braise", "Hugo Marchal", "Cendre#3");
+    assert_eq!(verdict(&third, "Hugo Marchal - Cendre T3 - Braise [VF]"), Good);
+    let second = book("fr", "II", "Hugo Marchal", "Cendre#2");
+    assert_eq!(verdict(&second, "Hugo Marchal - Cendre II FRENCH"), Good);
+    assert_ne!(verdict(&second, "Hugo Marchal - Cendre I FRENCH"), Good);
+}
+
+/// "à", "et" and the like are only there between two names.
+#[test]
+fn a_title_that_goes_on_after_the_name_of_its_series() {
+    let school = book("fr", "Zoé Marin à l'école des vents", "Anne Durand", "Zoé Marin#1");
+    check(
+        &school,
+        &[
+            ("Anne Durand - Zoé Marin à l'école des vents", Good, ""),
+            ("Anne Durand - Zoé Marin tome 1 - L'école des vents", Good, ""),
+            ("Anne Durand - Zoé Marin T1 - À l'école des vents", Good, ""),
+            ("Anne Durand - Zoé Marin 1 - École des vents", Good, ""),
+            ("Anne Durand - Zoé Marin tome 2 - L'école des vents", Wrong, "other_volume"),
+            ("Anne Durand - Zoé Marin tome 1 - L'école du vent", Wrong, "other_title"),
+            ("Anne Durand - Zoé Marin tome 1 - Une école des vents", Wrong, "other_title"),
+            // Without the series, it may be another book.
+            ("Anne Durand - L'école des vents", Wrong, "other_title"),
+        ],
+    );
+    let gold = book("en", "Tides and the Cup of Gold", "Ada Fields", "Tides#4");
+    check(
+        &gold,
+        &[
+            ("Ada Fields - Tides 4 - The Cup of Gold", Good, ""),
+            ("Ada Fields - Tides, Book 4: Cup of Gold", Good, ""),
+            ("Ada Fields - Tides, The Cup of Gold", Doubtful, "pack"),
+            ("Ada Fields - Tides 4 - The Cup and Gold", Wrong, "other_title"),
+        ],
+    );
 }
 
 /// The ways of a catalogue to write a title.
@@ -424,6 +512,14 @@ fn names_are_written_in_many_ways() {
     for title in ["K. Saint-Aubin - Martel's Game", "Neil Martel - Game", "Martel - Game"] {
         assert_ne!(verdict(&game, title), Good, "{title}");
     }
+    for (author, title) in [
+        ("John Fields Jr.", "John Fields - Harbour"),
+        ("John Fields Jr.", "Fields, John - Harbour"),
+        ("Fields Sr., John", "John Fields - Harbour"),
+        ("John Fields Sr", "J. Fields - Harbour"),
+    ] {
+        assert_eq!(verdict(&book("en", "Harbour", author, ""), title), Good, "{author}: {title}");
+    }
     let miles = book("fr", "20 000 nuits à l’Étang", "Zoé Noir", "");
     for title in ["Zoe Noir - 20000 nuits a l'etang", "20.000.Nuits.A.L.Etang.Zoe.Noir.FRENCH"] {
         assert_eq!(verdict(&miles, title), Good, "{title}");
@@ -446,23 +542,65 @@ fn who_reads_it() {
         ("Zoé Morel", Good, OTHER),
         ("Jean-Paul Petit", Good, OTHER),
         // It is not only a name.
-        ("Zoé Petit extrait", Doubtful, "unknown_words"),
-        ("Zoé Petit CD1", Doubtful, "unknown_words"),
+        ("Zoé Petit extrait", Doubtful, "abridged"),
+        ("Zoé Petit Dubois", Doubtful, "unknown_words"),
+        ("Zoé 2", Doubtful, "unknown_words"),
+        ("Zoé Petit CD1", Doubtful, "maybe_incomplete"),
         ("Zoé Petit 2", Doubtful, "unknown_words"),
+        ("Zoé extrait", Doubtful, "abridged"),
     ] {
         let title = format!("Anne Durand - Les Nuits de sel, lu par {reader}");
         let ranked = judge(&nights(), release(&title));
         assert_eq!(ranked.verdict, verdict, "{title}");
         assert!(ranked.reasons.contains(&reason), "{title}: {:?}", ranked.reasons);
     }
+    // A site may write "-" for every space.
+    let dashes = "Anne-Durand-Les-Nuits-de-sel-lu-par-Zoe-Petit";
+    assert_eq!(verdict(&nights(), dashes), Good);
+    assert_eq!(verdict(&nights(), &format!("{dashes}-inconnue")), Doubtful);
     // She may be the one who was asked for.
     for (book, title) in [
         (nights(), "Anne Durand - Les Nuits de sel, lu par l'auteur"),
+        (nights(), "Anne Durand - Les Nuits de sel, lu par l'autrice"),
         (road(), "Ada Fields - The Salt Road, read by the author"),
     ] {
         let ranked = judge(&book, release(title));
         assert_eq!(ranked.verdict, Good);
         assert!(!ranked.reasons.contains(&OTHER) && !ranked.reasons.contains(&WANTED));
+    }
+}
+
+#[test]
+fn a_play_or_a_machine_is_not_a_reader() {
+    for (book, start, ends) in [
+        (
+            nights(),
+            "Anne Durand - Les Nuits de sel",
+            [
+                (", lu par France Culture", "dramatized"),
+                (" (fiction radiophonique)", "dramatized"),
+                (" [MP3-GraphicAudio]", "dramatized"),
+                (", lu par une IA", "machine_voice"),
+                (" (voix de synthèse)", "machine_voice"),
+            ],
+        ),
+        (
+            road(),
+            "Ada Fields - The Salt Road",
+            [
+                (" (narrated by GraphicAudio)", "dramatized"),
+                (" M4B-GraphicAudio", "dramatized"),
+                (", read by Full Cast", "dramatized"),
+                (", read by a full cast", "dramatized"),
+                (", read by AI", "machine_voice"),
+            ],
+        ),
+    ] {
+        for (end, reason) in ends {
+            let ranked = judge(&book, release(&format!("{start}{end}")));
+            assert_eq!(ranked.verdict, Doubtful, "{end}: {:?}", ranked.reasons);
+            assert_eq!(ranked.reasons[0], reason, "{end}");
+        }
     }
 }
 
@@ -576,6 +714,14 @@ fn the_other_releases_of_a_site_that_may_hold_every_language() {
     assert_eq!((ranked[0].verdict, ranked[1].verdict), (Good, Doubtful));
 }
 
+/// "EN MP3" says how it was made in French, and "[EN]" that it is in English.
+#[test]
+fn a_code_in_a_title_that_is_all_in_capitals_is_a_word() {
+    assert_eq!(verdict(&nights(), "Anne Durand - Les Nuits de sel [EN] MP3"), Wrong);
+    assert_eq!(verdict(&nights(), "Anne Durand - Les Nuits de sel - en MP3"), Doubtful);
+    assert_eq!(verdict(&nights(), "ANNE DURAND - LES NUITS DE SEL - EN MP3"), Doubtful);
+}
+
 #[test]
 fn a_language_is_written_in_many_ways() {
     for name in ["French", "français", "fre", "fr-FR", "FR"] {
@@ -611,8 +757,10 @@ fn a_size_that_cannot_be_the_one_of_the_book() {
     }
     // Half of the book, or another one with it.
     let said = |kbps, said| sized(kbps, &format!("{title} [MP3 {said} kbps]"));
-    assert!(said(50, 128).reasons.contains(&"smaller_than_said"));
-    assert!(said(200, 64).reasons.contains(&"bigger_than_said"));
+    for (kbps, title, reason) in [(50, 128, "smaller_than_said"), (200, 64, "bigger_than_said")] {
+        let ranked = said(kbps, title);
+        assert_eq!((ranked.verdict, ranked.reasons[0]), (Doubtful, reason));
+    }
     assert_eq!(said(70, 64).verdict, Good);
 
     let of = |size: i64, duration_ms: i64, title: &str| {
@@ -624,8 +772,21 @@ fn a_size_that_cannot_be_the_one_of_the_book() {
     assert_eq!(of(i64::MAX, 1, &format!("{title} [MP3 64 kbps]")).verdict, Doubtful);
     // The catalogue does not say how long it is.
     assert_eq!(of(2_000_000, 0, "Anne Durand - Les Nuits de sel [MP3]").verdict, Wrong);
-    assert_eq!(of(200_000_000, 0, "Anne Durand - Les Nuits de sel [MP3]").verdict, Good);
-    assert!(of(200_000_000, 0, title).reasons.contains(&"maybe_not_audio"));
+    let audio = of(200_000_000, 0, "Anne Durand - Les Nuits de sel [MP3]");
+    assert_eq!((audio.verdict, audio.reasons), (Good, Vec::new()));
+    let ranked = of(200_000_000, 0, title);
+    assert_eq!((ranked.verdict, ranked.reasons), (Doubtful, vec!["maybe_not_audio"]));
+    // Nothing is said of a quality that is not known.
+    assert_eq!(of(0, 10 * HOUR, title).reasons, ["size_unknown"]);
+    let pack = of(288_000_000, 10 * HOUR, "Anne Durand - Les Royaumes, tomes 1 à 5");
+    assert_eq!(pack.reasons, ["pack"]);
+}
+
+#[test]
+fn a_number_that_the_catalogue_does_not_know_is_a_doubt() {
+    let harbour = book("fr", "Les Nuits", "Anne Durand", "");
+    let ranked = judge(&harbour, release("Anne Durand - Les Nuits, tome 2"));
+    assert_eq!((ranked.verdict, ranked.reasons[0]), (Doubtful, "volume_unknown"));
 }
 
 #[test]
@@ -642,14 +803,31 @@ fn all_the_volumes_at_once_are_the_last_choice() {
 }
 
 #[test]
+fn a_wrong_release_only_says_why() {
+    let titles = [
+        "Anne Durand - Les Nuits de sel [M4B]",
+        "Anne Durand - Les Royaumes, tomes 1 à 5 [M4B], lu par Paul Morel",
+        "Anne Durand - Les Royaumes T2 - Les Nuits de sel [M4B]",
+    ];
+    let mut releases = titles.map(release);
+    for release in &mut releases {
+        (release.seeders, release.freeleech) = (Some(80), true);
+    }
+    let reasons = rank(&nights(), releases.to_vec()).into_iter().map(|ranked| ranked.reasons);
+    let [good, pack, other] = &reasons.collect::<Vec<_>>()[..] else { panic!() };
+    assert_eq!(good[..], ["good_quality", "many_seeders", "m4b", "freeleech"]);
+    assert_eq!((&pack[..], &other[..]), (&["pack"][..], &["other_volume"][..]));
+}
+
+#[test]
 fn the_best_release_comes_first() {
     let make = |key: &str, change: &dyn Fn(&mut Release)| {
-        let mut release = release("Anne Durand - Les Nuits de sel [MP3]");
+        let mut release = release("Anne Durand - Les Nuits de sel [MP3] FR");
         release.key = key.to_owned();
         change(&mut release);
         release
     };
-    let title = |suffix: &str| format!("Anne Durand - Les Nuits de sel [{suffix}]");
+    let title = |suffix: &str| format!("Anne Durand - Les Nuits de sel [{suffix}] FR");
     // From the best to the worst.
     let releases = [
         make("m4b", &|release| (release.seeders, release.title) = (Some(9), title("M4B"))),
@@ -666,6 +844,10 @@ fn the_best_release_comes_first() {
         make("nobody says", &|release| release.seeders = None),
         make("heavy", &|release| (release.seeders, release.size) = (Some(900), 1_300_000_000)),
         make("low", &|release| (release.seeders, release.size) = (Some(900), 120_000_000)),
+        make("no language", &|release| {
+            (release.seeders, release.title) =
+                (Some(900), "Anne Durand - Les Nuits de sel [M4B]".to_owned());
+        }),
         make("doubt", &|release| {
             (release.seeders, release.title) = (Some(900), title("M4B, extrait"));
         }),

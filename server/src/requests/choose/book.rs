@@ -4,7 +4,7 @@ use std::{cmp::Reverse, ops::Range};
 
 use super::{
     title::{Kind, Mark, Number, Role, Text, Word, join, split},
-    words::{ARTICLES, DICTIONARY, ENGLISH, JOINERS, SERIES, Sense},
+    words::{ARTICLES, DICTIONARY, ENGLISH, JOINERS, LINKS, SERIES, Sense},
 };
 use crate::{requests::Wanted, text::fold};
 
@@ -61,8 +61,9 @@ pub struct Phrase {
     pub whole: String,
     /// Without its first article, if it has one.
     pub short: Option<String>,
-    /// Without the name of the series that it starts with.
-    pub after_series: Option<String>,
+    /// Without the name of the series that it starts with, then also without
+    /// each of the small words that come next.
+    pub after_series: Vec<String>,
 }
 
 /// The book, as the titles of releases are compared to it.
@@ -110,7 +111,11 @@ impl Book {
             metadata.authors.iter().partition(|name| !has_author || is_author(name));
         let person = |name: &String| Name::new(name.split(" - ").next().unwrap_or_default());
         let mut known: Vec<_> = others.into_iter().flat_map(|name| person(name).orders()).collect();
-        known.push(join(&split(&metadata.publisher)));
+        let publisher = join(&split(&metadata.publisher));
+        if !publisher.is_empty() {
+            known.extend([format!("editions{publisher}"), format!("{publisher}editions")]);
+        }
+        known.push(publisher);
         known.extend([&metadata.asin, &metadata.isbn].into_iter().flatten().map(|code| fold(code)));
 
         let mut book = Self {
@@ -210,7 +215,7 @@ impl Book {
             self.title.extend(self.series.first().map(|series| Phrase {
                 whole: series.name.clone(),
                 short: Some(series.short.clone()),
-                after_series: None,
+                after_series: Vec::new(),
             }));
             self.title_series = self.find_title_series();
         }
@@ -231,10 +236,16 @@ impl Book {
             let start = join(&words[..*at]);
             self.series.iter().any(|series| start == series.name || start == series.short)
         };
+        let after_series = (1..words.len()).rev().find(is_series).unwrap_or(words.len());
+        let is_small = |word: &&Word| {
+            [&ARTICLES[..], &JOINERS, &LINKS].iter().any(|list| list.contains(&word.text.as_str()))
+        };
+        let small = words[after_series..].iter().take_while(is_small).count();
+        let starts = (after_series..=after_series + small).filter(|at| *at < words.len());
         Phrase {
             whole: join(words),
             short: has_article.then(|| join(&words[1..])),
-            after_series: (1..words.len()).rev().find(is_series).map(|at| join(&words[at..])),
+            after_series: starts.map(|at| join(&words[at..])).collect(),
         }
     }
 

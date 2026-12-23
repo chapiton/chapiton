@@ -13,7 +13,15 @@ pub enum Sense {
     Language,
     /// Several volumes at once.
     Pack,
+    /// One of the discs of a book.
+    Disc,
     Abridged,
+    /// Played by several actors.
+    Dramatized,
+    /// Read by a machine.
+    Machine,
+    /// A genre and the like: it says something only alone between two marks.
+    Label,
     Ebook,
     Comic,
     Film,
@@ -33,7 +41,6 @@ pub const DICTIONARY: &[Entry] = &[
         &[
             "audible",
             "cbr",
-            "cd",
             "cdrip",
             "cds",
             "chapters",
@@ -77,6 +84,8 @@ pub const DICTIONARY: &[Entry] = &[
             "chapitres",
             "lecture integrale",
             "lu par l auteur",
+            "lu par l auteure",
+            "lu par l autrice",
             "non abrege",
             "non abregee",
             "texte complet",
@@ -87,6 +96,52 @@ pub const DICTIONARY: &[Entry] = &[
     ),
     (Plain, "de", &["ungekurzt", "ungekuerzt", "ungekurzte lesung"]),
     (
+        Label,
+        "",
+        &[
+            "cd",
+            "dark fantasy",
+            "fantasy",
+            "fiction",
+            "heroic fantasy",
+            "roman",
+            "romance",
+            "sci fi",
+            "science fiction",
+            "scifi",
+            "sf",
+            "thriller",
+        ],
+    ),
+    (
+        Label,
+        "en",
+        &[
+            "autobiography",
+            "biography",
+            "crime",
+            "historical fiction",
+            "horror",
+            "mystery",
+            "novel",
+        ],
+    ),
+    (
+        Label,
+        "fr",
+        &[
+            "autobiographie",
+            "biographie",
+            "fantastique",
+            "horreur",
+            "jeunesse",
+            "polar",
+            "policier",
+            "roman historique",
+            "roman policier",
+        ],
+    ),
+    (
         Audio,
         "",
         &[
@@ -96,14 +151,19 @@ pub const DICTIONARY: &[Entry] = &[
             "audio",
             "audio book",
             "audio books",
+            "audio cd",
             "audiobook",
             "audiobooks",
+            "cd audio",
+            "cd mp3",
             "flac",
             "m4a",
             "mp3",
+            "mp3 cd",
             "ogg",
             "opus",
             "wav",
+            "web mp3",
             "wma",
         ],
     ),
@@ -125,7 +185,8 @@ pub const DICTIONARY: &[Entry] = &[
     (Audio, "es it pt", &["audiolibro", "audiolibros", "audiolibri", "audiolivro"]),
     (Audio, "nl", &["luisterboek"]),
     (Audio, "sv da no", &["ljudbok", "lydbog", "lydbok"]),
-    (M4b, "", &["m4b"]),
+    (M4b, "", &["m4b", "web m4b"]),
+    (ReadBy, "", &["narr"]),
     (ReadBy, "en", &["narrated by", "narrator", "performed by", "read by"]),
     (ReadBy, "fr", &["lu par", "lue par", "narrateur", "narratrice", "narre par", "raconte par"]),
     (ReadBy, "de", &["gelesen von", "sprecher"]),
@@ -154,9 +215,54 @@ pub const DICTIONARY: &[Entry] = &[
     ),
     (Pack, "en", &["books", "box set", "boxed set", "boxset", "bundle", "novels", "works"]),
     (Pack, "fr", &["coffret", "integral", "integrale", "integrales", "livres", "romans", "tomes"]),
-    (Abridged, "en", &["abridged", "condensed"]),
-    (Abridged, "fr", &["abrege", "abregee", "version abregee", "version courte"]),
+    (Abridged, "en", &["abridged", "condensed", "excerpt", "sample"]),
+    (
+        Abridged,
+        "fr",
+        &["abrege", "abregee", "extrait", "extraits", "version abregee", "version courte"],
+    ),
     (Abridged, "de", &["gekurzt", "gekuerzt"]),
+    // Some of them are the names of those who play.
+    (
+        Dramatized,
+        "",
+        &[
+            "audio drama",
+            "audiodrama",
+            "bbc",
+            "cast",
+            "dramatisation",
+            "dramatised",
+            "dramatization",
+            "dramatized",
+            "france culture",
+            "france inter",
+            "fullcast",
+            "graphic audio",
+            "graphicaudio",
+            "hoerspiel",
+            "horspiel",
+            "radio",
+            "radio france",
+            "radiophonique",
+            "soundbooth",
+        ],
+    ),
+    (
+        Machine,
+        "",
+        &[
+            "ai",
+            "ia",
+            "synthetic voice",
+            "text to speech",
+            "tts",
+            "virtual voice",
+            "voix artificielle",
+            "voix de synthese",
+            "voix synthetique",
+        ],
+    ),
     (
         Ebook,
         "",
@@ -337,8 +443,11 @@ pub const ARTICLES: [&str; 16] = [
 ];
 
 /// They go with the name of a series, and are not a part of it.
-pub const SERIES: [&str; 4] = ["cycle", "saga", "serie", "series"];
+pub const SERIES: [&str; 6] = ["chronicles", "chroniques", "cycle", "saga", "serie", "series"];
 pub const JOINERS: [&str; 5] = ["de", "du", "des", "d", "of"];
+/// With the articles and the joiners, between the name of a series and the rest
+/// of a title: "Zoé Marin à l'école", "Zoé Marin et la nuit".
+pub const LINKS: [&str; 3] = ["&", "au", "aux"];
 
 /// Before the number of a volume, with the language that writes it so.
 pub const VOLUMES: [(&str, &str); 14] = [
@@ -366,6 +475,9 @@ pub const PARTS: [(&str, &str); 6] = [
     ("parte", "es it pt"),
     ("deel", "nl"),
 ];
+
+/// Before the number of a disc.
+pub const DISCS: [(&str, &str); 4] = [("cd", ""), ("disc", "en"), ("disk", "en"), ("disque", "fr")];
 
 /// Numbers in letters. The rank in the list is the number, less one.
 pub const LETTERS: [&[&str]; 3] = [

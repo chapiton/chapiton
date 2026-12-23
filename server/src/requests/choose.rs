@@ -88,10 +88,12 @@ pub fn rank(book: &Wanted, releases: Vec<Release>) -> Vec<Ranked> {
         let seeders = Reverse(release.seeders.unwrap_or(0));
         (opinion.verdict, opinion.against, opinion.taste, seeders, release.key.clone())
     });
-    let ranked = |(opinion, release): (Opinion, Release)| Ranked {
-        release,
-        verdict: opinion.verdict,
-        reasons: opinion.reasons,
+    let ranked = |(mut opinion, release): (Opinion, Release)| {
+        // Nobody needs to know what is good in it.
+        if opinion.verdict == Verdict::Wrong {
+            opinion.reasons.truncate(opinion.against);
+        }
+        Ranked { release, verdict: opinion.verdict, reasons: opinion.reasons }
     };
     judged.into_iter().map(ranked).collect()
 }
@@ -102,12 +104,12 @@ struct Opinion {
     /// How many of the reasons speak against it.
     against: usize,
     /// Between two that are right, the smallest is the best.
-    taste: [u8; 5],
+    taste: [u8; 6],
 }
 
 impl Default for Opinion {
     fn default() -> Self {
-        Self { verdict: Verdict::Good, reasons: Vec::new(), against: 0, taste: [0; 5] }
+        Self { verdict: Verdict::Good, reasons: Vec::new(), against: 0, taste: [0; 6] }
     }
 }
 
@@ -138,6 +140,9 @@ impl Opinion {
                 Sense::Ebook if reading.is_audio => self.doubt("with_ebook"),
                 Sense::Ebook => self.refuse("ebook"),
                 Sense::Abridged => self.doubt("abridged"),
+                Sense::Disc => self.doubt("maybe_incomplete"),
+                Sense::Dramatized => self.doubt("dramatized"),
+                Sense::Machine => self.doubt("machine_voice"),
                 _ => {}
             }
         }
@@ -155,10 +160,9 @@ impl Opinion {
             Title::Missing if reading.has_series && reading.is_pack => {}
             Title::Missing | Title::Longer => self.refuse("other_title"),
         }
-        match (reading.has_author, reading.is_unclear) {
+        match (reading.has_author, reading.has_stranger) {
             (true, _) => {}
             (false, false) => self.doubt("author_missing"),
-            // One of the words may be the name of somebody else.
             (false, true) => self.refuse("other_author"),
         }
         if reading.is_unclear {
@@ -309,7 +313,10 @@ impl Opinion {
         let has_narrator = note(reading.narrator == Some(true), "wanted_narrator");
         let has_other = note(reading.narrator == Some(false), "other_narrator");
         let is_free = note(release.freeleech, "freeleech");
+        // One that says nothing may still be in another language.
+        let says_language = !reading.languages.is_empty() || !reading.speaks.is_empty();
         self.taste = [
+            u8::from(!says_language),
             quality,
             u8::from(!is_shared),
             u8::from(!is_m4b),
