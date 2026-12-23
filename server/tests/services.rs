@@ -10,7 +10,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io,
     net::SocketAddr,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -2404,5 +2404,32 @@ async fn a_login_with_a_code_needs_no_key() {
     *url.lock().unwrap() = "javascript:alert(1)";
     let (status, _) = tested.admin(Method::POST, login, Value::Null).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
+    tested.no_secret_came_out();
+}
+
+/// Whoever confirms a login gives the server their own account of TorBox, which then sees all that
+/// is asked for here.
+#[tokio::test]
+async fn a_login_is_only_kept_for_an_administrator() {
+    let database = Arc::new(Mutex::new(PathBuf::new()));
+    let path = Arc::clone(&database);
+    let torbox = Fake::start(move |seen| {
+        if seen.path.ends_with("/start") {
+            let url = "https://torbox.example/oauth/device";
+            return said(json!({ "device_code": "hush-device", "verification_url": url }));
+        }
+        // While the server waits for this answer.
+        let database = rusqlite::Connection::open(&*path.lock().unwrap()).unwrap();
+        database.execute("update user set role = 'listener' where id = 1", []).unwrap();
+        said(json!({ "access_token": TORBOX_KEY, "token_type": "bearer" }))
+    })
+    .await;
+    let tested = Tested::start(None, Some(&torbox)).await;
+    *database.lock().unwrap() = tested.server.dir.path().join("test.db");
+    let (status, _) = tested.admin(Method::POST, "/services/torbox/login", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let check = tested.admin(Method::POST, "/services/torbox/login/check", Value::Null).await;
+    assert_eq!(check, (StatusCode::FORBIDDEN, json!({ "error": "not allowed" })));
+    assert!(!is_set(&tested.server.app, Service::Torbox).await.unwrap());
     tested.no_secret_came_out();
 }

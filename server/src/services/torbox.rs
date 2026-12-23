@@ -66,6 +66,7 @@ use super::{
 };
 use crate::{
     Error, Result,
+    accounts::User,
     app::App,
     jobs::{self, Stop, Task},
 };
@@ -844,7 +845,10 @@ pub(super) enum LoginState {
     Expired,
 }
 
-pub(super) async fn check_login(AppState(app): AppState<App>) -> Result<Json<LoginState>> {
+pub(super) async fn check_login(
+    AppState(app): AppState<App>,
+    admin: User,
+) -> Result<Json<LoginState>> {
     let mut login = app.outside.0.torbox.lock().await;
     let Some(code) = login.as_ref().filter(|login| login.until > Instant::now()) else {
         *login = None;
@@ -857,7 +861,8 @@ pub(super) async fn check_login(AppState(app): AppState<App>) -> Result<Json<Log
     match answer {
         Ok(answer) => {
             let key = answer.data.and_then(|data| data.access_token);
-            save_key(&app, SERVICE, Secret::new(key.ok_or(problem(Problem::Failed))?)).await?;
+            let key = Secret::new(key.ok_or(problem(Problem::Failed))?);
+            save_key(&app, admin, SERVICE, key).await?;
             *login = None;
             Ok(Json(LoginState::Done))
         }

@@ -65,8 +65,8 @@ library, and that a small home machine does not notice.
 - A file of audio is sent as slowly as it is played. So who listens is looked at again each minute, and the file stops
   for whoever was signed out. A backup that is already on its way is sent to its end.
 - **What opens the server is allowed once more in the transaction** (`still_admin`), because a request may still wait
-  for others after its body. So is what is written after another program was asked: an administrator chose its address,
-  and it may take a minute.
+  for others after its body. So is what an administrator changes after another program was asked, which may take a
+  minute: a rule for a tracker, the login of TorBox, an import.
 - **Administrators are made in one place** (`create_user_for`), which asks for the rights and for the proof by itself.
   An address that is written later cannot forget them. Only the first one is made without a proof.
 - **The file of a backup is worth as much as the server.** It holds the hashes of the passwords and the keys of the
