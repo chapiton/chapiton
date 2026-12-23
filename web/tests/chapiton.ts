@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
+import { createServer as createWebServer } from 'node:http';
 import { createServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -74,6 +75,11 @@ async function start(folder: string): Promise<Chapiton> {
 		}
 	});
 	const { port } = page.httpServer.address() as AddressInfo;
+	// "localhost" is first `::1`. With nobody there, the system may give a connection the port
+	// that it looks for: it then talks to itself, once in some ten thousand connections.
+	const second = createWebServer((...both) => page.httpServer.emit('request', ...both))
+		.on('error', () => {})
+		.listen(port, '::1');
 	const chapiton: Chapiton = {
 		origin: `http://localhost:${port}`,
 		bareOrigin: `http://127.0.0.1:${port}`,
@@ -84,6 +90,8 @@ async function start(folder: string): Promise<Chapiton> {
 			chapiton.code = await setupCode(server);
 		},
 		async stop() {
+			second.close();
+			second.closeAllConnections();
 			await page.close();
 			await end();
 		}
