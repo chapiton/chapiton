@@ -56,6 +56,7 @@ fn release(title: &str) -> Release {
         size: 288_000_000,
         indexer: "Site 1".to_owned(),
         indexer_id: 1,
+        site_language: String::new(),
         private: false,
         freeleech: false,
         seeders: Some(3),
@@ -395,45 +396,96 @@ fn one_word_too_many_is_never_good() {
     }
 }
 
+/// On a site that has this language in Prowlarr.
+fn at(site: &str, title: &str) -> Release {
+    Release { site_language: site.to_owned(), ..release(title) }
+}
+
 #[test]
-fn the_language_of_a_title_that_does_not_name_it() {
-    let at = |site: i64, name: &str, title: &str| {
-        let mut release = release(title);
-        (release.indexer_id, release.indexer) = (site, name.to_owned());
-        release
+fn the_language_of_the_site_counts_when_the_title_says_nothing() {
+    const UNKNOWN: &str = "language_unknown";
+    const OTHER: &str = "maybe_other_language";
+    let (french, english) =
+        (book("fr", "Cendre", "Hugo Marchal", ""), book("en", "Cendre", "Hugo Marchal", ""));
+    let check = |book: &Wanted, site: &str, title: &str, verdict: Verdict, reason: &str| {
+        let ranked = judge(book, at(site, title));
+        let place = format!("{title}, on {site}, for {}", book.metadata.language);
+        assert_eq!(ranked.verdict, verdict, "{place}: {:?}", ranked.reasons);
+        assert!(reason.is_empty() || ranked.reasons.contains(&reason), "{place}");
     };
-    let doubts = |book: &Wanted, name: &str, title: &str| {
-        judge(book, at(1, name, title)).reasons.contains(&"language_unknown")
-    };
-    // "Cendre" may be the title in any language, "Les Nuits de sel" may not.
-    assert!(doubts(&ash(), "Site 1", "Hugo Marchal - Cendre"));
-    assert!(!doubts(&nights(), "Site 1", "Anne Durand - Les Nuits de sel"));
-    assert!(!doubts(&ash(), "Site 1", "Hugo Marchal - Cendre, tome 1"));
-    let nights_in_english = Wanted {
-        metadata: Metadata { language: "en".to_owned(), ..nights().metadata },
-        ..nights()
-    };
-    assert!(doubts(&nights_in_english, "Site 1", "Anne Durand - Les Nuits de sel"));
 
-    // The name of the site says it.
-    assert!(!doubts(&ash(), "French books", "Hugo Marchal - Cendre"));
-    assert!(doubts(&road(), "French books", "Ada Fields - The Salt Road"));
+    let neutral = "Hugo Marchal - Cendre";
+    for (site, for_french, for_english) in [
+        ("fr-FR", (Good, ""), (Doubtful, OTHER)),
+        ("fr-CA", (Good, ""), (Doubtful, OTHER)),
+        ("de-DE", (Doubtful, OTHER), (Doubtful, OTHER)),
+        // The site may hold every language.
+        ("en-US", (Doubtful, UNKNOWN), (Good, "")),
+        ("", (Doubtful, UNKNOWN), (Good, "")),
+    ] {
+        check(&french, site, neutral, for_french.0, for_french.1);
+        check(&english, site, neutral, for_english.0, for_english.1);
+        // What the title says is worth more, everywhere.
+        for (more, for_french, for_english) in [
+            ("[FRENCH]", (Good, ""), (Wrong, "other_language")),
+            ("[ENG]", (Wrong, "other_language"), (Good, "")),
+            ("[MULTI]", (Doubtful, OTHER), (Doubtful, OTHER)),
+            ("(lu par Paul Morel)", (Good, ""), (Doubtful, OTHER)),
+            ("(Unabridged)", (Doubtful, OTHER), (Good, "")),
+        ] {
+            let title = format!("{neutral} {more}");
+            check(&french, site, &title, for_french.0, for_french.1);
+            check(&english, site, &title, for_english.0, for_english.1);
+        }
+    }
 
-    // Or its other releases, when they do not name their language either.
+    // The words of the book itself come after the site.
+    let (nights_title, road_title) =
+        ("Anne Durand - Les Nuits de sel", "Ada Fields - The Salt Road");
+    for (site, for_nights, for_road) in [
+        ("fr-FR", (Good, ""), (Doubtful, OTHER)),
+        ("de-DE", (Doubtful, OTHER), (Doubtful, OTHER)),
+        ("en-US", (Good, ""), (Good, "")),
+        ("", (Good, ""), (Good, "")),
+    ] {
+        check(&nights(), site, nights_title, for_nights.0, for_nights.1);
+        check(&road(), site, road_title, for_road.0, for_road.1);
+        check(&road(), site, &format!("{road_title} [ENG]"), Good, "");
+        check(&road(), site, &format!("{road_title} (Unabridged)"), Good, "");
+    }
+    let mut translated = nights();
+    translated.metadata.language = "en".to_owned();
+    check(&translated, "en-US", nights_title, Doubtful, UNKNOWN);
+    check(&translated, "fr-FR", nights_title, Doubtful, OTHER);
+}
+
+#[test]
+fn the_other_releases_of_a_site_that_may_hold_every_language() {
     let harbour = book("en", "Harbour", "Ada Fields", "");
     let titles = ["Ada Fields - Harbour", "Ada Fields - Harbour, lu par Paul Morel"];
-    let ranked = rank(&harbour, titles.map(|title| at(1, "Site 1", title)).to_vec());
-    assert!(ranked.iter().all(|ranked| ranked.verdict == Doubtful), "{ranked:?}");
-    let other = [at(1, "Site 1", titles[0]), at(2, "Site 2", titles[1])];
-    assert_eq!(rank(&harbour, other.to_vec())[0].verdict, Good);
-    let named = [at(1, "Site 1", titles[0]), at(1, "Site 1", "Ada Fields - Harbour [FRENCH]")];
-    assert_eq!(rank(&harbour, named.to_vec())[0].verdict, Good);
+    for site in ["", "en-US"] {
+        let ranked = rank(&harbour, titles.map(|title| at(site, title)).to_vec());
+        assert!(ranked.iter().all(|ranked| ranked.verdict == Doubtful), "{ranked:?}");
+        let elsewhere = Release { indexer_id: 2, ..at(site, titles[1]) };
+        assert_eq!(rank(&harbour, vec![at(site, titles[0]), elsewhere])[0].verdict, Good);
+        let named = [titles[0], "Ada Fields - Harbour [FRENCH]"].map(|title| at(site, title));
+        assert_eq!(rank(&harbour, named.to_vec())[0].verdict, Good);
+    }
+    // When the site has a language, its other releases change nothing.
+    let titles = ["Hugo Marchal - Cendre", "Hugo Marchal - Cendre (Unabridged)"];
+    let ranked = rank(&ash(), titles.map(|title| at("fr-FR", title)).to_vec());
+    assert_eq!((ranked[0].verdict, ranked[1].verdict), (Good, Doubtful));
+}
 
+#[test]
+fn a_language_is_written_in_many_ways() {
     for name in ["French", "français", "fre", "fr-FR", "FR"] {
         let mut book = nights();
         book.metadata.language = name.to_owned();
         assert_eq!(verdict(&book, "Anne Durand - Les Nuits de sel [VF]"), Good, "{name}");
         assert_eq!(verdict(&book, "Anne Durand - Les Nuits de sel [ENG]"), Wrong, "{name}");
+        let release = at(name, "Hugo Marchal - Cendre");
+        assert_eq!(judge(&ash(), release).verdict, Good, "{name}");
     }
 }
 

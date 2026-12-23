@@ -607,10 +607,14 @@ fn indexers(seen: &Seen) -> Response {
         ("/api/v1/indexer", _) => {
             let mut usenet = indexer(5, "private");
             usenet["protocol"] = json!("usenet");
+            let mut french = indexer(2, "semiPrivate");
+            french["language"] = json!("fr-FR");
+            let mut strange = indexer(3, "public");
+            strange["language"] = json!("long\n ".repeat(1000));
             answer(json!([
                 indexer(1, "public"),
-                indexer(2, "semiPrivate"),
-                indexer(3, "public"),
+                french,
+                strange,
                 indexer(4, "public"),
                 usenet,
                 indexer(6, "public")
@@ -670,6 +674,7 @@ async fn a_slow_indexer_only_loses_its_own_releases() {
     assert!(magnet.title.chars().count() <= 500 && !magnet.title.contains('\n'));
     assert!(private.private && private.freeleech && private.info_hash.is_none());
     assert_eq!((private.seeders, private.size), (None, 0));
+    assert_eq!((&*known.site_language, &*private.site_language), ("", "fr-FR"));
     // Always the same, and nothing of the address can be read in it.
     assert_eq!(private.key, "9e2fc70b8e8d3ab57debc5de9ddb668fed0efc33");
 
@@ -686,7 +691,10 @@ async fn a_slow_indexer_only_loses_its_own_releases() {
     );
 
     let (_, list) = tested.admin(Method::GET, "/services/prowlarr/indexers", Value::Null).await;
-    assert_eq!(list[1], json!({ "id": 2, "name": "Site 2", "private": true, "enabled": true }));
+    let french = json!({ "id": 2, "name": "Site 2", "language": "fr-FR", "private": true,
+        "enabled": true });
+    assert_eq!(list[1], french);
+    assert_eq!(list[2]["language"], "long long long long ");
     assert_eq!(list.as_array().unwrap().len(), 5);
     // The link is stored later on. It must not take the key along.
     let links: Vec<_> = found.releases.iter().map(|release| json!(release.link)).collect();
@@ -1768,6 +1776,7 @@ async fn torbox_says_where_the_downloads_are() {
         size: 5000,
         indexer: "Site 1".to_owned(),
         indexer_id: 1,
+        site_language: String::new(),
         private,
         freeleech: false,
         seeders: None,

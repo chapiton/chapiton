@@ -751,14 +751,6 @@ impl Role {
     }
 }
 
-/// The languages that a name says, such as the name of a site.
-pub fn languages_of(name: &str) -> Vec<&'static str> {
-    let mut text = Text::new(name);
-    text.read_words();
-    text.languages.retain(|language| *language != "?");
-    text.languages
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Title {
     Missing,

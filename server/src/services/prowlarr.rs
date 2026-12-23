@@ -45,6 +45,9 @@ pub struct Release {
     pub size: i64,
     pub indexer: String,
     pub indexer_id: i64,
+    /// Like "fr-FR", and empty when unknown. "en-US" says little: Prowlarr also
+    /// gives it to the sites that hold every language.
+    pub site_language: String,
     /// Everything that is not known to be public is private.
     pub private: bool,
     pub freeleech: bool,
@@ -67,6 +70,7 @@ pub struct Found {
 pub struct Indexer {
     pub id: i64,
     pub name: String,
+    pub language: String,
     pub private: bool,
     pub enabled: bool,
 }
@@ -79,6 +83,7 @@ pub struct Indexer {
 struct RawIndexer {
     id: i64,
     name: Option<String>,
+    language: Option<String>,
     enable: bool,
     protocol: String,
     privacy: String,
@@ -157,6 +162,7 @@ async fn read_indexers(app: &App, access: &Access) -> Result<Vec<Indexer>> {
         .map(|indexer| Indexer {
             id: indexer.id,
             name: short(&indexer.name.unwrap_or_default(), 100),
+            language: short(&indexer.language.unwrap_or_default(), 20),
             private: indexer.privacy != "public",
             enabled: indexer.enable,
         })
@@ -240,6 +246,7 @@ fn read_release(raw: RawRelease, indexer: &Indexer) -> Option<Release> {
         size: raw.size.max(0),
         indexer: indexer.name.clone(),
         indexer_id: indexer.id,
+        site_language: indexer.language.clone(),
         private: indexer.private,
         freeleech: raw.indexer_flags.is_some_and(free),
         seeders: raw.seeders.map(|seeders| seeders.max(0)),

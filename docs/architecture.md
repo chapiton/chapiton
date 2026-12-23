@@ -191,8 +191,9 @@ only `Good` is taken without a person.
   nobody could finish it. A new word in the dictionary must be one that no title depends on.
 - A number is a volume, a part, or a doubt. The catalogue writes it in the title, in the subtitle or in the series:
   `Book` finds it in all three.
-- What does not name its language is in English, unless its title shows another one. The name of the site counts, and
-  so do its other releases.
+- The language is what the title names, else the one of its technical words ("lu par"), else the one of the site. But
+  Prowlarr says "en-US" for the sites that hold every language. There, what says nothing is in English, unless its title
+  or the other releases of the site show that it may not be.
 - A size is only judged against the duration of the catalogue, never by itself.
 
 ## Moving in from Audiobookshelf

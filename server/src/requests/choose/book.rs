@@ -295,7 +295,7 @@ fn without_series_words(words: &[Word]) -> &[Word] {
 }
 
 /// "French", "fre" and "fr-FR" are "fr".
-fn language(name: &str) -> String {
+pub fn language(name: &str) -> String {
     let name = fold(name.trim());
     let named = DICTIONARY
         .iter()

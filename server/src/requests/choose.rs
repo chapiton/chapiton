@@ -12,8 +12,8 @@ mod words;
 use std::{cmp::Reverse, collections::HashMap, ops::RangeInclusive};
 
 use self::{
-    book::Book,
-    title::{Author, Number, Reading, Title, languages_of},
+    book::{Book, language},
+    title::{Author, Number, Reading, Title},
     words::Sense,
 };
 use super::Wanted;
@@ -70,7 +70,7 @@ pub fn rank(book: &Wanted, releases: Vec<Release>) -> Vec<Ranked> {
         opinion.read_kind(&reading);
         opinion.read_name(&wanted, &reading);
         opinion.read_volume(&wanted, &reading);
-        opinion.read_language(&wanted, &reading, &languages_of(&release.indexer), habits);
+        opinion.read_language(&wanted, &reading, &language(&release.site_language), habits);
         opinion.read_size(book.duration_ms, &reading, &release);
         opinion.describe(book.duration_ms, &reading, &release);
         (opinion, release)
@@ -208,9 +208,9 @@ impl Opinion {
         }
     }
 
-    /// `site` is what the name of the site says, and `habits` the languages of
-    /// its releases that do not name theirs.
-    fn read_language(&mut self, book: &Book, reading: &Reading, site: &[&str], habits: &[&str]) {
+    /// `site` is the language of the site, and `habits` those of its releases
+    /// that do not name theirs. What the title says comes first.
+    fn read_language(&mut self, book: &Book, reading: &Reading, site: &str, habits: &[&str]) {
         let wanted = book.language.as_str();
         let is_wanted = |languages: &&str| languages.split(' ').any(|one| one == wanted);
         if !reading.languages.is_empty() {
@@ -231,12 +231,18 @@ impl Opinion {
             }
             return;
         }
+        // Prowlarr gives English to the sites that hold every language.
+        if !matches!(site, "" | "en") {
+            if site != wanted {
+                self.doubt("maybe_other_language");
+            }
+            return;
+        }
         // Nothing says it. Then it is in English, unless its title is not.
         let is_foreign = book.is_foreign || reading.is_foreign;
-        let is_right = match (site, wanted) {
-            ([], "en") => !is_foreign && (book.is_english || habits.iter().all(is_wanted)),
-            ([], _) => is_foreign,
-            _ => site.iter().any(is_wanted),
+        let is_right = match wanted {
+            "en" => !is_foreign && (book.is_english || habits.iter().all(is_wanted)),
+            _ => is_foreign,
         };
         if !is_right {
             self.doubt("language_unknown");
