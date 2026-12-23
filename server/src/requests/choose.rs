@@ -115,14 +115,19 @@ pub(super) enum Says {
     AnotherTitle,
 }
 
-/// Reads such a name as `rank` reads the title of a release. But the author and
-/// the language have other places in a file, so nothing is missing here.
+/// Reads such a name as `rank` reads the title of a release. But a file has other
+/// tags, so an author or a language that is missing here says nothing.
 pub(super) fn says(name: &str, book: &Book) -> Says {
     let reading = Reading { has_author: true, ..Reading::new(name, book) };
     let mut opinion = Opinion::default();
     opinion.read_kind(&reading);
     opinion.read_name(book, &reading);
     opinion.read_volume(book, &reading);
+    // A translation is often as long as the book.
+    let is_wanted = |languages: &&str| languages.split(' ').any(|one| one == book.language);
+    if !book.language.is_empty() && !reading.languages.iter().all(is_wanted) {
+        opinion.doubt("other_language");
+    }
     // How long the files are tells whether they are all of it. "other_title" is
     // also the reason when there is no title.
     let is_less = |reason: &&str| {

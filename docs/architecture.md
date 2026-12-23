@@ -246,8 +246,9 @@ only `Good` is taken without a person.
   right, and a refusal if not. Another volume of the series, without the title, is refused in both cases.
 - **The name of an album is read as the one of a release**, with `choose::says`: there is one dictionary, and a word
   that nothing explains is a doubt here too. But a file has other tags, so the author and the language may be missing in
-  an album. The start of a title alone, "Tides" for "Tides: Low Water", is enough with the right duration, and so is
-  "Tides (Abridged)". The exact title of the catalogue is never the one of another book.
+  an album. Another language is a doubt, whatever the duration is: a translation is often as long. The start of a title
+  alone, "Tides" for "Tides: Low Water", is enough with the right duration, and so is "Tides (Abridged)". The exact
+  title of the catalogue is never the one of another book.
 - **A doubt is not the fault of the release.** The files are whole and may be the book, so a person decides, and nothing
   is deleted. What a person accepts goes in as it is, all the files in their order, unless one of them is broken. After
   a refusal, the next release may be better.

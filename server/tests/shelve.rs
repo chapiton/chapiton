@@ -523,6 +523,11 @@ async fn what_the_tags_and_the_duration_say_together() {
         // The same start, and an end that is not the one of the book.
         ("Tides: Low Water", "Tides: High Wind", ADA, [DOUBT, DOUBT, DOUBT]),
         ("Tides", "Tides: The Second Tides", ADA, [DOUBT, DOUBT, DOUBT]),
+        // Another language: a translation is often as long.
+        (ROAD, "The Salt Road [French]", ADA, [DOUBT, DOUBT, DOUBT]),
+        (ROAD, "The Salt Road: A Novel (English, French)", ADA, [DOUBT, DOUBT, DOUBT]),
+        ("Tides: Low Water", "Tides [French]", ADA, [DOUBT, DOUBT, DOUBT]),
+        (ROAD, "Audiobook [French]", ADA, [DOUBT, DOUBT, DOUBT]),
         // A part, all the volumes, or only the series.
         (ROAD, "The Salt Road: A Novel (Part 2)", ADA, [DOUBT, DOUBT, DOUBT]),
         (ROAD, "The Salt Road (2/2)", ADA, [DOUBT, DOUBT, DOUBT]),
@@ -557,6 +562,7 @@ async fn what_the_tags_and_the_duration_say_together() {
                 let mut book = wanted(title, hours);
                 // Each line has a folder of its own.
                 book.metadata.authors = vec!["o".repeat(index + 1), ADA.to_owned()];
+                book.metadata.language = "English".to_owned();
                 book.metadata.series =
                     vec![Volume { name: "Salt and Sand".to_owned(), number: "1".to_owned() }];
                 let answer = match home.try_shelve(&source, &book).await.unwrap() {

@@ -31,9 +31,9 @@ pub enum Shelved {
     /// Every file can be played, but it is not certain that they are this book. The download stays
     /// where it is, and a person decides.
     ///
-    /// - `doubtful_title`: its tags have a word that nothing explains, or say only a part, only the
-    ///   series or several volumes. Or they have only the start of the title, and nobody knows how
-    ///   long the book is.
+    /// - `doubtful_title`: its tags have a word that nothing explains, or say another language, only
+    ///   a part, only the series or several volumes. Or they have only the start of the title, and
+    ///   nobody knows how long the book is.
     /// - `other_title`, `other_author`: its tags name another title or another author, and the
     ///   duration does not. A translation and another alphabet look like this.
     /// - `too_short`: a part of the book is missing, or it is another recording.
