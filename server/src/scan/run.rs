@@ -25,7 +25,7 @@ use super::{
     watch,
 };
 use crate::{
-    Error, Result,
+    Error, Result, access,
     app::{App, now_ms},
     jobs::{self, Stop, Task},
     metadata::{self, Metadata},
@@ -377,11 +377,16 @@ impl<'a> Scan<'a> {
     async fn open(&mut self, start: &str) -> Result<Option<Walk>> {
         let (root, start) = (self.root.clone(), start.to_owned());
         let data_dir = self.app.data_dir.clone();
-        let Ok(walk) =
-            on_a_thread(self.stop, move |_| Ok(Walk::new(&root, &start, &data_dir)?)).await
-        else {
-            self.problem("", Reason::FolderUnreadable);
-            return Ok(None);
+        let walk = on_a_thread(self.stop, move |_| Ok(Walk::new(&root, &start, &data_dir)?)).await;
+        let walk = match walk {
+            Ok(walk) => walk,
+            Err(error) => {
+                if let Error::Io(error) = error {
+                    tracing::warn!("{}", access::refused("read", &self.root, &error));
+                }
+                self.problem("", Reason::FolderUnreadable);
+                return Ok(None);
+            }
         };
         if walk.is_empty {
             let folder = self.folder;

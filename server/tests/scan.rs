@@ -2299,9 +2299,18 @@ async fn the_first_library_is_made_at_the_start() {
             .read(|c| Ok(c.query_row("select count(*) from library", [], |r| r.get::<_, i64>(0))?));
         count.await.unwrap()
     };
-    assert_eq!(count().await, 0_i64, "its folder does not exist: {}", libraries().await);
-
+    // Its folder does not exist: the page says it, and the next scan finds the books.
+    assert_eq!(count().await, 1_i64, "{}", libraries().await);
+    job(&server, &scan::LIBRARY, 1, &Stop::default()).await.unwrap();
+    let uri = "/api/v1/libraries/1/scan";
+    let problems =
+        async || server.call(&server.admin, Method::GET, uri, None).await.1["problems"].clone();
+    let expected = json!([{ "path": books, "reason": "folder_unreadable" }]);
+    assert_eq!(problems().await, expected);
     fs::create_dir(&books).unwrap();
+    job(&server, &scan::LIBRARY, 1, &Stop::default()).await.unwrap();
+    assert_eq!(problems().await, json!([]));
+
     scan::start(&server.app, Some(books.clone())).await;
     scan::start(&server.app, Some(books.clone())).await;
     scan::start(&server.app, None).await;
