@@ -19,7 +19,7 @@ use chapiton::{
     Result,
     app::now_ms,
     import::{self, KIND, matching},
-    jobs::{Stop, Task},
+    jobs::{self, Rules, Stop, Task},
     metadata::{self, Metadata, Volume},
 };
 use common::{ADMIN, LISTENER, Server};
@@ -1247,6 +1247,69 @@ async fn an_old_import_does_not_take_the_place_of_a_new_one() {
     let done = last(&server).await;
     assert_eq!((&done["state"], &done["people"][0]["positions"]), (&json!("done"), &json!(1)));
     assert_eq!(progress(&server, 1).await["position_ms"], MINUTE);
+}
+
+/// Asks until the answer is the expected one.
+async fn until(server: &Server, uri: &str, expected: impl Fn(&Value) -> bool) -> Value {
+    let wait = async {
+        loop {
+            let answer = server.call(&server.admin, Method::GET, uri, None).await.1;
+            if expected(&answer) {
+                return answer;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), wait).await.expect(uri)
+}
+
+/// The other tests do what the runner of the jobs does here.
+#[tokio::test]
+async fn an_import_goes_through_the_queue_of_the_server() {
+    let server = start().await;
+    here(&server, 1, "Le phare", "Le phare").await;
+    let fake = Fake::start(vec![there("a", "Le phare", json!({}))]).await;
+    fake.add_person("zoe", "Zoé", json!([at("a", 60.0, day(1))]), json!([mark("a", 5, "ici")]));
+    let form = fake.form(json!([{ "id": "zoe", "account": LISTENER }]));
+    let rules = Rules { grace: Duration::from_millis(30), ..Rules::default() };
+    jobs::start_with(&server.app, rules);
+    let running = |last: &Value| last["state"] == "running";
+
+    // The other server never ends its answer, and somebody cancels the import.
+    fake.trouble("/api/users/zoe", Trouble::Endless);
+    assert_eq!(start_import(&server, form.clone()).await.0, StatusCode::CREATED);
+    let first = until(&server, IMPORT, running).await;
+    assert_eq!(start_import(&server, form.clone()).await.0, StatusCode::CONFLICT);
+    let job = format!("/api/v1/jobs/{}", first["job"]);
+    let status = server.call(&server.admin, Method::DELETE, &job, None).await.0;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let cancelled = last(&server).await;
+    assert_eq!(cancelled["state"], "failed");
+    assert!(cancelled["error"].as_str().unwrap().contains("start it again"), "{cancelled}");
+
+    // The next one waits for the end of the first. The jobs then have to stop,
+    // for a restore that fails: it starts again, but its token is gone.
+    assert_eq!(start_import(&server, form.clone()).await.0, StatusCode::CREATED);
+    until(&server, IMPORT, running).await;
+    let halt = server.app.jobs.halt().await;
+    assert!(halt.ended);
+    drop(halt);
+    let failed = |page: &Value| page["jobs"][0]["kind"] == KIND.name;
+    until(&server, "/api/v1/jobs?state=failed", failed).await;
+    let stopped = last(&server).await;
+    assert_eq!(stopped["state"], "failed");
+    assert!(stopped["error"].as_str().unwrap().contains("start it again"), "{stopped}");
+
+    fake.change(|shelf| shelf.troubles.clear());
+    assert_eq!(start_import(&server, form).await.0, StatusCode::CREATED);
+    let done = until(&server, IMPORT, |last| last["state"] == "done").await;
+    assert_eq!((&done["error"], &done["people"][0]["positions"]), (&json!(""), &json!(1)));
+    assert_eq!(done["people"][0]["bookmarks"], 1);
+    assert_eq!(progress(&server, 1).await["position_ms"], MINUTE);
+    let ended = |page: &Value| page["jobs"][0]["id"] == done["job"];
+    let page = until(&server, "/api/v1/jobs?state=done", ended).await;
+    let job = &page["jobs"][0];
+    assert_eq!((&job["attempts"], &job["progress"]), (&json!(1), &json!(1000)));
 }
 
 /// Thousands of books are looked up one after the other.

@@ -101,6 +101,40 @@ library, and that a small home machine does not notice.
 - A cover is named after its content. Its address never shows another picture, and a browser asks for it once. One that
   is lost, because an old backup came back, is made again by the next scan.
 
+## Background jobs
+
+- The queue is in the database and survives a restart. One heavy job (ffmpeg, hashing, copies) and two light ones at
+  once, for the whole server. The oldest that is due comes first. Nothing looks at the queue without a reason.
+- Every job has a time limit and a number of tries. A server that stops gives the try back. A server that crashes does
+  not, so that a job that crashes it is given up in the end. A job may run twice: it must accept what it left behind.
+- Give a clone of `Stop` to every thread that a job starts. A thread cannot be killed: a heavy one that never ends keeps
+  the only heavy place, the log says so, and the light jobs go on.
+- **Work that comes back has its line in `jobs::plan`**, and nothing else to do. The runner calls it each time that it
+  looks at the queue, so the next run is there after a start, a restore or a cancel, and as soon as one starts. It looks
+  every six hours at least, which also corrects a date written while the clock was ahead.
+- Everything that the server waits for when it stops ends in less than 10 seconds, after which Docker kills it.
+
+## Backups
+
+- One copy each day in `backups/`, made with `vacuum into` while the server works, checked before an older one is
+  deleted. It has no session. The pictures are not in it.
+- The daily copy that was just made always stays. The ones with a later date go first: they were made while the clock
+  was ahead.
+- A server without an administrator may have lost its database. It makes no copy, and when it starts the daily ones that
+  it finds lose the end `-daily` of their name: the server never deletes them.
+- The database and its copies hold password hashes: only their owner can read them (0600).
+- A file that comes from elsewhere is never used as it is: only its rows are written in new tables. This also brings it
+  to the version of the server.
+- A restore is one transaction of the writer. Before it, the requests that run are dropped, as if their clients had
+  left, and the jobs go back to the queue. So **only a request or a job may write in the database**: a task that a
+  module starts by itself could write what it learnt from the old content in the new one. Adding a job from there is
+  fine.
+- Once a restore has begun to replace the content, **nothing deletes the copy of what was there before**, whatever the
+  error. SQLite can fail with the whole change already in its log, for example on a full disk, and apply it when the
+  database is opened again. So the error names the copy, and does not say which content there is.
+- `chapiton restore` moves a damaged database aside. An error after that says what has moved, and where.
+- `Error::DiskFull` says that the disk is full in plain words everywhere, with the status 507.
+
 ## Other programs
 
 `services/` has one file for each program that the server talks to, and one shared HTTP client. These types are all that
@@ -159,8 +193,6 @@ What must stay true:
 
 ## Rules for what comes next
 
-- **Background jobs.** The queue is in the database and survives a restart. Every job has a time limit and a number of
-  tries. One limit for the whole server covers the heavy ones (ffmpeg, hashing, copies).
 - **Audio files.** Write a new file next to the old one, check it (duration, chapters), then replace the old one by a
   rename. Do not start ffmpeg to change a tag.
 - **Requests and library share the database.** Whether a book is already there is one query, made before any search.
