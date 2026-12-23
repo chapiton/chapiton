@@ -33,7 +33,7 @@ pub const MAX_WATCHED: usize = 2000;
 const MAX_PROBLEMS: usize = 1000;
 /// The best one first.
 const PICTURES: [&str; 3] = ["cover", "folder", "front"];
-const PICTURE_TYPES: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
+pub const PICTURE_TYPES: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
 
 pub struct File {
     /// Relative to the library folder.
@@ -384,14 +384,14 @@ fn is_wanted(name: &str) -> bool {
     name == "metadata.json" || mime(name).is_some() || picture_rank(name).is_some()
 }
 
-fn picture_rank(name: &str) -> Option<usize> {
+pub fn picture_rank(name: &str) -> Option<usize> {
     let lower = name.to_ascii_lowercase();
     let (stem, extension) = lower.rsplit_once('.')?;
     PICTURE_TYPES.contains(&extension).then_some(())?;
     PICTURES.iter().position(|known| *known == stem)
 }
 
-fn modified_at(metadata: &Metadata) -> i64 {
+pub fn modified_at(metadata: &Metadata) -> i64 {
     let Ok(date) = metadata.modified() else { return 0 };
     match date.duration_since(UNIX_EPOCH) {
         Ok(elapsed) => elapsed.as_millis() as i64,

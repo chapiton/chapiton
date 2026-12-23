@@ -7,6 +7,8 @@ use crate::metadata::{Metadata, Volume};
 /// Tags may hold anything, a whole book included.
 const MAX_TEXT: usize = 20_000;
 const MAX_TAGS: usize = 200;
+/// People, genres or series. One tag has room for ten thousand names of one letter.
+const MAX_VALUES: usize = 100;
 
 // ID3 (MP3), then MP4, then the names that people write in full.
 const ALBUM: &[&str] = &["TALB", "©alb", "ALBUM"];
@@ -91,7 +93,8 @@ impl Tags {
     }
 
     pub fn metadata(&self) -> Metadata {
-        let people = |names| self.all(names).into_iter().flat_map(names::people).collect();
+        let people =
+            |names| self.all(names).into_iter().flat_map(names::people).take(MAX_VALUES).collect();
         let genres = self.all(GENRE).into_iter().flat_map(|all| all.split([';', ',', '/']));
         let text = |names| Some(self.one(names).to_owned()).filter(|text| !text.is_empty());
         let description = text(DESCRIPTION)
@@ -109,12 +112,12 @@ impl Tags {
             subtitle: self.one(SUBTITLE).to_owned(),
             authors: people(AUTHOR),
             narrators: people(NARRATOR),
-            series: series.filter(|volume| !volume.name.is_empty()).collect(),
+            series: series.filter(|volume| !volume.name.is_empty()).take(MAX_VALUES).collect(),
             description: description.unwrap_or_default(),
             publisher: self.one(PUBLISHER).to_owned(),
             year: names::year(self.one(YEAR)),
             language: self.one(LANGUAGE).to_owned(),
-            genres: genres.map(genre).filter(|genre| !genre.is_empty()).collect(),
+            genres: genres.map(genre).filter(|name| !name.is_empty()).take(MAX_VALUES).collect(),
             asin: text(ASIN),
             isbn: text(ISBN),
         }
@@ -136,4 +139,23 @@ fn genre(text: &str) -> String {
         _ => text,
     };
     if name.bytes().all(|b| b.is_ascii_digit()) { String::new() } else { name.to_owned() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tag_does_not_name_thousands_of_people() {
+        let mut tags = Tags::default();
+        for name in ["TPE1", "TCOM", "TCON", "SERIES"] {
+            for _ in 0..3 {
+                tags.add(name, &"a;".repeat(10_000));
+            }
+        }
+        let found = tags.metadata();
+        let counts =
+            [found.authors.len(), found.narrators.len(), found.genres.len(), found.series.len()];
+        assert_eq!(counts, [MAX_VALUES; 4]);
+    }
 }
