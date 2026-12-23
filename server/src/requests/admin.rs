@@ -26,7 +26,7 @@ macro_rules! list_sql {
     ($rest:literal) => {
         concat!(
             "select ",
-            request_columns!(),
+            request_columns!("word"),
             ", detail, searches, release_key from request ",
             $rest
         )
@@ -228,6 +228,7 @@ pub async fn refuse(
              where id = ?1",
             params![id, word, now_ms()],
         )?;
+        t.execute("update request_person set reads_word = 1 where request_id = ?1", [id])?;
         Ok(())
     };
     change(&app, id, states, "this book is in the library", work).await

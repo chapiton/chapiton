@@ -29,7 +29,8 @@ create table request (
     reason      text    not null default '',
     -- What only an administrator reads about it, in JSON: a path, a program.
     detail      text    not null default 'null',
-    -- What the administrator who refused it says to the people who asked.
+    -- What the administrator who refused it says to the people who had asked. See
+    -- "reads_word" of request_person.
     word        text    not null default '',
     -- When the last search ended, and how many found nothing good.
     looked_at   integer not null default 0,
@@ -58,6 +59,9 @@ create table request_person (
     user_id    integer not null references user (id) on delete cascade,
     request_id integer not null references request (id) on delete cascade,
     asked_at   integer not null,
+    -- The word of the refusal was written to this person. It may name somebody, so
+    -- whoever asks later does not read it.
+    reads_word integer not null default 0,
     primary key (user_id, request_id)
 ) strict, without rowid;
 

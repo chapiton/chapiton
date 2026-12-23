@@ -291,6 +291,8 @@ into the library. `people.rs` and `admin.rs` are the addresses.
   it: they only saw its name.
 - **A book that is on its way cannot be taken back.** It counts for each person who asked until its end. Else someone
   could fill the disk with one book after the other.
+- **What an administrator says with a refusal is for those who had asked at that moment** (`reads_word`): it may name
+  one of them. Somebody who asks later only reads that the book is refused.
 - `reason` is a word that the page turns into a sentence. `detail` is only for an administrator.
 
 ## Moving in from Audiobookshelf

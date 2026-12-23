@@ -22,24 +22,37 @@ use crate::{
 /// Of a page of the catalogue.
 const MAX_ASINS: usize = 50;
 
-/// What `Shown::read` expects at the start of a row.
+/// What `Shown::read` expects at the start of a row, with what stands for the
+/// word of a refusal.
 macro_rules! request_columns {
-    () => {
-        "request.id, asin, request.title, author, request.duration_ms, cover_url, request.state,
-         reason, word, next_at, item_id, request.created_at, request.updated_at,
-         coalesce(
-             (select progress from download where request_id = request.id
-                  and state in ('starting', 'active')),
-             (select progress from job where state = 'running' and kind = 'request.shelve'
-                  and key = cast(request.id as text)))"
+    ($word:literal) => {
+        concat!(
+            "request.id, asin, request.title, author, request.duration_ms, cover_url,
+             request.state, reason, ",
+            $word,
+            ", next_at, item_id, request.created_at, request.updated_at,
+             coalesce(
+                 (select progress from download where request_id = request.id
+                      and state in ('starting', 'active')),
+                 (select progress from job where state = 'running' and kind = 'request.shelve'
+                      and key = cast(request.id as text)))"
+        )
     };
 }
 pub(super) use request_columns;
 
+/// Those of one person, from `request_person`. Only those who had asked read what
+/// the administrator wrote to them.
+macro_rules! my_columns {
+    () => {
+        request_columns!("iif(reads_word, word, '')")
+    };
+}
+
 /// The last one that this person asked for comes first.
 pub const MINE: &str = concat!(
     "select ",
-    request_columns!(),
+    my_columns!(),
     ", asked_at from request_person cross join request on request.id = request_id
      where user_id = ?1 and (asked_at, request_id) < (?2, ?3)
      order by asked_at desc, request_id desc limit ?4"
@@ -161,8 +174,13 @@ fn join(t: &Transaction, user: i64, request: i64) -> Result<Answer> {
     if is_new {
         check_limit(t, user)?;
     }
-    let sql = concat!("select ", request_columns!(), " from request where id = ?1");
-    let shown = t.prepare_cached(sql)?.query_row([request], Shown::read)?;
+    let sql = concat!(
+        "select ",
+        my_columns!(),
+        " from request_person cross join request on request.id = request_id
+         where user_id = ?1 and request_id = ?2"
+    );
+    let shown = t.prepare_cached(sql)?.query_row([user, request], Shown::read)?;
     Ok(Answer { item: None, request: Some(shown) })
 }
 

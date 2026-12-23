@@ -2463,6 +2463,39 @@ async fn a_person_sees_their_own_requests_and_nobody_else() {
     }
 }
 
+/// It may name them.
+#[tokio::test]
+async fn the_word_of_a_refusal_is_for_those_who_had_asked() {
+    let world = World::start(vec![]).await;
+    let id = world.ask(SALT).await;
+    let path = |what: &str| format!("/requests/{id}/{what}");
+    world.post(&path("refuse"), json!({ "word": "Not for you, Nina." })).await;
+    let (admin, listener) = (&world.server.admin, &world.server.listener);
+    let reads = async |token: &String| {
+        // The answer, and the list.
+        let ask = json!({ "asin": SALT });
+        let (status, body) = world.call(token, Method::POST, "/requests", ask).await;
+        assert_eq!((status, &body["request"]["state"]), (StatusCode::OK, &json!("refused")));
+        let (_, mine) = world.call(token, Method::GET, "/requests", Value::Null).await;
+        assert_eq!(mine["items"][0]["word"], body["request"]["word"]);
+        body["request"]["word"].as_str().unwrap().to_owned()
+    };
+    // Another person, and the same one who asks anew.
+    assert_eq!(
+        (reads(admin).await, reads(listener).await),
+        ("".into(), "Not for you, Nina.".into())
+    );
+    world.listener(Method::DELETE, &format!("/requests/{id}"), Value::Null).await;
+    assert_eq!(reads(listener).await, "");
+    // An administrator reads what they wrote, and may say something to everybody.
+    assert_eq!(world.first().await["word"], "Not for you, Nina.");
+    world.post(&path("refuse"), json!({ "word": "Not this year." })).await;
+    assert_eq!(
+        (reads(admin).await, reads(listener).await),
+        ("Not this year.".into(), "Not this year.".into())
+    );
+}
+
 #[tokio::test]
 async fn an_administrator_accepts_and_refuses() {
     let world = World::start(vec![known("Good one", 'a')]).await;
@@ -2590,7 +2623,7 @@ async fn a_long_list_comes_in_pages() {
                  updated_at)
              select 90000000000000 + i, 'A' || i, 'Title', 'title', '{}', 'refused', i / 4, i / 5
              from n;
-             insert into request_person select 2, id, created_at from request;
+             insert into request_person select 2, id, created_at, 0 from request;
              insert into kept_files (id, title, folder, reason, created_at)
              select id, title, '/x', 'unused', 0 from request",
         )
