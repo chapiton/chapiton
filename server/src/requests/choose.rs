@@ -67,7 +67,7 @@ pub fn rank(book: &Wanted, releases: Vec<Release>) -> Vec<Ranked> {
     let judge = |(reading, release): (Reading, Release)| {
         let habits = habits.get(&release.indexer_id).map_or(&[][..], Vec::as_slice);
         let mut opinion = Opinion::default();
-        opinion.read_kind(&wanted, &reading);
+        opinion.read_kind(&reading);
         opinion.read_name(&wanted, &reading);
         opinion.read_volume(&wanted, &reading);
         opinion.read_language(&wanted, &reading, &language(&release.site_language), habits);
@@ -131,7 +131,7 @@ impl Opinion {
     }
 
     /// Something that has the same name, and is not an audiobook.
-    fn read_kind(&mut self, book: &Book, reading: &Reading) {
+    fn read_kind(&mut self, reading: &Reading) {
         for sense in &reading.senses {
             match sense {
                 Sense::Film => self.refuse("film"),
@@ -143,8 +143,6 @@ impl Opinion {
                 Sense::Disc => self.doubt("maybe_incomplete"),
                 Sense::Dramatized => self.doubt("dramatized"),
                 Sense::Machine => self.doubt("machine_voice"),
-                // Not the one that the book has.
-                Sense::Genre if book.has_genre => self.doubt("unknown_words"),
                 _ => {}
             }
         }
@@ -166,7 +164,9 @@ impl Opinion {
             (false, false) => self.doubt("author_missing"),
             (false, true) => self.refuse("other_author"),
         }
-        if reading.is_unclear {
+        // The genre of the book itself is not one of the senses.
+        let has_other_genre = book.has_genre && reading.senses.contains(&Sense::Genre);
+        if reading.is_unclear || has_other_genre {
             self.doubt("unknown_words");
         }
     }
