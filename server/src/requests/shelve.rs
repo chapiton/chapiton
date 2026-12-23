@@ -31,8 +31,9 @@ pub enum Shelved {
     /// Every file can be played, but it is not certain that they are this book. The download stays
     /// where it is, and a person decides.
     ///
-    /// - `doubtful_title`: its tags say a number, a volume or a part that is not the one of the
-    ///   book, or only the series, or not the exact title of a book whose duration nobody knows.
+    /// - `doubtful_title`: its tags have a word that nothing explains, or say another language, only
+    ///   a part, only the series or several volumes. Or they have only the start of the title, and
+    ///   nobody knows how long the book is.
     /// - `other_title`, `other_author`: its tags name another title or another author, and the
     ///   duration does not. A translation and another alphabet look like this.
     /// - `too_short`: a part of the book is missing, or it is another recording.
@@ -47,7 +48,7 @@ pub enum Shelved {
     /// - `format_not_supported`: there are only audio files that no browser plays.
     /// - `broken_file`: a file cannot be read, or its end is missing.
     /// - `other_title`: its tags name another title and the duration is wrong too, or they name
-    ///   another volume of the series.
+    ///   another volume of the series and not the title.
     /// - `other_author`: its tags name another author and the duration is wrong too.
     /// - `too_short`: the numbers of the files say that one is missing.
     /// - `several_books`: there are too many files to look at them all.
@@ -123,10 +124,16 @@ fn put(
     trust: Trust,
     stop: &Stop,
 ) -> Result<Checked<String>> {
-    if has_books && !walk::has_files(root)? {
-        // The book would be hidden under the disk once it is back.
-        return Err(Error::Conflict("the folder of the library is empty: is its disk there?"));
-    }
+    let check_disk = || match has_books && !walk::has_files(root)? {
+        // The book would be hidden under the disk once it is back. Nothing tells a disk that left
+        // from a person who removed the only book: the scan has the same doubt, and keeps it.
+        true => Err(Error::Conflict(
+            "the folder of the library is empty: if its disk is away, bring it back and create nothing \
+             here; if somebody removed the last book, create any folder in it",
+        )),
+        false => Ok(()),
+    };
+    check_disk()?;
     let place = Place::new(root, &book.metadata)?;
     place.clean()?;
     let files = match check::right_files(source, book, trust, stop)? {
@@ -136,6 +143,8 @@ fn put(
     if let Some(path) = place.find(&files, &book.metadata)? {
         return Ok(Ok(path));
     }
+    // Reading the download may have taken minutes.
+    check_disk()?;
     place.put(&files, &book.metadata, stop).map(Ok)
 }
 
@@ -311,6 +320,25 @@ mod tests {
             }
             assert!(step >= 9, "only {step} steps");
         }
+    }
+
+    /// The checks may take minutes, and a disk that leaves shows the empty folder under it.
+    #[test]
+    fn a_disk_that_leaves_during_the_checks_gets_nothing() {
+        let dir = TempDir::new().unwrap();
+        let library = dir.path().join("books");
+        fs::create_dir(&library).unwrap();
+        fs::write(library.join("notes.txt"), "").unwrap();
+        let source = &downloads(dir.path())[0];
+        let (folder, away) = (library.clone(), dir.path().join("away"));
+        let leave = move || {
+            fs::rename(&folder, away).unwrap();
+            fs::create_dir(folder).unwrap();
+        };
+        MEANWHILE.set(Some((1, Box::new(leave))));
+        let answer = put(&library, true, source, &book(), Trust::Nobody, &Stop::default());
+        assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}");
+        assert_eq!(names(&files(&library)), ["/"]);
     }
 
     #[test]

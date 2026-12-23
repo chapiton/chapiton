@@ -36,6 +36,7 @@ const PLAIN: &[u8] = include_bytes!("fixtures/plain.mp3");
 const VBR: &[u8] = include_bytes!("fixtures/vbr.mp3");
 const M4B: &[u8] = include_bytes!("fixtures/chapters.m4b");
 const FLAC: &[u8] = include_bytes!("fixtures/silence.flac");
+const FRAGMENTS: &[u8] = include_bytes!("fixtures/fragments.m4b");
 const OPUS: &[u8] = include_bytes!("fixtures/silence.opus");
 const HOUR: usize = 3600;
 
@@ -422,12 +423,11 @@ async fn what_is_not_the_book_stays_out() {
         ..phare.clone()
     };
     for (expected, title) in [
-        (Doubtful("doubtful_title"), "Le Phare 2"),
+        (Doubtful("other_title"), "Le Phare 2"),
         (Doubtful("doubtful_title"), "Le Phare (1/2)"),
-        (Doubtful("doubtful_title"), "Le Phare, Book Two"),
+        (Doubtful("other_title"), "Le Phare, Book Two"),
         (Doubtful("doubtful_title"), "Les Marées, tome 1"),
         (Refused("other_title"), "Les Marées, tome 2"),
-        (Doubtful("other_title"), "Phare"),
         (Doubtful("other_title"), "La Pluie"),
     ] {
         is(expected, &[("Le Phare.wav", wav(3 * HOUR, &album(title)))], &saga).await;
@@ -451,13 +451,23 @@ async fn what_is_not_the_book_stays_out() {
     let people = [("a.wav", wav(HOUR, &zoe)), ("b.wav", wav(HOUR, &luc))];
     is(Doubtful("several_books"), &people, &phare).await;
 
-    // One title may be the end of the other one, and both be as long as this book.
-    for title in ["Le Phare et la Mer", "Le Phare [French]"] {
+    // Two books may be as long as this one.
+    for (expected, title) in [
+        (Doubtful("several_books"), "Le Phare et la Mer"),
+        (Doubtful("doubtful_title"), "Le Phare : la Mer"),
+        (Doubtful("doubtful_title"), "Le Phare (Abridged)"),
+    ] {
         let files =
             [("a.wav", title), ("b.wav", title), ("c.wav", "Le Phare"), ("d.wav", "Le Phare")];
         let files = files.map(|(name, title)| (name, wav(HOUR * 3 / 4, &album(title))));
-        is(Doubtful("doubtful_title"), &files, &phare).await;
+        is(expected, &files, &phare).await;
     }
+
+    // These numbers may be those of its chapters.
+    let chapters =
+        [("1.wav", "Les Marées 1"), ("2.wav", "Les Marées 2"), ("3.wav", "Les Marées 3")];
+    let chapters = chapters.map(|(name, title)| (name, wav(HOUR, &album(title))));
+    is(Doubtful("several_books"), &chapters, &saga).await;
 
     // Twice the same one, and a book beside its parts.
     let two = [("a/a.wav", good()), ("b/b.wav", good())];
@@ -497,38 +507,50 @@ async fn what_the_tags_and_the_duration_say_together() {
     let table = [
         // The book, what its tags say, and the answer if the duration is right, wrong, not known.
         (ROAD, "The Salt Road: A Novel", ADA, [DONE, LONG, DONE]),
-        (ROAD, "Salt and Sand, Book 1 - The Salt Road: A Novel", ADA, [DONE, LONG, DONE]),
-        // Less than the title, or more.
-        (ROAD, "The Salt Road", ADA, [DONE, LONG, DOUBT]),
-        (ROAD, "The Salt Road (Unabridged)", ADA, [DONE, LONG, DOUBT]),
-        (ROAD, "Salt and Sand, Book 1: The Salt Road", ADA, [DONE, LONG, DOUBT]),
+        (ROAD, "The Salt Road", ADA, [DONE, LONG, DONE]),
+        (ROAD, "Salt and Sand, Book 1: The Salt Road (Unabridged)", ADA, [DONE, LONG, DONE]),
+        (ROAD, "The Salt Road [English] - read by Luc Martin", ADA, [DONE, LONG, DONE]),
+        ("Tides", "Tides lu par Luc Martin", ADA, [DONE, LONG, DONE]),
+        // A part of the title, or a note that only the duration can explain.
         ("Tides: Low Water", "Tides", ADA, [DONE, LONG, DOUBT]),
         ("Tides (Low Water)", "Tides", ADA, [DONE, LONG, DOUBT]),
-        ("Tides [Low Water]", "Tides", ADA, [DONE, LONG, DOUBT]),
-        (ROAD, "The Salt Road: A Novel [English]", ADA, [DONE, LONG, DOUBT]),
-        (ROAD, "The Salt Road [English]", ADA, [DONE, LONG, DOUBT]),
+        ("Tides [Low Water]", "Tides (Unabridged)", ADA, [DONE, LONG, DOUBT]),
+        (ROAD, "The Salt Road (Abridged)", ADA, [DONE, LONG, DOUBT]),
         // Nothing.
         (ROAD, "", "", [DONE, LONG, NOTHING]),
         (ROAD, "Audiobook", ADA, [DONE, LONG, NOTHING]),
-        // Another number, volume or part, or only the series.
-        (ROAD, "The Salt Road 2", ADA, [DOUBT, DOUBT, DOUBT]),
-        (ROAD, "The Salt Road, Book Two", ADA, [DOUBT, DOUBT, DOUBT]),
+        (ROAD, "CD 1", ADA, [DONE, LONG, NOTHING]),
+        // The same start, and an end that is not the one of the book.
+        ("Tides: Low Water", "Tides: High Wind", ADA, [DOUBT, DOUBT, DOUBT]),
+        ("Tides", "Tides: The Second Tides", ADA, [DOUBT, DOUBT, DOUBT]),
+        // Another language: a translation is often as long.
+        (ROAD, "The Salt Road [French]", ADA, [DOUBT, DOUBT, DOUBT]),
+        (ROAD, "The Salt Road: A Novel (English, French)", ADA, [DOUBT, DOUBT, DOUBT]),
+        ("Tides: Low Water", "Tides [French]", ADA, [DOUBT, DOUBT, DOUBT]),
+        (ROAD, "Audiobook [French]", ADA, [DOUBT, DOUBT, DOUBT]),
+        // A part, all the volumes, or only the series.
         (ROAD, "The Salt Road: A Novel (Part 2)", ADA, [DOUBT, DOUBT, DOUBT]),
         (ROAD, "The Salt Road (2/2)", ADA, [DOUBT, DOUBT, DOUBT]),
+        (ROAD, "The Salt Road, the complete trilogy", ADA, [DOUBT, DOUBT, DOUBT]),
         (ROAD, "Book 2", ADA, [DOUBT, DOUBT, DOUBT]),
         (ROAD, "Salt and Sand", ADA, [DOUBT, DOUBT, DOUBT]),
         (ROAD, "Salt and Sand (2021)", ADA, [DOUBT, DOUBT, DOUBT]),
         // Clearly another volume of the series.
         (ROAD, "Salt and Sand, Book 2", ADA, [REFUSED, REFUSED, TITLE]),
         (ROAD, "Salt and Sand T02 - The Dry Well", ADA, [REFUSED, REFUSED, TITLE]),
-        (ROAD, "The Salt Road: A Novel (Salt and Sand, Book 2)", ADA, [REFUSED, REFUSED, TITLE]),
+        // The same with the title: another publisher may count the volumes in another way.
+        (ROAD, "The Salt Road 2", ADA, [TITLE, REFUSED, TITLE]),
+        (ROAD, "The Salt Road, Book Two", ADA, [TITLE, REFUSED, TITLE]),
+        (ROAD, "Salt and Sand, Book 2: The Salt Road", ADA, [TITLE, REFUSED, TITLE]),
+        // A longer title is the one of another book, or has a word that nobody knows.
+        ("Tides", "Tides and Winds", ADA, [TITLE, REFUSED, TITLE]),
+        ("Tides", "Children of Tides", ADA, [TITLE, REFUSED, TITLE]),
         // Another title: it may be a translation, or not be a title.
         (ROAD, "La Route du sel", ADA, [TITLE, REFUSED, TITLE]),
         (ROAD, "The Dry Well", ADA, [TITLE, REFUSED, TITLE]),
-        (ROAD, "CD 1", ADA, [TITLE, REFUSED, TITLE]),
         // Another author: it may be another alphabet.
         (ROAD, "The Salt Road: A Novel", "Ада Филдс", [AUTHOR, Refused("other_author"), AUTHOR]),
-        (ROAD, "The Salt Road 2", "Luc Martin", [AUTHOR, Refused("other_author"), AUTHOR]),
+        (ROAD, "Salt and Sand", "Luc Martin", [AUTHOR, Refused("other_author"), AUTHOR]),
         (ROAD, "", "Luc Martin", [AUTHOR, Refused("other_author"), AUTHOR]),
         (ROAD, "La Route du sel", "Luc Martin", [TITLE, REFUSED, TITLE]),
     ];
@@ -540,6 +562,7 @@ async fn what_the_tags_and_the_duration_say_together() {
                 let mut book = wanted(title, hours);
                 // Each line has a folder of its own.
                 book.metadata.authors = vec!["o".repeat(index + 1), ADA.to_owned()];
+                book.metadata.language = "English".to_owned();
                 book.metadata.series =
                     vec![Volume { name: "Salt and Sand".to_owned(), number: "1".to_owned() }];
                 let answer = match home.try_shelve(&source, &book).await.unwrap() {
@@ -556,6 +579,70 @@ async fn what_the_tags_and_the_duration_say_together() {
     let mut book = wanted(ROAD, 0);
     book.metadata.asin = Some("B0TEST0001".to_owned());
     home.shelve("asin.wav", &book).await;
+}
+
+/// These files are whole, but what their start says of their length is nothing, or is not true.
+#[tokio::test]
+async fn a_file_does_not_always_say_how_long_it_is() {
+    let home = Home::new().await;
+    // Where the frames start in this file, and after the eighth of the sixteen that it has.
+    let (start, middle) = (8256, 8256 + 8 * 11);
+    let mut piped = FLAC.to_vec();
+    piped[21..26].fill(0);
+    let unknown = |length: u32| {
+        let mut wav = wav(HOUR, &[]);
+        let place = wav.windows(4).position(|name| name == b"data").unwrap() + 4;
+        wav[place..place + 4].copy_from_slice(&length.to_le_bytes());
+        // Nothing can follow a sound without an end.
+        wav.truncate(place + 4 + HOUR);
+        wav
+    };
+    let mut wrong = Vec::new();
+    for (index, (files, duration_ms)) in [
+        (vec![("a.m4b", FRAGMENTS.to_vec())], 3128),
+        (vec![("a.flac", piped)], 1000),
+        (vec![("a.wav", unknown(0))], HOUR * 1000),
+        (vec![("a.wav", unknown(u32::MAX))], HOUR * 1000),
+        (vec![("a.flac", [FLAC, &[0; 200_000]].concat())], 1000),
+        (
+            vec![
+                ("1.flac", FLAC[..middle].to_vec()),
+                ("2.flac", [&FLAC[..start], &FLAC[middle..]].concat()),
+            ],
+            1000,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (name, content) in &files {
+            home.download(&format!("{index}/{name}"), content);
+        }
+        let mut book = wanted("Le Phare", 0);
+        book.metadata.authors = vec!["o".repeat(index + 1)];
+        let answer = home.trust(&index.to_string(), &book).await;
+        let last = "select coalesce((select duration_ms from item order by id desc), 0)";
+        let last = home.count(last).await;
+        if !matches!(answer, Shelved::Done(_)) || last != duration_ms as i64 {
+            wrong.push((index, answer, last));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[tokio::test]
+async fn a_folder_with_too_many_files_is_no_book() {
+    let home = Home::new().await;
+    home.download("a/book.wav", wav(3 * HOUR, &album("Le Phare")));
+    for count in 1..10_000 {
+        File::create(home.downloads.join(format!("a/{count}.txt"))).unwrap();
+    }
+    let book = wanted("Le Phare", 3);
+    home.shelve("a", &book).await;
+    home.download("a/one more.txt", "");
+    assert_eq!(home.try_shelve("a", &book).await.unwrap(), Refused("several_books"));
+    // A person cannot look at them either.
+    assert_eq!(home.trust("a", &book).await, Refused("several_books"));
 }
 
 #[tokio::test]
@@ -942,6 +1029,33 @@ async fn what_may_pass_is_an_error_and_not_a_refusal() {
     let source = home.downloads.join("c.wav");
     let answer = shelve(&home.server.app, &task, &source, &book, 1, Trust::Nobody).await;
     assert!(matches!(answer, Err(Error::NotFound)));
+}
+
+#[tokio::test]
+async fn somebody_may_remove_the_only_book() {
+    let home = Home::new().await;
+    // The scan knows a book that moved by the sizes of its files.
+    for (more, name) in [(0, "a.wav"), (30, "b.wav"), (60, "c.wav")] {
+        home.download(name, wav(3 * HOUR + more, &[]));
+    }
+    home.shelve("a.wav", &wanted("Le Phare", 3)).await;
+    // The folder of the author is still there.
+    fs::remove_dir_all(home.library.join("Zoé Durand/Le Phare")).unwrap();
+    home.shelve("b.wav", &wanted("Le Vent", 3)).await;
+    // Now it may also be a disk that left, until somebody follows the advice of the error.
+    fs::remove_dir_all(home.library.join("Zoé Durand")).unwrap();
+    let book = wanted("La Pluie", 3);
+    for _ in 0..2 {
+        assert!(matches!(home.try_shelve("c.wav", &book).await, Err(Error::Conflict(_))));
+        home.scan().await;
+    }
+    // The scan has the same doubt, and keeps the two books.
+    assert_eq!(home.count("select count(*) from item where missing_at is not null").await, 0);
+    fs::create_dir(home.library.join("any folder")).unwrap();
+    home.shelve("c.wav", &book).await;
+    home.scan().await;
+    assert_eq!(home.count("select count(*) from item where missing_at is not null").await, 2);
+    assert_eq!(home.count("select count(*) from item").await, 3);
 }
 
 #[tokio::test]

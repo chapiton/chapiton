@@ -1,184 +1,91 @@
-//! What a text says of the book that was asked for.
-//!
-//! No rule tells which words make another book: "Fondation et Empire" is not "Fondation", and "(1
-//! of 5)" is not "(2 of 5)". So what is known of the book is taken out of the text, once, and the
-//! text names the book only if its title was there and nothing remains.
+//! What the names in a download say of the book that was asked for.
 
-use std::{cmp::Reverse, collections::HashSet};
+use std::collections::HashSet;
 
 use crate::{
-    metadata::Metadata,
-    scan::names::{PARTS, VOLUMES},
+    requests::{
+        Wanted,
+        choose::{self, Book, Says},
+    },
+    scan::names::MAX_NAME,
     text::key,
 };
 
-/// Words that say nothing of which book it is.
-const NOTES: [&str; 22] = [
-    "unabridged",
-    "texte",
-    "integral",
-    "livre",
-    "audio",
-    "audiobook",
-    "book",
-    "mp3",
-    "m4b",
-    "de",
-    "par",
-    "by",
-    "lu",
-    "read",
-    "narrated",
-    "tome",
-    "volume",
-    "vol",
-    "episode",
-    "t",
-    "various",
-    "artists",
-];
-/// Some volumes are counted in words. Most of them also say "tome" or "book".
-const NUMBERS: [&str; 17] = [
-    "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf", "dix", "two", "three",
-    "four", "five", "seven", "eight", "nine", "ten",
-];
 /// What programs write instead of an author.
 const NOBODY: [&str; 6] =
     ["various", "various artists", "audible", "audiobook", "audiobooks", "livre audio"];
-/// Longer than any title with all its notes.
-const MAX_WORDS: usize = 60;
-/// Of people, or of series. Nobody writes more of them in a title.
-const MAX_NAMES: usize = 5;
+/// Words, and signs between them. No title has so many of them with all its notes.
+const MAX_PIECES: usize = 100;
+/// Whoever comes after so many others is not the author.
+const MAX_PEOPLE: usize = 20;
 
-type Phrase = Vec<String>;
+type Name = Vec<String>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Says {
-    ThisBook,
-    /// No title at all: a name of a person, or a note.
-    Nothing,
-    /// The start of the title, or other words beside it. It does not say another book.
-    LessOrMore,
-    /// Another number, volume or part, or only the series.
-    Doubt,
-    /// The series, with the number of another volume.
-    AnotherVolume,
-    AnotherTitle,
-    AnotherAuthor,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Kind {
-    Title,
-    /// "The Salt Road" in "The Salt Road: A Novel". Few tags say more.
-    Start,
-    Series,
-    /// Of the volume in the series.
-    Number,
-    Other,
-}
-
-/// What a text may say of the book.
+/// What a name may say of the book.
 pub struct Known {
+    book: Book,
+    title: String,
+    year: String,
     asin: String,
-    /// The series where the number of the book is known.
-    series: Vec<Phrase>,
-    /// The longest first: the name of a series often holds the title of its first book.
-    phrases: Vec<(Kind, Phrase)>,
-    authors: Vec<Phrase>,
+    authors: Vec<Name>,
     /// Those who may be named where the author is expected.
-    others: Vec<Phrase>,
+    others: Vec<Name>,
 }
 
 impl Known {
-    pub fn new(book: &Metadata) -> Self {
-        let names = |names: &[String]| -> Vec<Phrase> {
-            names.iter().take(MAX_NAMES).map(|name| words(name)).collect()
-        };
-        let authors = names(&book.authors);
-        let mut others = names(&book.narrators);
-        others.extend(names(std::slice::from_ref(&book.publisher)));
-
-        let start = book.title.split([':', '(', '[']).next().unwrap_or_default();
-        let mut phrases = vec![(Kind::Title, words(&book.title)), (Kind::Start, words(start))];
-        phrases.dedup_by(|start, title| start.1 == title.1);
-        for volume in book.series.iter().take(MAX_NAMES) {
-            phrases.push((Kind::Series, words(&volume.name)));
-            phrases.push((Kind::Number, words(&volume.number)));
+    pub fn new(wanted: &Wanted) -> Self {
+        let book = &wanted.metadata;
+        let names =
+            |names: &[String]| names.iter().take(MAX_PEOPLE).map(|name| words(name)).collect();
+        let mut others: Vec<_> = names(&book.narrators);
+        others.push(words(&book.publisher));
+        Self {
+            book: Book::new(wanted),
+            title: key(&book.title),
+            year: book.year.map(|year| year.to_string()).unwrap_or_default(),
+            asin: book.asin.as_deref().unwrap_or_default().trim().to_lowercase(),
+            authors: names(&book.authors),
+            others,
         }
-        let year = book.year.map(|year| words(&year.to_string()));
-        let mut more = vec![words(&book.subtitle), year.unwrap_or_default()];
-        // Not a volume, as "livre" and "book" are alone.
-        more.extend(["livre audio", "audio book"].map(words));
-        more.extend(others.iter().cloned());
-        for author in &authors {
-            // "Durand, Zoé" and "Durand" are "Zoé Durand".
-            let mut turned = author.clone();
-            turned.rotate_right(author.len().min(1));
-            more.extend([author.clone(), turned.iter().take(1).cloned().collect(), turned]);
-        }
-        phrases.extend(more.into_iter().map(|phrase| (Kind::Other, phrase)));
-        phrases.retain(|(_, phrase)| !phrase.is_empty());
-        phrases.sort_by_key(|(_, phrase)| Reverse(phrase.len()));
-
-        let asin = book.asin.as_deref().unwrap_or_default().trim().to_lowercase();
-        let numbered = book.series.iter().filter(|volume| !volume.number.is_empty());
-        let series = numbered.take(MAX_NAMES).map(|volume| words(&volume.name)).collect();
-        Self { asin, series, phrases, authors, others }
     }
 
     pub fn is_asin(&self, asin: &str) -> bool {
         !self.asin.is_empty() && asin.trim().to_lowercase() == self.asin
     }
 
-    pub fn says(&self, text: &str) -> Says {
-        let mut left = words(text);
-        if left.iter().any(|word| self.is_asin(word)) {
-            return Says::ThisBook;
-        }
-        if left.len() > MAX_WORDS {
+    pub fn says(&self, name: &str) -> Says {
+        // A tag may hold a whole book.
+        let pieces = name.split(|c: char| !c.is_alphanumeric()).count();
+        if name.len() > MAX_NAME || pieces > MAX_PIECES {
             return Says::Doubt;
         }
-        let is_in_series = self.series.iter().any(|name| place(&left, name).is_some());
-        let mut found = HashSet::new();
-        for (kind, phrase) in &self.phrases {
-            let Some(at) = place(&left, phrase) else { continue };
-            let is_volume = *kind == Kind::Number && at > 0 && is_one_of(&VOLUMES, &left[at - 1]);
-            // The words on both sides do not become one phrase.
-            left[at - usize::from(is_volume)..at + phrase.len()].fill(String::new());
-            found.insert(*kind);
+        if words(name).iter().any(|word| self.is_asin(word)) {
+            return Says::ThisBook;
         }
-        let is_volume = |pair: &[String]| is_one_of(&VOLUMES, &pair[0]) && is_number(&pair[1]);
-        let has_other_number = !found.contains(&Kind::Number) && left.windows(2).any(is_volume);
-        if is_in_series && has_other_number {
-            return Says::AnotherVolume;
+        let says = choose::says(name, &self.book);
+        // Whatever the title is made of, the same words are never those of another book.
+        if key(name) == self.title {
+            return says.min(Says::Less);
         }
-        left.retain(|word| !word.is_empty());
-        let is_known = left.iter().all(|word| is_one_of(&NOTES, word));
-        let is_counted = left.iter().any(|word| counts(word));
-        let has_words = left.iter().any(|word| !is_one_of(&NOTES, word) && !counts(word));
-        let [has_title, has_start, has_series, has_number] =
-            [Kind::Title, Kind::Start, Kind::Series, Kind::Number]
-                .map(|kind| found.contains(&kind));
-        if has_title && is_known {
-            Says::ThisBook
-        } else if has_title || has_start {
-            if is_counted { Says::Doubt } else { Says::LessOrMore }
-        } else if has_words {
-            Says::AnotherTitle
-        } else if is_known && !has_series && !has_number {
-            Says::Nothing
-        } else {
-            Says::Doubt
-        }
+        if says == Says::Nothing && self.may_be_a_title(name) { Says::Doubt } else { says }
+    }
+
+    /// "1984" and "61 Hours" are also books. Beside a title, they say how a release was made.
+    fn may_be_a_title(&self, name: &str) -> bool {
+        let words = words(name);
+        let mut next = words.iter().skip(1);
+        words.iter().any(|word| {
+            let is_time = next.next().is_some_and(|unit| matches!(&**unit, "hours" | "heures"));
+            let is_number = word.bytes().all(|byte| byte.is_ascii_digit());
+            is_number && (is_time || word.len() == 4 && *word != self.year)
+        })
     }
 
     /// Whether these people are none of those of the book. The narrator is often where the author
     /// is expected.
     pub fn are_others(&self, people: &[String]) -> bool {
-        // Whoever comes after many others is not the author.
-        let mut people = people.iter().take(4 * MAX_NAMES).map(|name| words(name)).peekable();
-        let is_known = |name: Phrase| {
+        let mut people = people.iter().take(MAX_PEOPLE).map(|name| words(name)).peekable();
+        let is_known = |name: Name| {
             NOBODY.contains(&name.join(" ").as_str())
                 || self.authors.iter().chain(&self.others).any(|known| is_same_person(known, &name))
         };
@@ -186,42 +93,14 @@ impl Known {
     }
 }
 
-fn place(words: &[String], phrase: &[String]) -> Option<usize> {
-    words.windows(phrase.len().max(1)).position(|words| words == phrase)
-}
-
-fn is_number(word: &str) -> bool {
-    !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-fn is_one_of(words: &[&str], word: &str) -> bool {
-    words.contains(&word)
-}
-
-/// Whether a word may say which volume or which part it is: "2", "II", "Book", "partie".
-fn counts(word: &str) -> bool {
-    let is_roman = word.chars().all(|c| "ivx".contains(c));
-    let is_number = word.contains(char::is_numeric) || is_roman || is_one_of(&NUMBERS, word);
-    is_one_of(&VOLUMES, word) || is_one_of(&PARTS, word) || is_number && !is_one_of(&NOTES, word)
-}
-
-/// Without the zeros of "02", and "T02" is "tome 2".
-fn words(text: &str) -> Phrase {
-    let mut words = Vec::new();
-    for word in key(text).split(' ').filter(|word| !word.is_empty()) {
-        let volume = word.strip_prefix('t').filter(|number| is_number(number));
-        words.extend(volume.map(|_| "t".to_owned()));
-        let word = volume.unwrap_or(word);
-        let short = if is_number(word) { word.trim_start_matches('0') } else { word };
-        words.push(if short.is_empty() { word } else { short }.to_owned());
-    }
-    words
+fn words(text: &str) -> Name {
+    key(text).split(' ').map(str::to_owned).collect()
 }
 
 /// "J. K. Rowling", "Rowling, J.K." and "Rowling" are the same one, but not two people who only
 /// share a name.
-fn is_same_person(a: &Phrase, b: &Phrase) -> bool {
-    let long = |name: &Phrase| -> HashSet<String> {
+fn is_same_person(a: &Name, b: &Name) -> bool {
+    let long = |name: &Name| -> HashSet<String> {
         name.iter().filter(|word| word.chars().count() > 1).cloned().collect()
     };
     let (long_a, long_b) = (long(a), long(b));
@@ -234,10 +113,10 @@ fn is_same_person(a: &Phrase, b: &Phrase) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metadata::Volume;
+    use crate::metadata::{Metadata, Volume};
 
-    fn book(title: &str, series: &str, number: &str) -> Metadata {
-        Metadata {
+    fn book(title: &str, series: &str, number: &str) -> Wanted {
+        let metadata = Metadata {
             title: title.to_owned(),
             authors: vec!["Zoé Durand".to_owned()],
             narrators: vec!["Anne Petit".to_owned()],
@@ -246,183 +125,117 @@ mod tests {
             asin: Some("B0TEST0001".to_owned()),
             series: vec![Volume { name: series.to_owned(), number: number.to_owned() }],
             ..Metadata::default()
-        }
+        };
+        Wanted { metadata, duration_ms: 1 }
     }
 
     #[test]
-    fn what_a_text_says() {
-        let book =
-            Metadata { subtitle: "Un hiver".to_owned(), ..book("Le Phare", "Les Marées", "1") };
-        let known = Known::new(&book);
-        for (says, texts) in [
+    fn what_a_name_says() {
+        let known = Known::new(&book("Le Phare : Un hiver", "Les Marées", "1"));
+        for (says, names) in [
             (
                 Says::ThisBook,
                 &[
-                    "Le Phare",
-                    "LE_PHARE",
-                    "Le Phare (Unabridged)",
                     "Le Phare : Un hiver",
-                    "Zoé Durand - Le Phare",
-                    "Durand, Zoé - Le Phare (Texte intégral)",
-                    "Les Marées, Tome 1 - Le Phare",
-                    "Les Marées 01 - Le Phare",
-                    "Les Marées T01 - Le Phare",
-                    "Le Phare: Les Marées, Book 1",
-                    "Le Phare lu par Anne Petit (2019) [MP3]",
+                    "LE_PHARE_UN_HIVER",
+                    "Zoé Durand - Le Phare - Un hiver (Texte intégral)",
+                    "Les Marées T01 - Le Phare, Un hiver lu par Luc Martin (2019) [MP3]",
+                    "Le Phare : Un hiver [French]",
                     "Something else [B0TEST0001]",
                 ][..],
             ),
             (
                 Says::Nothing,
-                &["", " ", "Zoé Durand", "Audiobook", "Durand - Le Grand Large", "2019"],
+                &["", " ", "Zoé Durand", "Audiobook", "Durand - Le Grand Large", "2019", "CD 2"],
             ),
+            // It is for the duration to tell whether it is all of the book.
             (
-                Says::LessOrMore,
+                Says::Less,
                 &[
-                    "Le Phare [French]",
-                    "Le Phare et la Mer",
-                    "Le Phare Le Phare",
-                    "Le Phare - Intégrale",
-                    "Le Phare lu par Luc Martin [MP3]",
-                    "Le Phare (Livre audio) [French]",
-                    "Les Marées, Tome 1 - Le Phare [French]",
-                    "[French] Le Phare T01 (2019)",
+                    "Le Phare",
+                    "Les Marées, tome 1 : Le Phare (Unabridged)",
+                    "Le Phare : Un hiver (CD 1)",
+                    "Le Phare : Un hiver (Abridged)",
                 ],
             ),
             (
                 Says::Doubt,
                 &[
+                    "Le Phare : Un été",
+                    "Le Phare : Un hiver et un été",
+                    "Le Phare : Un hiver, partie 2",
+                    "Le Phare : Un hiver - Luc Martin",
+                    "Le Phare : Un hiver - Intégrale",
                     "Les Marées",
-                    "Les Marées 2",
-                    "Les Marées (2021)",
-                    "Les Marées 1, 2",
-                    "Les Marées, Tome 1 / Tome 2",
+                    "Les Marées, tome 1",
                     "Tome 2",
-                    "Les Marées, Tome 1",
-                    "Tome 1",
-                    "Le Phare [French] 2",
-                    "Le Phare, Tome 1 et 2",
-                    "Le Phare, Book Two",
-                    "Le Phare, second tome",
-                    "Le Phare, dernière partie",
-                    "Le Phare Deux",
-                    "Le Phare X",
-                    "Le Phare 2",
-                    "Le Phare (1/2)",
-                    "Le Phare II",
-                    "Le Phare [B0TEST0002]",
-                    "Le Phare 2020",
-                    "Le Phare 1 1",
+                    "Partie 1",
+                    // Any of them may be the title of another book.
+                    "1984",
+                    "Zoé Durand - 1984 (Unabridged)",
+                    "61 Hours",
+                    "Autobiography",
                 ],
             ),
             (
                 Says::AnotherVolume,
-                &[
-                    "Les Marées, Tome 2",
-                    "Les Marées T02 - La Pluie",
-                    "La Pluie (Les Marées, Book 2)",
-                    "Les Marées, Tome 2 - Le Phare [French]",
-                ],
+                &["Les Marées 2", "Les Marées T02 - La Pluie", "La Pluie (Les Marées, Book 2)"],
             ),
             (
                 Says::AnotherTitle,
-                &["Phare", "La Pluie", "Le Grand Phare", "French", "Les Marées, tome 1 - La Pluie"],
+                &[
+                    "La Pluie",
+                    "Les Marées, tome 1 - La Pluie",
+                    "Les Marées, tome 2 - Le Phare : Un hiver",
+                    "Le Phare 2",
+                    "Sous le Phare : Un hiver et un été",
+                    "Le Phare : Un hiver (Original Soundtrack)",
+                ],
             ),
         ] {
-            for text in texts {
-                assert_eq!(known.says(text), says, "{text}");
+            for name in names {
+                assert_eq!(known.says(name), says, "{name}");
             }
-        }
-        // A number of the volume in two pieces is not two numbers.
-        let known = Known::new(&self::book("Le Phare", "Les Marées", "2.5"));
-        assert_eq!(known.says("Les Marées 2.5 - Le Phare"), Says::ThisBook);
-        assert_eq!(known.says("Le Phare 5"), Says::Doubt);
-        assert_eq!(known.says("Les Marées, tome 2"), Says::AnotherVolume);
-        // Nobody knows its number.
-        let known = Known::new(&self::book("Le Phare", "Les Marées", ""));
-        assert_eq!(known.says("Les Marées, tome 2 - La Pluie"), Says::AnotherTitle);
-        assert_eq!(known.says("Les Marées, tome 2 - Le Phare"), Says::Doubt);
-    }
-
-    #[test]
-    fn the_start_of_a_title() {
-        for title in ["Le Phare: Un hiver", "Le Phare : tome 1", "Le Phare (roman)", "Le Phare [2]"]
-        {
-            let known = Known::new(&book(title, "Les Marées", "1"));
-            assert_eq!(known.says(title), Says::ThisBook);
-            for text in ["Le Phare", "Le Phare (Unabridged)", "Les Marées, tome 1: Le Phare"] {
-                assert_eq!(known.says(text), Says::LessOrMore, "{title}: {text}");
-            }
-            assert_eq!(known.says("Le Phare 3"), Says::Doubt);
-            assert_eq!(known.says("Les Marées, tome 2: Le Phare"), Says::AnotherVolume);
-            assert_eq!(known.says("Phare"), Says::AnotherTitle);
-        }
-        for title in ["(Le Phare)", ": Le Phare", ":"] {
-            let known = Known::new(&book(title, "", ""));
-            assert_ne!(known.says("La Pluie"), Says::LessOrMore, "{title}");
         }
     }
 
     #[test]
-    fn two_volumes_are_two_books() {
-        for (one, two) in [
-            ("Le Phare (Tome I)", "Le Phare (Tome II)"),
-            ("Le Phare (Partie 1)", "Le Phare (Partie 2)"),
-            ("Le Phare (1/2)", "Le Phare (2/2)"),
-            ("Le Phare (1 of 5)", "Le Phare (2 of 5)"),
-            ("Le Phare", "L'Enfant du Phare"),
-            ("Le Phare", "Le Phare et la Mer"),
-            ("Le Phare", "Le Phare 2"),
-            ("Le Phare 1", "Le Phare 11"),
+    fn the_exact_title_is_never_the_one_of_another_book() {
+        for title in [
+            "Le Phare",
+            "Le Phare (Tome II)",
+            "Le Phare (1/2)",
+            "Le Phare 11",
+            "Tome 1",
+            "1984",
+            "Film",
+            "?",
+            "",
         ] {
-            for series in ["Le Phare", "Le Cycle du Phare", "Les Marées"] {
-                let books = [book(one, series, "1"), book(two, series, "2")];
-                let [first, second] = books.each_ref().map(Known::new);
-                for form in ["{}", "Zoé Durand - {}", "{} (Unabridged)"] {
-                    let [one, two] = [one, two].map(|title| form.replace("{}", title));
-                    assert_eq!(first.says(&one), Says::ThisBook, "{one}");
-                    assert_eq!(second.says(&two), Says::ThisBook, "{two}");
-                    assert_ne!(first.says(&two), Says::ThisBook, "{one}: {two}");
-                    assert_ne!(second.says(&one), Says::ThisBook, "{two}: {one}");
-                }
+            for series in ["", "Le Phare", "Le Cycle du Phare", "Les Marées"] {
+                let known = Known::new(&book(title, series, "2"));
+                assert!(known.says(title) <= Says::Less, "{title}, {series} 2");
+                assert!(known.says("Le Phare Rouge") > Says::Less, "{title}, {series} 2");
             }
         }
     }
 
     #[test]
-    fn the_first_book_often_gives_its_name_to_the_series() {
-        for series in ["Le Phare", "Le Cycle du Phare", "Le Phare et la Mer"] {
-            let known = Known::new(&book("Le Phare", series, "1"));
-            for text in ["Le Phare: {}, tome 1", "{} 1 - Le Phare", "Le Phare"] {
-                assert_eq!(known.says(&text.replace("{}", series)), Says::ThisBook, "{series}");
-            }
-            let known = Known::new(&book("La Pluie", series, "2"));
-            for text in ["Le Phare: {}, tome 1", "{} 1 - Le Phare", "Le Phare"] {
-                assert_ne!(known.says(&text.replace("{}", series)), Says::ThisBook, "{series}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_title_takes_no_time_whatever_is_in_it() {
+    fn a_name_takes_no_time_whatever_is_in_it() {
         let name = |length: usize| "a ".repeat(length);
         let volume = |length| Volume { name: name(length), number: name(length + 5) };
-        let book = Metadata {
-            title: "a".to_owned(),
-            subtitle: name(2),
-            authors: (3..100).map(name).collect(),
-            narrators: (8..100).map(name).collect(),
-            series: (13..100).map(volume).collect(),
-            ..Metadata::default()
-        };
+        let mut book = book("a", "", "");
+        book.metadata.authors = (3..100).map(name).collect();
+        book.metadata.series = (13..100).map(volume).collect();
         let known = Known::new(&book);
-        assert!(known.phrases.len() < 50 && known.authors.len() == MAX_NAMES);
         let start = std::time::Instant::now();
-        for length in (0..=MAX_WORDS).chain([100_000]) {
-            assert_ne!(known.says(&(name(length) + "b")), Says::ThisBook);
+        for piece in ["a ", "a&", "&", "1-", "de ", "a", "lu par "] {
+            for length in [1, 30, 50, 100, 200, 100_000] {
+                assert_ne!(known.says(&(piece.repeat(length) + "b")), Says::ThisBook, "{piece}");
+            }
         }
         assert!(known.are_others(&vec!["Luc Martin ".repeat(100); 10_000]));
-        assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 
     #[test]
@@ -446,6 +259,6 @@ mod tests {
             assert!(!are_others(same), "{same:?}");
         }
         assert!(are_others(&["Luc Martin"]) && are_others(&["Anne Durand"]));
-        assert!(!Known::new(&Metadata::default()).are_others(&["Luc Martin".to_owned()]));
+        assert!(!Known::new(&Wanted::default()).are_others(&["Luc Martin".to_owned()]));
     }
 }

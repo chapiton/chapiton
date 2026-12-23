@@ -426,8 +426,34 @@ fn is_device(name: &str) -> bool {
 mod tests {
     use tempfile::TempDir;
 
-    use super::*;
+    use super::{super::download, *};
     use crate::metadata::Volume;
+
+    #[test]
+    fn two_recordings_of_a_title_are_two_books() {
+        let book = |title: &str, asin: Option<&str>| Metadata {
+            title: title.to_owned(),
+            asin: asin.map(str::to_owned),
+            ..Metadata::default()
+        };
+        let one = Some("B0TEST0001");
+        for (known, wanted, is_same) in [
+            (book("Le Phare", one), book("Le Phare", one), true),
+            (book("Le Phare", one), book("Le Phare", Some(" b0test0001 ")), true),
+            // The shop may correct a title.
+            (book("Le Phare", one), book("Le Phare !", one), true),
+            (book("Le Phare", one), book("Phare, Le", one), true),
+            (book("Le Phare", one), book("Le Phare", Some("B0TEST0002")), false),
+            (book("Le Phare", one), book("Le Phare", None), false),
+            (book("Le Phare", None), book("Le Phare", one), false),
+            (book("Le Phare", None), book("LE PHARE", Some(" ")), true),
+            (book("Le Phare", None), book("La Pluie", None), false),
+        ] {
+            let sides =
+                format!("{:?} {:?}", (&known.title, &known.asin), (&wanted.title, &wanted.asin));
+            assert_eq!(is_same_book(&known, &wanted), is_same, "{sides}");
+        }
+    }
 
     #[test]
     fn names_that_every_system_accepts() {
@@ -553,5 +579,27 @@ mod tests {
         assert_eq!(names(&["é.mp3", "E.m4b"]), ["01 - é.mp3", "02 - E.m4b"]);
         assert_eq!(names(&["con.mp3"]), ["_con_.mp3"]);
         assert_eq!(names(&["???.m4b"]), ["01.m4b"]);
+    }
+
+    /// What is in its way may be the second name of a downloaded file.
+    #[test]
+    fn a_copy_writes_over_nothing_and_is_the_file_that_was_found() {
+        let dir = TempDir::new().unwrap();
+        let [file, taken, whole, changed] =
+            ["in/1.mp3", "taken", "whole", "changed"].map(|path| dir.path().join(path));
+        add(dir.path(), "in/1.mp3");
+        let stop = Stop::default();
+        let mut download = download::read(&dir.path().join("in"), &stop).unwrap().unwrap();
+        let found = download.sounds.remove(0);
+        let from = found.open().unwrap();
+        fs::hard_link(&file, &taken).unwrap();
+        assert!(copy(&found, &from, &taken, &stop).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"x");
+        copy(&found, &from, &whole, &stop).unwrap();
+        assert_eq!(fs::read(&whole).unwrap(), b"x");
+        // As long as before, with another content.
+        fs::write(&file, "y").unwrap();
+        File::open(&file).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        assert!(matches!(copy(&found, &from, &changed, &stop), Err(Error::Conflict(_))));
     }
 }

@@ -19,7 +19,14 @@ use lofty::{
 };
 use mp4ameta::{DataIdent, ReadConfig};
 
-use super::{cover, frames, id3, names, source::Source, tags::Tags};
+use super::{
+    cover,
+    flac::Flac,
+    frames, id3, names,
+    source::{Source, read_at},
+    streamed,
+    tags::Tags,
+};
 use crate::{Error, Result, catalog::extension, jobs::Stop};
 
 /// Sound that no browser plays: better said than left out in silence.
@@ -89,8 +96,8 @@ fn open(file: &Source, extension: &str, picture: bool, stop: &Stop) -> Result<So
     match extension {
         "mp3" => open_frames(file, "mp3", frames::mp3(file, stop)?, picture),
         "aac" => open_frames(file, "aac", frames::aac(file, stop)?, picture),
-        "m4b" | "m4a" | "mp4" => open_mp4(file, picture),
-        _ => open_other(file, picture),
+        "m4b" | "m4a" | "mp4" => open_mp4(file, picture, stop),
+        _ => open_other(file, picture, stop),
     }
 }
 
@@ -166,7 +173,7 @@ fn open_frames(
     Ok(sound)
 }
 
-fn open_mp4(file: &Source, picture: bool) -> Result<Sound> {
+fn open_mp4(file: &Source, picture: bool, stop: &Stop) -> Result<Sound> {
     let options = ParseOptions::new().read_tags(false);
     let mp4 = Mp4File::read_from(&mut Limited::new(file)?, options);
     let mp4 = mp4.map_err(|_| BROKEN)?;
@@ -184,6 +191,9 @@ fn open_mp4(file: &Source, picture: bool) -> Result<Sound> {
         sample_rate: properties.sample_rate().map_or(0, i64::from),
         ..Sound::default()
     };
+    if let Some(duration) = streamed::mp4(file, stop)? {
+        sound.duration_ms = duration;
+    }
 
     // What is damaged, or too large, must not hide the rest.
     let read = |(track, list, image)| {
@@ -234,17 +244,17 @@ fn open_mp4(file: &Source, picture: bool) -> Result<Sound> {
     Ok(sound)
 }
 
-fn open_other(file: &Source, picture: bool) -> Result<Sound> {
+fn open_other(file: &Source, picture: bool, stop: &Stop) -> Result<Sound> {
     let probe = Probe::new(Limited::new(file)?).guess_file_type().map_err(|_| BROKEN)?;
     let kind = probe.file_type().ok_or(BROKEN)?;
     // Sound that can be played stays, even if its tags are damaged or huge.
     let options = ParseOptions::new;
     for options in [options().read_cover_art(picture), options().read_cover_art(false)] {
-        if let Ok(sound) = read_other(file, kind, options, picture) {
+        if let Ok(sound) = read_other(file, kind, options, picture, stop) {
             return Ok(sound);
         }
     }
-    read_other(file, kind, options().read_tags(false), picture)
+    read_other(file, kind, options().read_tags(false), picture, stop)
 }
 
 fn read_other(
@@ -252,6 +262,7 @@ fn read_other(
     kind: FileType,
     options: ParseOptions,
     picture: bool,
+    stop: &Stop,
 ) -> Result<Sound> {
     let mut reader = Limited::new(file)?;
     let mut sound = Sound::default();
@@ -259,6 +270,13 @@ fn read_other(
         FileType::Flac => {
             let mut flac = FlacFile::read_from(&mut reader, options).map_err(|_| BROKEN)?;
             sound.set("flac", (*flac.properties()).into());
+            let start =
+                id3::after(0, stop, |at, head| read_at(file, at, 10)?.as_slice().read(head))?;
+            if let Some(start) = start
+                && let Some(flac) = Flac::read(file, start, stop)?
+            {
+                sound.duration_ms = flac.duration_ms();
+            }
             sound.picture = first_picture(&mut flac);
             sound.add_comments(flac.vorbis_comments_mut());
         }
@@ -273,8 +291,16 @@ fn read_other(
             sound.add_comments(Some(vorbis.vorbis_comments_mut()));
         }
         FileType::Wav => {
-            let wav = WavFile::read_from(&mut reader, { options }.read_tags(false));
-            sound.set("pcm", (*wav.map_err(|_| BROKEN)?.properties()).into());
+            match WavFile::read_from(&mut reader, { options }.read_tags(false)) {
+                Ok(wav) => sound.set("pcm", (*wav.properties()).into()),
+                Err(_) => {
+                    let wav = streamed::wav(file, stop)?.ok_or(BROKEN)?;
+                    sound.codec = "pcm";
+                    sound.duration_ms = wav.duration_ms;
+                    sound.channels = wav.channels;
+                    sound.sample_rate = wav.sample_rate;
+                }
+            }
             sound.add_chunk(file, picture)?;
         }
         FileType::Aiff => {
@@ -361,12 +387,15 @@ mod tests {
             ("m4b", include_bytes!("../../tests/fixtures/chapters.m4b")),
             ("flac", include_bytes!("../../tests/fixtures/silence.flac")),
             ("opus", include_bytes!("../../tests/fixtures/silence.opus")),
+            ("m4b", include_bytes!("../../tests/fixtures/fragments.m4b")),
             ("wav", &wav),
+            // Its sound has no length, and what comes after is in the sound.
+            ("wav", &[&wav[..40], &[0xff; 4], &wav[44..]].concat()),
         ] {
             let read = |file: &Source| read_source(file, extension, true, &Stop::default());
             let (file, all) = (open(content), usize::MAX);
             let whole = read(&file).unwrap();
-            let has_tag = content.starts_with(b"ID3") || extension == "wav";
+            let has_tag = content.starts_with(b"ID3") || content == wav;
             assert_eq!(whole.picture.is_some() && whole.tags.album() == "Vent", has_tag);
             let needed = all - file.answers.get();
             for answers in 0..needed {
