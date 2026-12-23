@@ -1353,3 +1353,52 @@ fn disk_trouble(t: &Transaction, request: &Request, reason: &str, detail: &Value
     }
     trouble(t, request, &SHELVE, reason, detail)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::Place;
+
+    #[test]
+    fn a_torrent_that_a_private_site_has_is_private() {
+        let release = |private, seeders| Release {
+            key: "a".to_owned(),
+            title: "The Salt Road".to_owned(),
+            size: 5000,
+            indexer: String::new(),
+            indexer_id: 1,
+            private,
+            freeleech: false,
+            seeders: Some(seeders),
+            age_days: 12,
+            info_hash: None,
+            link: Link { private, place: Place::Magnet(String::new()) },
+        };
+        for releases in [
+            vec![release(false, 90), release(true, 1), release(false, 100)],
+            vec![release(true, 1), release(false, 90)],
+        ] {
+            let all = one_of_each(releases);
+            assert_eq!((all.len(), all[0].private), (1, true));
+        }
+        let all = one_of_each(vec![release(false, 1), release(false, 9)]);
+        assert_eq!(all[0].seeders, Some(9));
+    }
+
+    #[test]
+    fn a_search_has_the_words_of_a_name() {
+        let queries = |title: &str, author: &str| {
+            let authors = vec![author.to_owned()];
+            queries(&Metadata { title: title.to_owned(), authors, ..Metadata::default() })
+        };
+        let expected = [
+            ("L'Écume (1/2) : roman", "É. Zola-Petit", vec!["ecume zola petit", "ecume"]),
+            ("Tides 2: The Return", "Ada Fields", vec!["tides 2 ada fields", "tides 2"]),
+            ("(Un)seen", "", vec!["un seen"]),
+            ("K", "O", vec!["k o", "k"]),
+        ];
+        for (title, author, expected) in expected {
+            assert_eq!(queries(title, author), expected, "{title}");
+        }
+    }
+}
