@@ -426,7 +426,7 @@ fn is_device(name: &str) -> bool {
 mod tests {
     use tempfile::TempDir;
 
-    use super::*;
+    use super::{super::download, *};
     use crate::metadata::Volume;
 
     #[test]
@@ -553,5 +553,27 @@ mod tests {
         assert_eq!(names(&["é.mp3", "E.m4b"]), ["01 - é.mp3", "02 - E.m4b"]);
         assert_eq!(names(&["con.mp3"]), ["_con_.mp3"]);
         assert_eq!(names(&["???.m4b"]), ["01.m4b"]);
+    }
+
+    /// What is in its way may be the second name of a downloaded file.
+    #[test]
+    fn a_copy_writes_over_nothing_and_is_the_file_that_was_found() {
+        let dir = TempDir::new().unwrap();
+        let [file, taken, whole, changed] =
+            ["in/1.mp3", "taken", "whole", "changed"].map(|path| dir.path().join(path));
+        add(dir.path(), "in/1.mp3");
+        let stop = Stop::default();
+        let mut download = download::read(&dir.path().join("in"), &stop).unwrap().unwrap();
+        let found = download.sounds.remove(0);
+        let from = found.open().unwrap();
+        fs::hard_link(&file, &taken).unwrap();
+        assert!(copy(&found, &from, &taken, &stop).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"x");
+        copy(&found, &from, &whole, &stop).unwrap();
+        assert_eq!(fs::read(&whole).unwrap(), b"x");
+        // As long as before, with another content.
+        fs::write(&file, "y").unwrap();
+        File::open(&file).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        assert!(matches!(copy(&found, &from, &changed, &stop), Err(Error::Conflict(_))));
     }
 }
