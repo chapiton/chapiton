@@ -8,7 +8,7 @@ use crate::{
     Result,
     import::matching::same_duration,
     metadata::{self, Metadata},
-    scan::names::without_role,
+    scan::names::writers,
     services::audible,
     text::key,
 };
@@ -91,7 +91,9 @@ fn same_book(there: &Wanted, book: &Wanted, title: &str) -> bool {
 }
 
 fn same_author(one: &Metadata, other: &Metadata) -> bool {
-    one.authors.iter().any(|name| other.authors.iter().any(|other| same_name(name, other)))
+    // The catalogue also names the translator, who may have a book of this title too.
+    let [one, other] = [one, other].map(|book| writers(book.authors.clone()));
+    one.iter().any(|name| other.iter().any(|other| same_name(name, other)))
 }
 
 /// Only when both say it in the same way: tags write "French", "fra" or "fr".
@@ -116,9 +118,8 @@ fn other_volume(one: &Metadata, other: &Metadata) -> bool {
 }
 
 /// "J. R. R. Tolkien" is "JRR Tolkien", and "Herbert, Frank" is "Frank Herbert".
-/// Only the catalogue writes "Zoé Petit - traductrice".
 fn same_name(one: &str, other: &str) -> bool {
-    let [one, other] = [one, other].map(|name| key(without_role(name).unwrap_or(name)));
+    let (one, other) = (key(one), key(other));
     let sorted = |name: &str| {
         let mut words: Vec<_> = name.split(' ').map(str::to_owned).collect();
         words.sort_unstable();
@@ -162,7 +163,17 @@ mod tests {
             let title = key(&there.metadata.title);
             assert_eq!(same_book(&there, &wanted, &title), expected, "{there:?}");
         }
-        assert!(same_name("Ada Fields", "Fields, Ada - translator"));
+
+        let by = |names: &[&str]| {
+            let authors = names.iter().map(|name| (*name).to_owned()).collect();
+            Metadata { authors, ..Metadata::default() }
+        };
+        let translated = by(&["Zoé Petit - traductrice", "Ada Fields"]);
+        assert!(same_author(&by(&["Fields, Ada"]), &translated));
+        assert!(same_author(&translated, &translated));
+        assert!(same_author(&by(&["Zoé Petit"]), &by(&["Petit, Zoé - traductrice"])));
+        // She also writes books of her own.
+        assert!(!same_author(&by(&["Zoé Petit"]), &translated));
     }
 
     #[test]
