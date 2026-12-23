@@ -338,6 +338,9 @@ fn qbittorrent(state: &mut Programs, path: &str, seen: &Seen) -> Response {
                 "save_path": part(&seen.text(), "savepath") }));
             "Ok.".into_response()
         }
+        "torrents/delete" if state.down.contains(&"qbittorrent delete") => {
+            failure(500, json!(null))
+        }
         "torrents/delete" => {
             let body = seen.text();
             let gone = |row: &Value| body.contains(row["hash"].as_str().unwrap());
@@ -406,6 +409,7 @@ fn torbox(state: &mut Programs, path: &str, seen: &Seen) -> Response {
             state.items[at]["tags"] = json()["tags"].clone();
             said(json!(null))
         }
+        "torrents/controltorrent" if state.down.contains(&"torbox delete") => refused(500),
         "torrents/controltorrent" => {
             assert_eq!(json()["operation"], "delete");
             let at = place(state, &json()["torrent_id"]).unwrap();
@@ -1450,6 +1454,49 @@ async fn a_download_that_may_be_another_book_waits_for_a_person() {
     assert_eq!(world.adds(), 1);
     let (status, _) = world.admin(Method::POST, &path, world.seen().await).await;
     assert_eq!(status, StatusCode::CONFLICT, "there is no doubt any more");
+}
+
+/// Nobody would ever know that it is still there.
+#[tokio::test]
+async fn what_its_program_never_removes_is_for_an_administrator() {
+    for (program, fault) in [
+        ("torbox", "nothing about it"),
+        ("torbox", "torbox delete"),
+        ("qbittorrent", "qbittorrent delete"),
+    ] {
+        let world = World::with(&["prowlarr", program], vec![known("Good one", 'a')]).await;
+        let id = world.ask(SALT).await;
+        world.until_downloading('a').await;
+        world.until("(select seen_at > created_at from download)").await;
+        world.programs(|programs| {
+            programs.down.push(fault);
+            if fault == "nothing about it" {
+                programs.broken = 50;
+                programs.item(50)["progress"] = json!(1.0);
+            }
+        });
+        world.post(&format!("/requests/{id}/refuse"), json!({})).await;
+        world.until("(select stuck_at is not null from download)").await;
+        let kept = async || {
+            let (_, kept) = world.admin(Method::GET, "/requests/files", Value::Null).await;
+            kept["items"].clone()
+        };
+        // Not after one answer. The clock may have been ahead.
+        world.change("update download set stuck_at = stuck_at + 315360000000").await;
+        world.until("(select stuck_at < seen_at + 60000 from download)").await;
+        assert_eq!(kept().await, json!([]), "{fault}");
+        world.change(&format!("update download set stuck_at = stuck_at - {}", 24 * HOUR)).await;
+        world.until("not exists (select 1 from download)").await;
+        let kept = &kept().await[0];
+        let folder = match program {
+            "torbox" => String::new(),
+            _ => format!("/downloads/chapiton/{}", hash('a')),
+        };
+        assert_eq!((&kept["title"], &kept["folder"]), (&json!("Good one"), &json!(folder)));
+        assert_eq!(kept["reason"], "not_removed", "{fault}");
+        // Nor is it asked for any more.
+        world.until("not exists (select 1 from job where state in ('queued', 'running'))").await;
+    }
 }
 
 #[tokio::test]

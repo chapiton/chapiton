@@ -91,6 +91,10 @@ const MAX_DISK_FAILURES: i64 = 28;
 /// How long a program must say that a download failed, or is gone.
 const DOUBT_MS: i64 = 10 * MINUTE;
 const GONE_MS: i64 = HOUR;
+/// How long a program may fail to remove what nobody wants.
+const STUCK_MS: i64 = DAY;
+/// Why it is in the list of the administrator after that.
+const NOT_REMOVED: &str = "not_removed";
 /// How many times slower the looks are when nothing moves.
 const SLOWER: u32 = 10;
 /// A person reads that a download is slow after this.
@@ -1063,12 +1067,13 @@ struct Followed {
     seen_at: i64,
     moved_at: i64,
     doubt_at: Option<i64>,
+    stuck_at: Option<i64>,
 }
 
 fn followed(connection: &Connection) -> Result<Vec<Followed>> {
     let mut statement = connection.prepare_cached(
         "select id, program, request_id, remote_id, release_key, title, state, remove_files,
-             progress, folder, seen_at, moved_at, doubt_at, stays
+             progress, folder, seen_at, moved_at, doubt_at, stays, stuck_at
          from download where state in ('active', 'leaving') order by id",
     )?;
     let (mut rows, mut all) = (statement.query([])?, Vec::new());
@@ -1088,6 +1093,7 @@ fn followed(connection: &Connection) -> Result<Vec<Followed>> {
             moved_at: row.get(11)?,
             doubt_at: row.get(12)?,
             stays: row.get(13)?,
+            stuck_at: row.get(14)?,
         });
     }
     Ok(all)
@@ -1218,8 +1224,12 @@ fn settle(t: &Transaction, one: &Followed, answer: &Download, stalled: i64) -> R
     ])?;
     if answer.state == Progress::Done {
         // It is of use again, if the same torrent was left there before.
-        t.prepare_cached("delete from kept_files where folder = ?1 and reason = 'unused'")?
-            .execute([&answer.folder])?;
+        // TorBox names no folder.
+        t.prepare_cached(
+            "delete from kept_files where folder = ?1 and folder <> ''
+                 and reason in ('unused', 'not_removed')",
+        )?
+        .execute([&answer.folder])?;
         go(t, request, State::Shelving)?;
         return Ok(false);
     }
@@ -1285,12 +1295,13 @@ async fn leave(app: &App, one: Followed) -> Result<()> {
     }
     let fetched = if one.stays { fetched_folder(app, &one).await? } else { None };
     let fetched = fetched.map(|folder| (folder, "shared"));
+    let there = (one.folder.clone(), NOT_REMOVED);
     let ids = [one.remote.clone()];
     let answer = match program.states(app, &ids).await {
         Ok(mut answers) => match answers.pop() {
             Some(Ok(answer)) => answer,
             // It says nothing about this one.
-            _ => return Ok(()),
+            _ => return stays_there(app, one, fetched.unwrap_or(there)).await,
         },
         // An administrator took the program away: nobody can ask it any more.
         Err(Error::Outside(_, Problem::NotSet)) => return forget(app, one, fetched).await,
@@ -1320,9 +1331,23 @@ async fn leave(app: &App, one: Followed) -> Result<()> {
         // TorBox gave us a torrent that the person had already: it stays theirs.
         Ok(Removed::Nothing) if program == Program::Torbox => forget(app, one, None).await,
         Ok(Removed::FilesKept(folder)) => forget(app, one, Some((folder, "shared"))).await,
-        Ok(Removed::Nothing) | Err(Error::Outside(..)) => Ok(()),
+        Ok(Removed::Nothing) | Err(Error::Outside(..)) => {
+            stays_there(app, one, (answer.folder, NOT_REMOVED)).await
+        }
         Err(error) => Err(error),
     }
+}
+
+/// The program answers, and does not remove this one. Somebody has to know it
+/// after a day, or it would be asked for ever.
+async fn stays_there(app: &App, one: Followed, kept: (String, &'static str)) -> Result<()> {
+    let (id, now) = (one.id, now_ms());
+    if one.stuck_at.is_some_and(|since| now - since >= STUCK_MS) {
+        return forget(app, one, Some(kept)).await;
+    }
+    // The clock may have been ahead.
+    let sql = "update download set stuck_at = min(coalesce(stuck_at, ?2), ?2) where id = ?1";
+    app.db.write(move |t| Ok(t.execute(sql, [id, now]).map(drop)?)).await
 }
 
 /// Whether nothing else here uses the same torrent. If something does, this row
