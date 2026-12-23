@@ -173,3 +173,51 @@ impl Download {
 }
 
 pub const CHANGED: Error = Error::Conflict("the downloaded files changed while they were read");
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::{os::unix::fs::symlink, process::Command};
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// What takes the place of a file, or of its folder.
+    type Change = fn(&Path);
+
+    #[test]
+    fn the_very_file_or_nothing() {
+        let same: Change = |_| {};
+        let written: Change = |dir| fs::write(dir.join("in/a/1.mp3"), "longer").unwrap();
+        let other: Change = |dir| {
+            let [old, new] = ["in/a/1.mp3", "in/new"].map(|path| dir.join(path));
+            fs::write(&new, "wrong").unwrap();
+            let date = fs::metadata(&old).unwrap().modified().unwrap();
+            fs::File::open(&new).unwrap().set_modified(date).unwrap();
+            fs::rename(new, old).unwrap();
+        };
+        let link: Change = |dir| {
+            fs::rename(dir.join("in/a/1.mp3"), dir.join("in/a/2.mp3")).unwrap();
+            symlink("2.mp3", dir.join("in/a/1.mp3")).unwrap();
+        };
+        let folder: Change = |dir| {
+            fs::rename(dir.join("in/a"), dir.join("out")).unwrap();
+            symlink("../out", dir.join("in/a")).unwrap();
+        };
+        // Opening it would wait for ever.
+        let pipe: Change = |dir| {
+            fs::remove_file(dir.join("in/a/1.mp3")).unwrap();
+            assert!(Command::new("mkfifo").arg(dir.join("in/a/1.mp3")).status().unwrap().success());
+        };
+        for (index, change) in [same, written, other, link, folder, pipe].into_iter().enumerate() {
+            let dir = TempDir::new().unwrap();
+            let file = dir.path().join("in/a/1.mp3");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "right").unwrap();
+            let found = read(&dir.path().join("in"), &Stop::default()).unwrap().unwrap().sounds;
+            change(dir.path());
+            assert_eq!(found[0].open().is_ok(), index == 0, "{index}");
+        }
+    }
+}

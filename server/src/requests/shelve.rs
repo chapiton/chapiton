@@ -370,12 +370,36 @@ mod tests {
             let is_over = step.is_some() && MEANWHILE.take().is_some();
             let came_in = files(&library).into_values().any(|(found, _)| found == secret);
             assert!(!came_in, "step {step:?}: {answer:?}");
-            if step.is_none() {
-                assert_eq!(answer.unwrap(), Err("no_audio"));
+            // Before the files are found, it is a link like any other.
+            if matches!(step, None | Some(0..=2)) {
+                assert_eq!(answer.unwrap(), Err("no_audio"), "step {step:?}");
             }
             if is_over {
                 break;
             }
+        }
+    }
+
+    #[test]
+    fn a_folder_that_leaves_with_its_files_is_not_followed() {
+        for disk in [0, 1] {
+            let dir = TempDir::new().unwrap();
+            let library = dir.path().join("books");
+            fs::create_dir(&library).unwrap();
+            let source = &downloads(dir.path())[disk];
+            let folder = source.join("CD1");
+            fs::create_dir(&folder).unwrap();
+            for name in ["1.mp3", "2.mp3"] {
+                fs::rename(source.join(name), folder.join(name)).unwrap();
+            }
+            let place = Place::new(&library, &book().metadata).unwrap();
+            let right = check::right_files(source, &book(), &Stop::default()).unwrap().unwrap();
+            // The very same files, but outside.
+            fs::rename(&folder, dir.path().join("private")).unwrap();
+            symlink(dir.path().join("private"), &folder).unwrap();
+            let failed = place.put(&right, &book().metadata, &Stop::default());
+            assert!(matches!(failed, Err(Error::Conflict(_))), "{failed:?}");
+            assert_eq!(names(&files(&library)), ["/"]);
         }
     }
 }
