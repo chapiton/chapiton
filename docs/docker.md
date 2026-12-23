@@ -13,10 +13,10 @@ The [README](../README.md#install) says how to start it with one file and one fo
 
 ## Which user, and which folders
 
-`user:` is the one who owns the books on your machine: the command `id` gives the two numbers. The server is never root,
-not even for a moment, so it cannot correct the rights of a folder by itself. If a folder refuses, the log names it, its
-owner, and what to change: `docker compose logs chapiton`. Never use `chown -R` on a whole disk or on a folder that
-other programs use: it takes their files from them.
+`user:` is the one who owns the books on your machine: the command `id` gives the two numbers. The server is this user
+from its start to its end, and it is root only if you write root there. So it cannot correct the rights of a folder by
+itself. If a folder refuses, the log names it, its owner, and what to change: `docker compose logs chapiton`. Never use
+`chown -R` on a whole disk or on a folder that other programs use: it takes their files from them.
 
 If you change `user:` after the first start, `/data` still belongs to the one before. Give it to the new one, here 1001:
 
@@ -113,18 +113,31 @@ and the positions stay.
 - **Update**: write the new version in the compose file, then `docker compose up -d`. The database follows by itself.
   Each version has its number, and there is no `latest`: an older server refuses the database of a newer one, so nobody
   should change version without knowing it.
-- **Back up**: a copy of the database is made each day in `/data/backups`, and the page can make one and download it.
-  `docker compose cp chapiton:/data/backups .` brings them all here, even if Chapiton does not start. Keep one on
-  another disk, and keep it like a password: it holds those of your other programs.
-- **Restore**: the page does it. If the page does not start any more, with the name of one of these copies:
+- **Back up**: a copy of the database is made each day in `/data/backups`, the first one a day after the first start,
+  and the last 7 are kept. `docker compose cp chapiton:/data/backups .` brings them all here, even if Chapiton does not
+  start. Keep one on another disk, and keep it like a password: it holds those of your other programs.
+
+  The page cannot make one yet. To have one now, for example before an update, with the name and the password of an
+  administrator:
+
+  ```bash
+  curl -c cookies.txt -H 'Content-Type: application/json' -d '{"name": "NAME", "password": "PASSWORD"}' \
+    http://127.0.0.1:7733/api/v1/session
+  curl -b cookies.txt -X POST http://127.0.0.1:7733/api/v1/backups
+  rm cookies.txt
+  ```
+
+  It goes into the same folder, and the server never deletes it by itself.
+- **Restore**: the page cannot do it yet either. With the name of one of these copies:
 
   ```bash
   docker compose stop chapiton
-  docker compose run --rm chapiton restore backups/chapiton-20260131-030000.db
+  docker compose run --rm chapiton restore backups/chapiton-20260131-030000-daily.db
   docker compose up -d
   ```
 
-  On a new server, bring the copy there after the `stop`, with
+  Everybody signs in again, with the names and the passwords of the backup. The command says where it put what was there
+  before. On a new server, bring the copy there after the `stop`, with
   `docker compose cp --archive COPY.db chapiton:/data/COPY.db`, then `restore COPY.db`. `--archive` gives the file to
   the user of the server.
 - **Remove**: `docker compose down` keeps everything. **`docker compose down -v` deletes the accounts, the positions and

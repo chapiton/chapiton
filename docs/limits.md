@@ -37,6 +37,8 @@ Cases that were found by trying to break the server, and that are still there. M
   cannot see one that reaches them by a symbolic link or another mount.
 - For somebody who wants a book in French, a release in English is accepted if it comes from a site in French and its
   title does not tell the language. Only the duration and the tags of the files can stop it then.
+- A tracker is its name in Prowlarr. Another site that gets the same name cannot be told from the first one, and has
+  its rule, also the permission for TorBox: take this permission back first.
 - When a private tracker does not give the hash of a torrent, the server does not know that a public site has the same
   one, and may send that one to TorBox.
 

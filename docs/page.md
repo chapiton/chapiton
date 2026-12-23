@@ -52,7 +52,8 @@ API alone does not show. The addresses start with `/api/v1`, and the [design rul
   right book? Then `confirm`, else `next`. `gone` and `download_failed`: qBittorrent lost it, or cannot go on. After a
   repair, `retry` goes on at once.
 - `GET /requests/all` is for the administrator, and has a `detail` too: the program and its problem for `service`, or
-  the folder, or the error.
+  the folder, or the error. With the problem `private_torrent`, TorBox may not have the torrent, and `trackers` names
+  the trackers that do not allow it: each of them has to. Only an administrator gets these names.
 - `disk_failed` also comes when the folder of the library is not the one that is known: `detail` says so, lead to that
   library. The server tries again for about a day, then the request is `stopped`.
 - `GET /requests/all?to_do=true` holds what waits for the administrator, and what has not moved for long. Show the books
@@ -66,6 +67,23 @@ API alone does not show. The addresses start with `/api/v1`, and the [design rul
   unknown fields, so leave out `folders` and `permissions_taken_back`, which only `GET` gives.
 - After a restore, the permissions of the trackers for TorBox are taken back: `permissions_taken_back` says so. Show it
   before somebody saves these settings, because that clears it.
+
+### Trackers
+
+- `GET /requests/trackers` lists them, each with its rule. `PUT /requests/trackers` replaces the rule of one, with
+  `{"name": NAME, "rule": {"programs": ["torbox", "qbittorrent"], "private_to_torbox": false}}`. Without
+  `private_to_torbox` the permission is taken back. Without `rule` the usual one comes back, and this works even when
+  Prowlarr does not answer. The list does need Prowlarr.
+- The name says which tracker it is. The `id` is only shown, and may change.
+- Those that are `gone` come last: Prowlarr has no such name any more, but they had a private torrent or have a rule.
+  `same_number` is the tracker that has the number of a gone one now. It may be its new name, or another site.
+- When a tracker that is gone holds a book back, say: "NAME is not in Prowlarr any more, but this torrent is still
+  private there. May TorBox have the private torrents of NAME? It can cost you your account there." Add `same_number` as
+  its possible new name. A yes is a `PUT` for the name that is gone, with its `programs` as in the list and
+  `"private_to_torbox": true`, then `retry` for the book.
+- A tracker with a new name asks for the permission once more, so say why: "NAME is new here. If you only renamed it,
+  allow it again." A yes counts for one name only. A no for the new name also counts for the one before, if the
+  number is the same.
 
 ## Backups and import
 
