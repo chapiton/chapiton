@@ -2087,6 +2087,23 @@ async fn a_restore_forgets_no_private_torrent() {
     }
 }
 
+/// Nothing but a restore repairs a damaged database.
+#[tokio::test]
+async fn a_site_whose_name_is_damaged_stops_no_restore() {
+    let mut world = World::with(&["prowlarr", "torbox"], on_sites(&[2])).await;
+    let name = world.back_up().await;
+    world.ask(SALT).await;
+    world.until_reason("service").await;
+    world.change("insert into torrent_site values ('0', 2, cast(x'ff' as text), 1)").await;
+    let sites = "select group_concat(indexer) from torrent_site";
+    let data = world.restore_by_command(&name, true);
+    let restored = Db::connect(&data.path().join("chapiton.db")).unwrap();
+    let known: String = restored.query_row(sites, [], |row| row.get(0)).unwrap();
+    assert_eq!(known, "Quiet Pier");
+    world.restore(&name).await;
+    assert_eq!(world.one::<String>(sites).await, "Quiet Pier");
+}
+
 /// Only the search finds its new number. What waits for another site does not put it off.
 #[tokio::test]
 async fn a_limit_does_not_hide_that_another_site_is_gone() {

@@ -76,14 +76,16 @@ pub fn add(t: &Transaction, hash: &str, site: &Site) -> Result<()> {
 }
 
 /// For a backup that takes the place of this content. It does not know what was
-/// learned since.
+/// learned since. This content may be damaged: a row that cannot be read is left out,
+/// because nothing else would ever repair the database.
 pub fn keep(before: &Connection, t: &Transaction) -> Result<()> {
     let mut statement =
         before.prepare("select info_hash, indexer_id, indexer, private from torrent_site")?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        let site = Site { id: row.get(1)?, name: row.get(2)?, private: row.get(3)? };
-        add(t, row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?, &site)?;
+        if let Ok((hash, id, name, private)) = <(String, _, _, _)>::try_from(row) {
+            add(t, &hash, &Site { id, name, private })?;
+        }
     }
     Ok(())
 }
