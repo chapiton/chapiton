@@ -1247,11 +1247,19 @@ fn is_free(t: &Transaction, id: i64, program: Program, remote: &str) -> Result<b
     if !t.prepare_cached(sql)?.exists([id])? {
         return Ok(false);
     }
+    // A torrent may have two numbers in qBittorrent, "a-b", and a magnet may only
+    // tell one of them.
     let is_used = t
         .prepare_cached(
-            "select 1 from download where remote_id = ?1 and program = ?2 and state <> 'leaving'",
+            "select 1 from download where program = ?2 and state <> 'leaving' and (remote_id = ?1
+                 or exists (select 1 from json_each(?3) where value <> ''
+                     and instr('-' || remote_id || '-', '-' || value || '-') > 0))",
         )?
-        .exists(params![remote, name(program)])?;
+        .exists(params![
+            remote,
+            name(program),
+            serde_json::to_string(&remote.split('-').collect::<Vec<_>>())?
+        ])?;
     if is_used || remote.is_empty() {
         // The number may have come since this one was read.
         let sql = "delete from download where id = ?1 and remote_id = ?2";

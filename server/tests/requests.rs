@@ -2259,16 +2259,21 @@ async fn a_request_that_is_taken_back_while_its_download_starts_leaves_nothing()
 
 #[tokio::test]
 async fn what_two_requests_need_stays_for_the_second_one() {
-    // Both books are in the same torrent.
-    let world = World::start(vec![known("Good one", 'a')]).await;
-    let first = world.ask("B0BOOK0001").await;
-    let second = world.ask("B0BOOK0002").await;
-    world.until("(select count(*) = 2 from download where state = 'active')").await;
-    world.post(&format!("/requests/{first}/refuse"), json!({})).await;
-    world.until("(select count(*) = 1 from download)").await;
-    assert_eq!(world.programs(|programs| programs.count("qbittorrent delete")), 0);
-    world.programs(|programs| programs.finish('a'));
-    world.until(&format!("(select state = 'done' from request where id = {second})")).await;
+    // Both books are in the same torrent. The second time a site gave its file,
+    // which tells one more number than a magnet.
+    for more in ["".to_owned(), format!("-{}", hash('9'))] {
+        let world = World::start(vec![known("Good one", 'a')]).await;
+        let first = world.ask("B0BOOK0001").await;
+        let second = world.ask("B0BOOK0002").await;
+        world.until("(select count(*) = 2 from download where state = 'active')").await;
+        let sql = "update download set remote_id = remote_id || ";
+        world.change(&format!("{sql}'{more}' where request_id = {second}")).await;
+        world.post(&format!("/requests/{first}/refuse"), json!({})).await;
+        world.until("(select count(*) = 1 from download)").await;
+        assert_eq!(world.programs(|programs| programs.count("qbittorrent delete")), 0, "{more}");
+        world.programs(|programs| programs.finish('a'));
+        world.until(&format!("(select state = 'done' from request where id = {second})")).await;
+    }
 }
 
 #[tokio::test]
