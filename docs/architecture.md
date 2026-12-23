@@ -54,8 +54,8 @@ library, and that a small home machine does not notice.
 
 - **The number of what was removed never comes back.** SQLite gives the last number again, and a phone that was offline,
   a page that stayed open or a scan that runs would change what came after. So accounts, sessions, libraries, their
-  folders, books, files, bookmarks, lists and jobs have `autoincrement`. People, series and sittings do not: nothing is
-  changed by their number. A test asks for this choice for each new table.
+  folders, books, files, bookmarks, lists, jobs, requests and downloads have `autoincrement`. People, series and
+  sittings do not: nothing is changed by their number. A test asks for this choice for each new table.
 - **After a restore the next numbers start above the date**, in milliseconds, times 16. The backup does not know what
   was given after it, and the database that knows may be lost. The server never gives 16 numbers in a millisecond, so
   none is ever higher than the date. A web page still reads these numbers exactly.
