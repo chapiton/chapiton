@@ -27,24 +27,26 @@ It does the work of a library, of a player and of a request manager. What it mus
 - A position is never lost, and is the same on every device.
 - A doubt never deletes: a disk that is away, a file that cannot be read or a folder that looks different removes
   nothing.
-- A doubt is private: a torrent goes to TorBox only when every tracker known to have it allows it.
+- A doubt is private: a torrent goes to TorBox only when the administrator allowed it for every private tracker that is
+  known to have it.
 - A tracker that says "too many" is left alone by all the books.
 - A book that is already there is never fetched again.
-- At rest it takes less than 8 MiB of memory, and less than 16 with 16 people who listen, for 10,000 books. On Linux
-  arm64 it is about 9 and 14: the first limit is not kept yet, and it is not raised.
+- At rest it takes less than 8 MiB of memory, and less than 16 while 16 people go through the library, for 10,000 books.
+  On Linux arm64 it is about 9 and 14: the first limit is not kept yet, and it is not raised.
 
 It must be easy to install: one container, one folder of books, and everything else chosen in the page. Nothing is set
 in a file that can be found by itself or tested with a button.
 
-The apps of Audiobookshelf are not supported. People and their positions can be imported from it.
+The apps of Audiobookshelf are not supported. People, their positions and their bookmarks can be imported from it.
 
 [Problems to avoid](lessons.md) says what each step must not get wrong, and [known limits](limits.md) what is still
 wrong in rare cases.
 
 ## Container image
 
-One static program, any user but never root, on a read-only system. No version is published before the page can sign
-in. Versions are exact: there is no `latest`, because an older server refuses the database of a newer one.
+One static program, on a read-only system. It works under any user, and is not root unless somebody asks for it. No
+version is published before the page can sign in. Versions are exact: there is no `latest`, because an older server
+refuses the database of a newer one.
 
 ## Page
 
