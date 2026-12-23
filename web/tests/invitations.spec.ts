@@ -1,0 +1,166 @@
+import type { Page } from '@playwright/test';
+import { addAuthenticator, call, expect, password, setUp, test } from './chapiton.ts';
+
+test.beforeEach(({ chapiton }) => {
+	test.skip(!chapiton.knowsPasskeys, 'this server does not know the invitations');
+});
+
+const linkOf = (code: string) => `/invitation#${code}`;
+
+const linkOn = (page: Page) => page.getByText(/\/invitation#/).innerText();
+
+test('somebody new, from the link to the home page', async ({ page, chapiton, visitor }) => {
+	await setUp(page, chapiton);
+	await page.goto('/settings/people');
+	await page.getByRole('button', { name: 'Inviter quelqu’un' }).click();
+	await page.getByLabel('Son nom').fill('Jeanne');
+	await page.getByRole('button', { name: 'Créer le lien' }).click();
+	await expect(page.getByRole('heading', { name: 'Le lien pour Jeanne est prêt' })).toBeFocused();
+	const link = await linkOn(page);
+	await page.getByRole('link', { name: 'Personnes' }).click();
+	await expect(page.getByRole('button', { name: 'Annuler Jeanne' })).toBeVisible();
+
+	// The code is nowhere to be seen, even before the server answers, and loading
+	// the page again keeps it.
+	await visitor.route('**/api/v1/invitation/look', () => {});
+	await visitor.goto(link);
+	await expect(visitor).toHaveURL('/invitation');
+	await visitor.unroute('**/api/v1/invitation/look');
+	await visitor.reload();
+	await expect(visitor.getByRole('heading', { name: /^Zoé vous invite/ })).toBeVisible();
+	const name = visitor.getByLabel('Votre nom');
+	await expect(name).toHaveValue('Jeanne');
+
+	// A name that is taken does not use the invitation up.
+	await name.fill('Zoé');
+	await visitor.getByRole('button', { name: 'Choisir un mot de passe' }).click();
+	await visitor.getByLabel('Mot de passe').fill(password);
+	await visitor.getByRole('button', { name: 'Créer mon compte' }).click();
+	await expect(name).toHaveAccessibleDescription(/Quelqu’un porte déjà ce nom/);
+	await name.fill('Jeanne');
+	await visitor.getByRole('button', { name: 'Choisir un mot de passe' }).click();
+	await visitor.getByRole('button', { name: 'Créer mon compte' }).click();
+	await expect(visitor.getByRole('heading', { name: 'Accueil' })).toBeVisible();
+	await visitor.goBack();
+	await expect(visitor.getByRole('heading', { name: 'Accueil' })).toBeVisible();
+
+	// Jeanne is not an administrator.
+	await visitor.goto('/settings');
+	await expect(
+		visitor.getByRole('heading', { name: 'Cette page n’est pas pour vous' })
+	).toBeVisible();
+
+	await page.reload();
+	await expect(page.getByRole('link', { name: /Jeanne/ })).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Invitations' })).toBeHidden();
+});
+
+test('the link goes to another app, or is copied', async ({ page, chapiton }) => {
+	await page.addInitScript(() => {
+		navigator.share = async ({ url } = {}) => {
+			document.title = url ?? '';
+		};
+	});
+	await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+	await setUp(page, chapiton);
+	await page.goto('/settings/people');
+	await page.getByRole('button', { name: 'Inviter quelqu’un' }).click();
+	await page.getByLabel('Son nom').fill('Jeanne');
+	await page.getByRole('button', { name: 'Créer le lien' }).click();
+	const link = await linkOn(page);
+	await page.getByRole('button', { name: 'Envoyer le lien' }).click();
+	await expect(page).toHaveTitle(link);
+	await page.getByRole('button', { name: 'Copier le lien' }).click();
+	await expect(page.getByText('Lien copié')).toBeVisible();
+	expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(link);
+});
+
+test('a link that was used', async ({ page, chapiton, visitor }) => {
+	await setUp(page, chapiton);
+	const { code } = await call<{ code: string }>(page, 'POST', '/invitations', { name: 'Jeanne' });
+	await call(visitor, 'POST', '/invitation', { code, name: 'Jeanne', password });
+	await visitor.context().clearCookies();
+	await visitor.goto(linkOf(code));
+	await expect(visitor.getByRole('heading', { name: 'Ce lien ne marche plus' })).toBeVisible();
+	await visitor.getByRole('link', { name: 'J’ai déjà un compte' }).click();
+	await expect(visitor).toHaveURL('/sign-in');
+});
+
+test('a link that is used while the page is open', async ({ page, chapiton, visitor }) => {
+	await setUp(page, chapiton);
+	const { code } = await call<{ code: string }>(page, 'POST', '/invitations', { name: 'Jeanne' });
+	await visitor.goto(linkOf(code));
+	await visitor.getByRole('button', { name: 'Choisir un mot de passe' }).click();
+	await call(page, 'POST', '/invitation', { code, name: 'Jeanne', password });
+	await visitor.getByLabel('Mot de passe').fill(password);
+	await visitor.getByRole('button', { name: 'Créer mon compte' }).click();
+	await expect(visitor.getByRole('heading', { name: 'Ce lien ne marche plus' })).toBeVisible();
+});
+
+test('somebody who lost their way in comes back with a passkey', async ({
+	page,
+	chapiton,
+	visitor
+}) => {
+	await setUp(page, chapiton);
+	const { code: first } = await call<{ code: string }>(page, 'POST', '/invitations', { name: '' });
+	await call(visitor, 'POST', '/invitation', { code: first, name: 'Jeanne', password });
+	await visitor.context().clearCookies();
+
+	await page.goto('/settings/people');
+	await page.getByRole('link', { name: /Jeanne/ }).click();
+	await expect(page.getByText(/ses anciennes clés d’accès/)).toBeVisible();
+	await page.getByRole('button', { name: 'Créer un nouveau lien' }).click();
+	const link = await linkOn(page);
+
+	await addAuthenticator(visitor);
+	await visitor.goto(link);
+	await expect(visitor.getByRole('heading', { name: 'Bon retour, Jeanne' })).toBeVisible();
+	await expect(visitor.getByText(/Vos anciennes clés d’accès/)).toBeVisible();
+	await expect(visitor.getByLabel('Votre nom')).toBeHidden();
+	await visitor.getByRole('button', { name: 'Créer une clé d’accès' }).click();
+	await expect(visitor.getByRole('heading', { name: 'Accueil' })).toBeVisible();
+});
+
+test('closed first, and only then removed', async ({ page, chapiton, visitor }) => {
+	await setUp(page, chapiton);
+	const { code } = await call<{ code: string }>(page, 'POST', '/invitations', { name: '' });
+	await call(visitor, 'POST', '/invitation', { code, name: 'Jeanne', password });
+
+	await page.goto('/settings/people');
+	await page.getByRole('link', { name: /Jeanne/ }).click();
+	await expect(page.getByRole('button', { name: 'Supprimer le compte' })).toBeHidden();
+	await page.getByRole('button', { name: 'Fermer le compte' }).click();
+	await expect(page.getByRole('heading', { name: 'Compte fermé' })).toBeVisible();
+	await visitor.goto('/');
+	await expect(visitor).toHaveURL('/sign-in');
+
+	await page.getByRole('button', { name: 'Rouvrir le compte' }).click();
+	await page.getByRole('button', { name: 'Fermer le compte' }).click();
+	await page.getByRole('button', { name: 'Supprimer le compte' }).click();
+	await expect(page.getByRole('dialog')).toContainText('ses signets et ses listes seront perdus');
+	await page.getByRole('button', { name: 'Annuler' }).click();
+	await page.getByRole('button', { name: 'Supprimer le compte' }).click();
+	await page.getByRole('button', { name: 'Supprimer pour toujours' }).click();
+	await expect(page).toHaveURL('/settings/people');
+	await expect(page.getByRole('link', { name: /Jeanne/ })).toBeHidden();
+});
+
+test('an invitation that is cancelled, and what a new password ends', async ({
+	page,
+	chapiton,
+	visitor
+}) => {
+	await setUp(page, chapiton);
+	const { code } = await call<{ code: string }>(page, 'POST', '/invitations', { name: 'Marcel' });
+	await page.goto('/account');
+	await page.getByRole('button', { name: 'Changer' }).click();
+	await expect(page.getByText('Les invitations que vous avez envoyées')).toBeVisible();
+	await expect(page.getByText('Vos autres appareils devront se connecter')).toBeHidden();
+
+	await page.goto('/settings/people');
+	await page.getByRole('button', { name: 'Annuler Marcel' }).click();
+	await expect(page.getByRole('heading', { name: 'Invitations' })).toBeHidden();
+	await visitor.goto(linkOf(code));
+	await expect(visitor.getByRole('heading', { name: 'Ce lien ne marche plus' })).toBeVisible();
+});

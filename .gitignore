@@ -3,6 +3,7 @@
 node_modules
 /web/.svelte-kit
 /web/build
+/web/test-results
 .DS_Store
 .idea
 .env
