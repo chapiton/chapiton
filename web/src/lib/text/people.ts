@@ -21,6 +21,8 @@ export const text = inLanguage({
 		theirName: 'Son nom',
 		theirNameHint: 'Pour vous y retrouver. Cette personne pourra le changer.',
 		createLink: 'Créer le lien',
+		tooManyLinks:
+			'Il y a déjà 200 invitations en attente. Annulez-en une dans « Personnes », puis réessayez.',
 		linkReady: (name: string) => `Le lien pour ${name} est prêt`,
 		linkText:
 			'Envoyez-le à cette personne, et à personne d’autre. Elle choisira elle-même comment se connecter.',
@@ -82,6 +84,7 @@ export const text = inLanguage({
 		theirName: 'Their name',
 		theirNameHint: 'So that you know who it is. They can change it.',
 		createLink: 'Create the link',
+		tooManyLinks: '200 invitations are waiting already. Cancel one in “People”, then try again.',
 		linkReady: (name) => `The link for ${name} is ready`,
 		linkText: 'Send it to this person, and to nobody else. They will choose how they sign in.',
 		once: 'It works once, for 7 days.',

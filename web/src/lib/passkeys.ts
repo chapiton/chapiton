@@ -1,9 +1,9 @@
 import { isRedirect } from '@sveltejs/kit';
-import { addPasskey, myChallenge, type Challenge, type User } from '#lib/api/account.ts';
+import { addPasskey, myChallenge, proofEnds, type Challenge, type User } from '#lib/api/account.ts';
 import { ApiError } from '#lib/api/client.ts';
 import { device } from '#lib/device.ts';
 import { remember } from '#lib/known.ts';
-import { proveFirst } from '#lib/proof.svelte.ts';
+import { askForProof } from '#lib/proof.svelte.ts';
 
 // What travels is base64url without padding.
 
@@ -94,12 +94,21 @@ export async function use(challenge: string, ids: string[] = []): Promise<Assert
 }
 
 /** The device made it for nothing, and may keep it: see `failure`. */
-export class UnusedPasskey extends Error {}
+export class UnusedPasskey extends Error {
+	/** Of the server. */
+	readonly reason: string;
 
-/** Whether the server answered no. After a silence, or an error of its own, it may
- * know the passkey all the same: then nothing is taken off the device. */
+	constructor(reason = '') {
+		super('the server refused a new passkey');
+		this.reason = reason;
+	}
+}
+
+/** Whether the new passkey opens nothing, for sure. After a silence, or an error of its
+ * own, the server may have it; `known` says that it has. Then it stays on the device. */
 export const isRefused = (error: unknown) =>
-	!(error instanceof ApiError) || (error.status > 0 && error.status < 500);
+	!(error instanceof ApiError) ||
+	(error.status > 0 && error.status < 500 && error.reason !== 'known');
 
 // Few browsers know these two. The others keep the passkey, with its first name.
 
@@ -118,16 +127,21 @@ export const rename = (handle: string, name: string) =>
 		displayName: name
 	}).catch(() => {});
 
-/** A new passkey on this device, for whoever is signed in. */
+/** The server gives five minutes to make a passkey, and may want a proof after them. */
+const TO_MAKE_ONE_MS = 5 * 60_000;
+
+/** A new passkey on this device, for whoever is signed in. The proof comes first: the
+ * device keeps the passkey even when the server refuses it. */
 export async function addMine(user: User) {
-	await proveFirst();
+	if ((await proofEnds()) < Date.now() + TO_MAKE_ONE_MS) await askForProof();
 	const passkey = await create(user.name, await myChallenge());
 	try {
 		await addPasskey(passkey);
 	} catch (error) {
 		if (!isRefused(error)) throw error;
 		forget(passkey);
-		throw isRedirect(error) ? error : new UnusedPasskey();
+		if (isRedirect(error)) throw error;
+		throw new UnusedPasskey(error instanceof ApiError ? error.reason : '');
 	}
 	remember(user, { passkey: passkey.credential_id });
 }

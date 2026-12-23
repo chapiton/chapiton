@@ -40,6 +40,8 @@ export const text = inLanguage({
 			'Le disque du serveur est plein. Prévenez la personne qui s’occupe de Chapiton chez vous.',
 		broken: 'Cela n’a pas marché. Réessayez dans un instant.',
 		hasPasskey: 'Cet appareil a déjà une clé d’accès pour vous. Il n’y a rien à faire.',
+		tooManyKeys: 'Vous avez déjà 20 clés d’accès. Retirez-en une, puis réessayez.',
+		keyIsKnown: 'Cette clé d’accès ouvre déjà un compte. Vous pouvez entrer avec elle.',
 		keyStays:
 			'La clé d’accès que vous venez de créer n’ouvre rien. Si elle est restée dans les mots de passe de cet appareil, vous pouvez l’y supprimer.',
 
@@ -84,6 +86,8 @@ export const text = inLanguage({
 		diskFull: 'The disk of the server is full. Tell the person who looks after Chapiton.',
 		broken: 'This did not work. Try again in a moment.',
 		hasPasskey: 'This device already has a passkey for you. There is nothing to do.',
+		tooManyKeys: 'You already have 20 passkeys. Remove one, then try again.',
+		keyIsKnown: 'This passkey already opens an account. You can sign in with it.',
 		keyStays:
 			'The passkey that you just made opens nothing. If it is still in the passwords of this device, you can remove it there.',
 
@@ -100,11 +104,15 @@ export const text = inLanguage({
 /** The sentence for an error that the caller did not expect. */
 export function failure(error: unknown): string {
 	if (error instanceof DOMException && error.name === 'InvalidStateError') return text.hasPasskey;
-	if (error instanceof UnusedPasskey) return `${text.broken} ${text.keyStays}`;
+	if (error instanceof UnusedPasskey) {
+		const why = error.reason === 'too_many' ? text.tooManyKeys : text.broken;
+		return `${why} ${text.keyStays}`;
+	}
 	if (!(error instanceof ApiError)) {
 		console.error(error);
 		return text.broken;
 	}
+	if (error.reason === 'known') return text.keyIsKnown;
 	switch (error.status) {
 		case 0:
 			return error.reason === 'maybe_done' ? text.maybeDone : text.noAnswer;

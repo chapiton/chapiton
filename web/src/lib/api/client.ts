@@ -58,10 +58,13 @@ async function call<T>(
 	const response = await fetcher(`${server}/api/v1${path}`, request).catch(() => null);
 	if (response?.status === 204) return undefined as T;
 	const answer = await response?.json().catch(() => null);
-	// Without JSON, the answer comes from what stands in front of the server.
-	if (!response || !answer) throw new ApiError(0, 'no answer', silence);
+	// Without JSON, the answer comes from what stands in front of the server. Only 405 is
+	// its own: an older one does not know this request.
+	if (!response || (!answer && response.status !== 405)) {
+		throw new ApiError(0, 'no answer', silence);
+	}
 	if (response.ok) return answer;
-	const { error, reason } = answer;
+	const { error, reason } = answer ?? { error: 'no such request' };
 	if (reason === 'signed_out') signInFirst();
 	if (reason === 'proof') {
 		// Whoever went elsewhere in the meantime does not want it any more.

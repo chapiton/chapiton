@@ -21,10 +21,13 @@
 	let removing = $state(false);
 
 	const makeLink = () =>
-		work.run(async () => {
-			({ code } = await invite({ user: person.id }));
-			await goto(page.url.href, { state: { step: 'link' } });
-		});
+		work.run(
+			async () => {
+				({ code } = await invite({ user: person.id }));
+				await goto(page.url.href, { state: { step: 'link' } });
+			},
+			{ link: ({ reason }) => reason === 'too_many' && text.tooManyLinks }
+		);
 
 	const setClosed = (closed: boolean) =>
 		work.run(async () => {
@@ -47,7 +50,7 @@
 	<InvitationLink name={person.name} {code} />
 {:else}
 	<Screen title={person.name} back="/settings/people" above={text.people}>
-		<Problem text={work.problem} />
+		<Problem text={work.wrong.link ?? work.problem} />
 		{#if person.id === data.user.id}
 			<p>{text.yourself}</p>
 			<Button kind="other" href="/account">{common.mySignIn}</Button>

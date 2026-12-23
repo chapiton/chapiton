@@ -90,7 +90,11 @@
 
 {#if asking}
 	<Dialog title={text.invite} onclose={() => (asking = false)}>
-		<form onsubmit={making.submit(make)}>
+		<form
+			onsubmit={making.submit(make, {
+				link: ({ reason }) => reason === 'too_many' && text.tooManyLinks
+			})}
+		>
 			<Field
 				label={text.theirName}
 				hint={text.theirNameHint}
@@ -100,7 +104,7 @@
 				maxlength={64}
 				autocomplete="off"
 			/>
-			<Problem text={making.problem} />
+			<Problem text={making.wrong.link ?? making.problem} />
 			<Button type="submit" busy={making.busy}>{text.createLink}</Button>
 			<Button kind="other" onclick={() => (asking = false)}>{common.cancel}</Button>
 		</form>

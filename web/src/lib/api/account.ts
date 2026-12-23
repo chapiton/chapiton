@@ -1,7 +1,6 @@
 import { isRedirect } from '@sveltejs/kit';
 import { device } from '#lib/device.ts';
 import type { Assertion, NewPasskey } from '#lib/passkeys.ts';
-import { proved } from '#lib/proof.svelte.ts';
 import { ApiError, ask, get, send } from './client.ts';
 
 type Fetch = typeof fetch;
@@ -54,13 +53,6 @@ export interface Session {
 	current: boolean;
 }
 
-/** Notes when the person last showed who they are. */
-async function proving<T>(answer: Promise<T>) {
-	const received = await answer;
-	proved();
-	return received;
-}
-
 // Without an account
 
 export const setup = (fetcher?: Fetch) => get<{ needed: boolean }>('/setup', { fetcher });
@@ -76,16 +68,16 @@ export const checkCode = (code: string) =>
 export const challenge = () => ask<Challenge>('/passkeys/challenge', {});
 
 export const setUp = (code: string, name: string, way: NewWayIn) =>
-	proving(send<SignedIn>('POST', '/setup', { code, name, device, ...way }));
+	send<SignedIn>('POST', '/setup', { code, name, device, ...way });
 
 export const signIn = (way: { name: string; password: string } | { passkey: Assertion }) =>
-	proving(ask<SignedIn>('/session', { device, ...way }));
+	ask<SignedIn>('/session', { device, ...way });
 
 export const lookAtInvitation = (code: string, fetcher?: Fetch) =>
 	ask<Invitation>('/invitation/look', { code }, { fetcher });
 
 export const acceptInvitation = (code: string, name: string, way: NewWayIn) =>
-	proving(send<SignedIn>('POST', '/invitation', { code, name, device, ...way }));
+	send<SignedIn>('POST', '/invitation', { code, name, device, ...way });
 
 // Signed in
 
@@ -113,8 +105,20 @@ export const addPasskey = (passkey: NewPasskey) => send<Passkey>('POST', '/me/pa
 
 export const removePasskey = (id: number) => send('DELETE', `/me/passkeys/${id}`);
 
+/** Until when the server takes the last proof, in milliseconds. 0 when it wants one. */
+export async function proofEnds() {
+	try {
+		const { until } = await get<{ until: number | null }>('/me/proof');
+		return (until ?? 0) * 1000;
+	} catch (error) {
+		// An older server does not say it: it may want one.
+		if (error instanceof ApiError && [404, 405].includes(error.status)) return 0;
+		throw error;
+	}
+}
+
 export const prove = (way: { password: string } | { passkey: Assertion }) =>
-	proving(ask('/me/proof', way));
+	ask('/me/proof', way);
 
 /** `current` is left out by somebody who has no password yet. */
 export const changePassword = (change: { current?: string; new: string }) =>
