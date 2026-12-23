@@ -125,8 +125,8 @@ library, and that a small home machine does not notice.
   starts, and a test measures the worst files. One of 470 kB went over its points a hundred times, which took 25
   seconds. The 24 MiB are above the budget on purpose: everybody sees a missing cover every day, and nobody sees a peak
   of one second during a scan. Above the limit the page gets the picture as it is, or nothing if it is inside a sound
-  file. The tags of an Ogg file are read in one piece, so a cover that is too large there still takes up to 28 MiB while
-  the other tags are read.
+  file. The tags of an Ogg file are read in one piece, so the covers that are too large there still take about 40 MiB
+  while the other tags are read.
 - The watcher only makes the page right sooner. Network shares say nothing, so every library is scanned every six hours.
   It adds jobs and writes nothing else.
 - **A start and a restore scan everything at once.** The disk went on without the database, and the backups have no
