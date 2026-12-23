@@ -3593,6 +3593,30 @@ async fn a_restore_never_removes_what_was_leaving_in_the_backup() {
     }
 }
 
+/// The other systems only say it when a book comes.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_settings_say_which_folder_refuses_books() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let world = World::start(Vec::new()).await;
+    let shown = async || {
+        let (_, settings) = world.admin(Method::GET, "/requests/settings", Value::Null).await;
+        settings["folders"][0].clone()
+    };
+    let folder = shown().await;
+    assert_eq!(folder["read_only"], false);
+    let path = Path::new(folder["path"].as_str().unwrap());
+    let before = fs::read_dir(path).unwrap().count();
+    let allow = |mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o500);
+    assert_eq!(shown().await["read_only"], true);
+    let (_, saved) = world.admin(Method::PUT, "/requests/settings", json!({})).await;
+    allow(0o700);
+    assert_eq!(saved["folders"][0]["read_only"], true);
+    assert_eq!(fs::read_dir(path).unwrap().count(), before, "something was left there");
+}
+
 /// Its owner can lose their account for ever. Only the content that the restore
 /// replaces knew whether the permission still stood.
 #[tokio::test]

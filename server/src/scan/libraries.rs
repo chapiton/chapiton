@@ -87,14 +87,14 @@ pub async fn create(
     State(app): State<App>,
     Json(new): Json<New>,
 ) -> Result<(StatusCode, Json<Library>)> {
-    let library = add(&app, new).await?;
+    let library = add(&app, new, true).await?;
     app.jobs.wake();
     Ok((StatusCode::CREATED, Json(library)))
 }
 
-async fn add(app: &App, new: New) -> Result<Library> {
+async fn add(app: &App, new: New, must_exist: bool) -> Result<Library> {
     let name = checked_name(&new.name)?;
-    let folders = Folders::check(app, None, new.folders).await?;
+    let folders = Folders::check(app, None, new.folders, must_exist).await?;
     app.db
         .write(move |t| {
             let sql = "insert into library (name, created_at) values (?1, ?2) returning id";
@@ -105,7 +105,9 @@ async fn add(app: &App, new: New) -> Result<Library> {
         .await
 }
 
-/// The first library, if there is none yet.
+/// The first library, if there is none yet. Its folder may be missing, as when a container starts
+/// without the volume of the books: the page then shows what each scan says of it, and the books
+/// come once it is there.
 pub async fn create_first(app: &App, books: &FilePath) -> Result<()> {
     let sql = "select exists (select 1 from library)";
     if app.db.read(move |c| Ok(c.query_row(sql, [], |row| row.get(0))?)).await? {
@@ -115,7 +117,7 @@ pub async fn create_first(app: &App, books: &FilePath) -> Result<()> {
     let path = path.to_str().ok_or(NO_FOLDER)?.to_owned();
     let name = path.rsplit('/').find(|name| !name.is_empty()).unwrap_or(&path).to_owned();
     let name = name.chars().take(MAX_NAME).collect();
-    add(app, New { name, folders: vec![path] }).await?;
+    add(app, New { name, folders: vec![path] }, false).await?;
     Ok(())
 }
 
@@ -133,7 +135,7 @@ pub async fn change(
 ) -> Result<Json<Library>> {
     let name = change.name.as_deref().map(checked_name).transpose()?;
     let folders = match change.folders {
-        Some(folders) => Some(Folders::check(&app, Some(id), folders).await?),
+        Some(folders) => Some(Folders::check(&app, Some(id), folders, true).await?),
         None => None,
     };
     let library = app
@@ -169,13 +171,18 @@ struct Folders {
 }
 
 impl Folders {
-    async fn check(app: &App, library: Option<i64>, paths: Vec<String>) -> Result<Self> {
+    async fn check(
+        app: &App,
+        library: Option<i64>,
+        paths: Vec<String>,
+        must_exist: bool,
+    ) -> Result<Self> {
         if !(1..=MAX_FOLDERS).contains(&paths.len()) {
             return Err(Error::BadRequest("a library has 1 to 20 folders"));
         }
         let known = app.db.read(all_folders).await?;
         let data_dir = Arc::clone(&app.data_dir);
-        blocking(move || Self::check_now(library, &paths, known, &data_dir)).await
+        blocking(move || Self::check_now(library, &paths, known, &data_dir, must_exist)).await
     }
 
     fn check_now(
@@ -183,6 +190,7 @@ impl Folders {
         paths: &[String],
         known: Vec<(i64, String)>,
         data_dir: &FilePath,
+        must_exist: bool,
     ) -> Result<Self> {
         let real = |path: &str| fs::canonicalize(path).unwrap_or_else(|_| path.into());
         let others = known.iter().filter(|(id, _)| Some(*id) != library);
@@ -194,7 +202,7 @@ impl Folders {
             // A folder that the library has already may be on a disk that is
             // not there today.
             let is_known = known.iter().any(|(id, known)| Some(*id) == library && *known == path);
-            if !is_known && fs::read_dir(&path).is_err() {
+            if must_exist && !is_known && fs::read_dir(&path).is_err() {
                 return Err(NO_FOLDER);
             }
             let real = real(&path);

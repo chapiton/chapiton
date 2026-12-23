@@ -1,14 +1,22 @@
 use std::{
     ffi::OsString,
-    fs::{File, TryLockError},
-    io::{IsTerminal, Read, Write},
+    fs::{self, File, TryLockError},
+    io::{self, IsTerminal, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
     path::Path,
     process::ExitCode,
     time::Duration,
 };
 
-use chapiton::{accounts, app::App, backup, config::Config, db::Db, http, jobs, scan};
+use chapiton::{
+    access::refused,
+    accounts,
+    app::App,
+    backup,
+    config::Config,
+    db::{self, Db},
+    http, jobs, scan,
+};
 use tokio::{
     signal::unix::{SignalKind, signal},
     time::timeout,
@@ -74,9 +82,11 @@ fn serve() -> Outcome {
 /// Two servers in one folder would do every job twice. The system takes the lock
 /// back when the process ends, however it ends.
 fn lock(data_dir: &Path) -> Result<File, Box<dyn std::error::Error>> {
-    std::fs::create_dir_all(data_dir)?;
+    let why = |path: &Path, error: &io::Error| refused(path, Some(data_dir), error);
+    fs::create_dir_all(data_dir).map_err(|error| why(data_dir, &error))?;
     let path = data_dir.join("chapiton.lock");
-    let file = File::options().write(true).create(true).truncate(false).open(path)?;
+    let file = File::options().write(true).create(true).truncate(false).open(&path);
+    let file = file.map_err(|error| why(&path, &error))?;
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
@@ -84,6 +94,16 @@ fn lock(data_dir: &Path) -> Result<File, Box<dyn std::error::Error>> {
         }
         Err(TryLockError::Error(error)) => {
             tracing::warn!(%error, "this disk has no locks: never start two servers on it");
+        }
+    }
+    // Another user may have written them, for example root. SQLite would only say that it cannot
+    // open the database. Nothing else has them open: that would lose its locks.
+    for path in db::with_logs(&data_dir.join(DATABASE)) {
+        match File::options().write(true).open(&path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(why(&path, &error).into());
+            }
+            _ => {}
         }
     }
     Ok(file)

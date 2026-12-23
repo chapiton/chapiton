@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{State, flow};
 use crate::{
-    Error, Result,
+    Error, Result, access,
     app::App,
     services::{Program, prowlarr},
     settings,
@@ -154,6 +154,19 @@ struct Folder {
     id: i64,
     library: String,
     path: String,
+    /// The disk refuses the books that people ask for. All the rest works.
+    read_only: bool,
+}
+
+/// Asks the disks, which may take a while.
+async fn with_rights(mut shown: Shown) -> Result<Json<Shown>> {
+    let asked = tokio::task::spawn_blocking(move || {
+        for folder in &mut shown.folders {
+            folder.read_only = !access::can_write(folder.path.as_ref());
+        }
+        Json(shown)
+    });
+    asked.await.map_err(|_| Error::Interrupted)
 }
 
 fn shown(connection: &Connection) -> Result<Shown> {
@@ -162,7 +175,8 @@ fn shown(connection: &Connection) -> Result<Shown> {
          join library on library.id = library_id order by name, path",
     )?;
     let folders = statement.query_map([], |row| {
-        Ok(Folder { id: row.get(0)?, library: row.get(1)?, path: row.get(2)? })
+        let (id, library, path) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        Ok(Folder { id, library, path, read_only: false })
     })?;
     Ok(Shown {
         settings: read(connection)?,
@@ -172,7 +186,7 @@ fn shown(connection: &Connection) -> Result<Shown> {
 }
 
 pub async fn show(AppState(app): AppState<App>) -> Result<Json<Shown>> {
-    app.db.read(shown).await.map(Json)
+    with_rights(app.db.read(shown).await?).await
 }
 
 /// What is left out goes back to its usual value.
@@ -205,7 +219,7 @@ pub async fn change(
         })
         .await?;
     app.jobs.wake();
-    Ok(Json(shown))
+    with_rights(shown).await
 }
 
 #[derive(Serialize)]

@@ -17,6 +17,9 @@ library, and that a small home machine does not notice.
   with the scan and the backup of the day and the rest after them, then 16 clients that read the list, search and open
   books. Each has its line, because a job counts in the budget too. CI refuses a change that goes over the budget. To
   raise the limit, say why in the commit.
+- **The image is built with musl.** On 10,000 books the server takes 3 MiB less than with glibc, at rest and at most, and
+  a page takes 1 ms more. Closing the readers that rest saves 1 MiB more, but a page then takes three times as long.
+- The folders of single books are watched only if all of them fit in the limit: 2,000 folders cost 1.4 MiB.
 - On a Mac the bench shows more than on Linux. The certificates and the watch of the folders load frameworks of the
   system, about 5 MiB, and its allocator keeps most of what a job gave back.
 
@@ -116,13 +119,15 @@ library, and that a small home machine does not notice.
   are compared as a whole.** No rule tells a note, "(version longue)", from what makes another book, "(1 of 5)".
 - **A scan never deletes a book.** Without its files it is missing, and it waits for them.
 - **A folder of a library is recognised, not guessed.** `shelve` leaves a hidden file with a number in it,
-  `.chapiton-library`, before the first book that it writes. The scan puts this number in the database (`folder.{id}` in
+  `.chapiton-library`, before the first book that it writes. This number goes in the database (`folder.{id}` in
   `setting`), always after the file, so that a crash never leaves a number without its file. From then on the folder is
   the right one if it has the number, even with nothing else in it. If not, its disk is away or is another one: no book
   is missing, and nothing is written (`scan/identity.rs`).
 - The file goes with the folder to a new disk. A number that the database does not know is learned, for a backup from
-  before it. A folder without a number, because Chapiton only reads it, has one sign: empty, its disk may be away. A
-  number alone is as good as nothing there: it may be under the disk. Only a file has a number, not a link or a pipe.
+  before it. If the folder should have books, one of them must be there, with its size: the number may be the one of
+  another server, or be under a disk that left. A folder without a number, because Chapiton only reads it, has one sign:
+  empty, its disk may be away.
+- Only a file has a number, not a link or a pipe. One that says nothing stays until an administrator accepts the folder.
 - The scan then says `folder_empty` or `folder_unknown`. After a copy without the hidden files, or when somebody emptied
   the folder, an administrator accepts it as it is with `POST /libraries/{id}/accept`. The database takes the number of
   the folder, or a new one is written. A mistake loses nothing: the books are missing until the right disk is back and
@@ -298,6 +303,7 @@ only `Good` is taken without a person.
   an album. Another language is a doubt, whatever the duration is: a translation is often as long. The start of a title
   alone, "Tides" for "Tides: Low Water", is enough with the right duration, and so is "Tides (Abridged)". The exact
   title of the catalogue is never the one of another book. An album with nothing but a year is a doubt: "1984" is one.
+  So is a duration that is not the one of the book: "Zoé Marin - 61 Hours".
 - **A doubt is not the fault of the release.** The files are whole and may be the book, so a person decides, and nothing
   is deleted. What a person accepts goes in as it is, all the files in their order, unless one of them is broken. After
   a refusal, the next release may be better.

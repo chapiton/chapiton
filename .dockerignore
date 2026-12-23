@@ -1,8 +1,11 @@
 **
 !Cargo.toml
 !Cargo.lock
+!rust-toolchain.toml
 !server
-!bench
+server/tests
+# The workspace names it, the image does not have it.
+!bench/Cargo.toml
 !web
 web/node_modules
 web/.svelte-kit

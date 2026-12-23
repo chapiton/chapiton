@@ -15,6 +15,25 @@ une seule base de données, en utilisant le moins de mémoire possible. Il est �
 > Le projet démarre tout juste, et la page ne permet pas encore de se connecter : seule l'API est utilisable. Ne
 > l'exposez pas sur Internet.
 
+## Installer
+
+Il faut Docker avec Compose, sur arm64 ou x86-64. L'image pèse 6,5 Mo à télécharger.
+
+1. Copiez [`compose.yaml`](compose.yaml) dans un dossier vide, et écrivez-y le dossier de vos livres.
+2. `docker compose up -d`
+3. Ouvrez `http://ADRESSE-DE-LA-MACHINE:7733` avec le code que montre `docker compose logs chapiton`. Chaque démarrage
+   en fait un nouveau : c'est le dernier qui compte.
+
+Aucune version n'est encore publiée. D'ici là, cette commande fabrique l'image que le fichier demande, dans une copie du
+projet :
+
+```bash
+docker build -t ghcr.io/chapiton/chapiton:0.1.0 .
+```
+
+[Plus de détails sur Docker](docs/docker.md) (en anglais) : l'utilisateur à qui sont les livres, un exemple avec
+qBittorrent et Prowlarr, les mises à jour, les sauvegardes, un proxy, et la mémoire utilisée.
+
 ## Compiler et lancer
 
 Il faut [Rust](https://rustup.rs), Node 24 ou plus récent et [pnpm](https://pnpm.io). Compilez d'abord la page : le
@@ -25,20 +44,15 @@ cd web && pnpm install && pnpm build && cd ..
 cargo run --release -p chapiton
 ```
 
-Ouvrez ensuite <http://127.0.0.1:7733>. Ou avec Docker :
+Ouvrez ensuite <http://127.0.0.1:7733>.
 
-```bash
-docker build -t chapiton .
-docker run -p 127.0.0.1:7733:7733 -v chapiton:/data chapiton
-```
-
-| Variable | Par défaut | |
-|---|---|---|
-| `CHAPITON_LISTEN` | `127.0.0.1:7733` | Adresse et port. L'image écoute sur toutes les adresses de son conteneur |
-| `CHAPITON_DATA` | `data` | Dossier de la base. Gardez-le sur un disque local, pas sur un partage réseau |
-| `CHAPITON_HOSTS` | | Noms de domaine du serveur, séparés par des virgules. À remplir derrière un proxy : les autres noms sont refusés |
-| `CHAPITON_BOOKS` | | Dossier de la première bibliothèque, créée au premier démarrage |
-| `CHAPITON_LOG` | `info` | Niveau du journal : `warn`, `debug`… |
+| Variable | Par défaut | Dans l'image | |
+|---|---|---|---|
+| `CHAPITON_LISTEN` | `127.0.0.1:7733` | `0.0.0.0:7733` | Adresse et port |
+| `CHAPITON_DATA` | `data` | `/data` | Dossier de la base. Gardez-le sur un disque local, pas sur un partage réseau |
+| `CHAPITON_BOOKS` | | `/books` | Dossier de la première bibliothèque, créée au premier démarrage |
+| `CHAPITON_HOSTS` | | | Noms que l'on tape dans le navigateur, séparés par des virgules. Les autres sont refusés, pas une adresse |
+| `CHAPITON_LOG` | `info` | | Niveau du journal : `warn`, `debug`… |
 
 Au premier démarrage, le serveur écrit un code dans son journal. Le premier administrateur en a besoin pour créer son
 compte. S'il perd son mot de passe : `chapiton reset-password NOM`.

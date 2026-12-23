@@ -122,13 +122,15 @@ pub(super) enum Says {
 }
 
 /// Reads such a name as `rank` reads the title of a release. But a file has other
-/// tags, so an author or a language that is missing here says nothing.
-pub(super) fn says(name: &str, book: &Book) -> Says {
+/// tags, so an author or a language that is missing here says nothing. The
+/// duration is the one of the book, or 0.
+pub(super) fn says(name: &str, book: &Book, duration_ms: i64) -> Says {
     let reading = Reading { has_author: true, ..Reading::new(name, book) };
     let mut opinion = Opinion::default();
     opinion.read_kind(&reading);
     opinion.read_name(book, &reading);
     opinion.read_volume(book, &reading);
+    opinion.read_duration(duration_ms, &reading);
     // A translation is often as long as the book.
     let is_wanted = |languages: &&str| languages.split(' ').any(|one| one == book.language);
     if !book.language.is_empty() && !reading.languages.iter().all(is_wanted) {

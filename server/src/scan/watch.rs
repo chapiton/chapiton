@@ -101,8 +101,11 @@ impl Watch {
         let config = WatchPathConfig::new(mode).with_user_data(library.unsigned_abs());
         let gone = before.difference(&folders).cloned().map(PathOp::Unwatch);
         // Also those that are watched already: a folder that was removed and
-        // made again is another one for the system.
-        let there = folders.iter().cloned().map(|path| PathOp::Watch(path, config.clone()));
+        // made again is another one for the system. The system may refuse some of
+        // them, and new books come in those at the top.
+        let mut there: Vec<_> = folders.iter().cloned().collect();
+        there.sort_unstable_by_key(|path| path.components().count());
+        let there = there.into_iter().map(|path| PathOp::Watch(path, config.clone()));
         let mut remaining: Vec<_> = gone.chain(there).collect();
         state.folders.insert(library, folders);
         let watcher = state.watcher.as_mut()?;
@@ -282,25 +285,68 @@ mod tests {
         watch.keep(&[1]);
         assert_eq!(watch.follow(1, folders(&["b", "d", "e", "f"])), Some(false));
         assert_eq!(*watched.lock().unwrap(), folders(&["b", "d", "e", "f"]));
+        // Those at the top, where new books come, are never the ones that it refuses.
+        for name in ["x", "y", "z"] {
+            let all = ["1", "2", "3", "4", "5"].map(|book| format!("{name}/a/{book}"));
+            let top = [name, &format!("{name}/a")];
+            let all: Vec<_> = all.iter().map(String::as_str).chain(top).collect();
+            assert_eq!(watch.follow(1, folders(&all)), None);
+            assert!(folders(&top).is_subset(&watched.lock().unwrap()), "{name}");
+        }
     }
 
-    #[tokio::test]
-    async fn a_system_that_refuses_does_not_stop_the_scan() {
-        let (data, books) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-        std::fs::write(books.path().join("notes.txt"), "").unwrap();
-        let app = App::new(Db::open(&data.path().join("test.db")).unwrap().0, data.path());
-        app.watch.state().watcher = Some(Box::new(Small { limit: 0, watched: Arc::default() }));
-        let path = books.path().to_str().unwrap().to_owned();
-        let folder = path.clone();
+    /// A server with a library, on a system that watches so many folders.
+    async fn server(data: &Path, books: &Path, limit: usize) -> App {
+        let app = App::new(Db::open(&data.join("test.db")).unwrap().0, data);
+        app.watch.state().watcher = Some(Box::new(Small { limit, watched: Arc::default() }));
+        let folder = books.to_str().unwrap().to_owned();
         let fill = app.db.write(move |t| {
             t.execute("insert into library (id, name, created_at) values (1, '', 0)", [])?;
             let sql = "insert into library_folder (library_id, path) values (1, ?1)";
             Ok(t.execute(sql, [folder])?)
         });
         fill.await.unwrap();
+        app
+    }
 
+    async fn scan(app: &App) {
         let task = Task { id: 0, key: "1".into(), payload: Value::Null, stop: Default::default() };
         (scan::LIBRARY.run)(app.clone(), task).await.unwrap();
+    }
+
+    /// The other systems watch all that is below a folder at once.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_folders_of_single_books_are_all_watched_or_none() {
+        let (data, books) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let app = server(data.path(), books.path(), usize::MAX).await;
+        let add = |number: usize| {
+            let book = books.path().join(number.to_string());
+            fs::create_dir(&book).unwrap();
+            fs::write(book.join("1.mp3"), "a").unwrap();
+        };
+        let many = walk::MAX_WATCHED - 10;
+        (0..many).for_each(add);
+        scan(&app).await;
+        assert_eq!(app.watch.state().folders[&1].len(), many + 1);
+        (many..walk::MAX_WATCHED).for_each(add);
+        // Somebody made the folder of an author, and copies the books later.
+        let author = books.path().join("Ada Marsh");
+        fs::create_dir(&author).unwrap();
+        fs::write(author.join(".hidden"), "").unwrap();
+        scan(&app).await;
+        // Those where a new book comes.
+        let expected = HashSet::from([books.path().to_owned(), author]);
+        assert_eq!(app.watch.state().folders[&1], expected);
+    }
+
+    #[tokio::test]
+    async fn a_system_that_refuses_does_not_stop_the_scan() {
+        let (data, books) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        fs::write(books.path().join("notes.txt"), "").unwrap();
+        let app = server(data.path(), books.path(), 0).await;
+        scan(&app).await;
+        let path = books.path().to_str().unwrap();
         let read = app.db.read(|c| {
             let jobs = "select count(*) from job";
             let outcome: Option<Value> = settings::get(c, &run::setting(1))?;

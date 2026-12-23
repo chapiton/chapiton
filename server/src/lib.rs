@@ -1,5 +1,6 @@
 //! Chapiton: an audiobook server and request manager in one small binary.
 
+pub mod access;
 pub mod accounts;
 pub mod app;
 pub mod backup;

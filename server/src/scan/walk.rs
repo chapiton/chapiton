@@ -26,8 +26,8 @@ const IGNORED: [&str; 7] = [
 ];
 /// Files that another program is still writing.
 const UNFINISHED: [&str; 6] = [".tmp", ".part", ".partial", ".!qb", ".crdownload", ".download"];
-/// Watching a folder costs memory. Beyond this number, the regular scan is
-/// enough for those that only hold one book.
+/// Watching a folder costs memory. If a library has more, those that only hold
+/// one book are not watched: the regular scan is enough for them.
 pub const MAX_WATCHED: usize = 2000;
 /// A library that is all wrong must not fill the memory with reasons.
 const MAX_PROBLEMS: usize = 1000;
@@ -131,7 +131,7 @@ pub struct Walk {
     pub problems: Vec<Problem>,
     /// Folders that could not be read: nobody knows what is in them now.
     pub unreadable: Vec<String>,
-    /// Folders that hold other folders: new books come there.
+    /// Folders that hold other folders, or nothing yet: new books come there.
     pub shelves: Vec<PathBuf>,
     /// The other ones, as many as can be watched.
     pub leaves: Vec<PathBuf>,
@@ -216,6 +216,7 @@ impl Walk {
             entries.into_iter().map(|entry| (entry.file_name(), entry)).collect();
         // In order, so that two scans find the same thing.
         entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        let mut is_empty = true;
         for (name, entry) in entries {
             // Thousands of books may be side by side on a slow share.
             stop.check().map_err(io::Error::other)?;
@@ -227,6 +228,7 @@ impl Walk {
             if is_ignored(name) {
                 continue;
             }
+            is_empty = false;
             let path = if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") };
             let Some(is_folder) = self.is_folder(&entry, name, &path)? else { continue };
             if is_folder {
@@ -269,7 +271,7 @@ impl Walk {
                 book.picture = Some(file);
             }
         }
-        let is_shelf = folder.is_empty() || self.pending.len() > pending;
+        let is_shelf = folder.is_empty() || is_empty || self.pending.len() > pending;
         let folders = if is_shelf { &mut self.shelves } else { &mut self.leaves };
         if folders.len() <= MAX_WATCHED {
             folders.push(place);
