@@ -23,6 +23,8 @@ use crate::{
 /// Of what the administrator says to the people who asked.
 const MAX_WORD: usize = 500;
 const HOUR: i64 = 60 * 60 * 1000;
+/// How long a site may limit the account of the owner before somebody hears of it.
+const LIMITED_MS: i64 = 3 * 24 * HOUR;
 
 macro_rules! list_sql {
     ($rest:literal) => {
@@ -50,14 +52,16 @@ pub const BY_STATE: &str = list_sql!(
 /// Those that wait for an administrator. A doubt is looked for again by itself.
 /// What stood still for too long is there whatever the reason: since before ?4, or
 /// after ?5 if the clock was ahead. One that a job works on may need hours: only
-/// what has a date, or a job that waits for its turn, counts.
+/// what has a date, or a job that waits for its turn, counts. If a site does not
+/// give anything, since before ?6 is enough.
 pub const TO_DO: &str = list_sql!(
     "where state not in ('done', 'refused') and left_at is null
          and (state in ('asked', 'stopped') or reason = 'doubtful'
              or (state = 'downloading' or next_at is not null
                      or state = 'shelving' and exists (select 1 from job where state = 'queued'
                          and kind = 'request.shelve' and key = cast(request.id as text)))
-                 and moved_at not between ?4 and ?5)
+                 and moved_at not between ?4 and ?5
+             or reason = 'tracker' and moved_at < ?6)
          and (updated_at, id) < (?1, ?2) order by updated_at desc, id desc limit ?3"
 );
 
@@ -174,7 +178,8 @@ fn page(connection: &Connection, wish: &Wish) -> Result<Page<Full>> {
     let rows = match (wish.to_do, wish.state) {
         (true, _) => {
             let (now, stalled) = (now_ms(), settings::read(connection)?.stalled_hours);
-            statement.query([date, id, count, now - stalled * HOUR, now + HOUR])?
+            let limited = now - LIMITED_MS;
+            statement.query([date, id, count, now - stalled * HOUR, now + HOUR, limited])?
         }
         (false, Some(state)) => statement.query(params![date, id, count, state])?,
         (false, None) => statement.query([date, id, count])?,
@@ -291,7 +296,8 @@ pub async fn releases(AppState(app): AppState<App>, Path(id): Path<i64>) -> Resu
     app.db.read(move |connection| found(connection, id)).await.map(Json)
 }
 
-/// `MAX_FOUND` in all. The link stays here: it may open an account.
+/// `MAX_FOUND` of the last search, with what a site had that was not asked then. The
+/// link stays here: it may open an account.
 fn found(connection: &Connection, id: i64) -> Result<Releases> {
     let (asin, looked_at): (String, i64) = connection
         .prepare_cached("select asin, looked_at from request where id = ?1")?

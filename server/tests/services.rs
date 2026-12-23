@@ -27,7 +27,7 @@ use axum::{
 };
 use chapiton::{
     Error,
-    app::App,
+    app::{App, now_ms},
     jobs::{Stop, Task},
     services::{
         Download, File, Fixed, Link, Place, PrivateToTorbox, Problem, Program, Removed, Service,
@@ -767,7 +767,7 @@ async fn the_key_of_prowlarr_stays_with_prowlarr() {
     let tested = with_prowlarr(&fake, Some(&site)).await;
     let app = &tested.server.app;
     for (indexer, hash) in [(1, INFO_HASH), (2, HASH), (3, INFO_HASH)] {
-        let torrent = prowlarr::torrent(app, &link(indexer)).await.unwrap();
+        let torrent = prowlarr::torrent(app, &link(indexer), 0).await.unwrap().unwrap();
         // The files say that they are private.
         assert_eq!((torrent.hash(), torrent.is_private()), (hash, indexer != 2));
         tested.note(&torrent);
@@ -783,14 +783,85 @@ async fn the_key_of_prowlarr_stays_with_prowlarr() {
         (8, Problem::Failed),
         (9, Problem::Failed),
     ] {
-        let result = prowlarr::torrent(app, &link(indexer)).await;
+        let result = prowlarr::torrent(app, &link(indexer), 0).await;
         tested.note(&result);
         assert_eq!(problem(result), expected, "{indexer}");
     }
     assert!(site.count("/again") <= 5, "it does not turn forever");
     let magnet = Link { private: false, place: Place::Magnet("magnet:?hush".to_owned()) };
-    assert_eq!(problem(prowlarr::torrent(app, &magnet).await), Problem::BadRelease);
+    assert_eq!(problem(prowlarr::torrent(app, &magnet, 0).await), Problem::BadRelease);
     tested.no_secret_came_out();
+}
+
+/// Whether Prowlarr says it, or the site itself. Our own key is another matter.
+#[tokio::test]
+async fn a_site_that_limits_an_account_is_not_asked_again() {
+    let site = Fake::start(|seen| match seen.path.as_str() {
+        "/401" => failure(401, json!({})),
+        _ => (StatusCode::FORBIDDEN, [("retry-after", "600")]).into_response(),
+    })
+    .await;
+    let elsewhere = site.address.clone();
+    let fake = Fake::start(move |seen| {
+        let to = |path| (StatusCode::FOUND, [("location", format!("{elsewhere}{path}?hush"))]);
+        match (seen.path.as_str(), seen.query("indexerIds")) {
+            ("/1/download", _) => (StatusCode::TOO_MANY_REQUESTS, "hush").into_response(),
+            ("/2/download", _) => to("/401").into_response(),
+            ("/3/download", _) => to("/403").into_response(),
+            ("/4/download", _) => failure(401, json!({ "message": "hush" })),
+            ("/6/download", _) => failure(429, json!({ "message": "hush" })),
+            ("/api/v1/search", "5") => failure(429, json!({ "message": "hush" })),
+            ("/api/v1/search", _) => answer(json!([])),
+            _ => answer((1..=6).map(public_indexer).collect()),
+        }
+    })
+    .await;
+    let tested = with_prowlarr(&fake, Some(&site)).await;
+    let app = &tested.server.app;
+    for (indexer, expected, minutes) in [(1, "busy", 60), (2, "refused", 60), (3, "refused", 10)] {
+        for _ in 0..2 {
+            let pause = prowlarr::torrent(app, &link(indexer), 0).await.unwrap().unwrap_err();
+            let left = pause.until - now_ms();
+            assert_eq!((pause.problem.as_str(), (left + 59_999) / 60_000), (expected, minutes));
+        }
+        assert_eq!(fake.count(&format!("/{indexer}/download")), 1);
+    }
+    assert_eq!(site.seen().len(), 2);
+    for calls in 1..=2 {
+        assert_eq!(problem(prowlarr::torrent(app, &link(4), 0).await), Problem::Refused);
+        assert_eq!(fake.count("/4/download"), calls);
+    }
+
+    // After a pause one book asks, and the others wait for its answer.
+    let change = |sql: &'static str| app.db.write(move |t| Ok(t.execute_batch(sql)?));
+    change("insert into tracker_pause values (6, 'busy', 1, 0)").await.unwrap();
+    let release = link(6);
+    let (one, other) =
+        tokio::join!(prowlarr::torrent(app, &release, 0), prowlarr::torrent(app, &release, 0));
+    assert!(one.unwrap().is_err() && other.unwrap().is_err());
+    assert_eq!(fake.count("/6/download"), 1);
+    change("delete from tracker_pause where indexer_id = 6").await.unwrap();
+
+    // The clock was ahead when this one was written.
+    let ahead = "insert into tracker_pause values (5, 'busy', 1, 9000000000000)";
+    change(ahead).await.unwrap();
+    for (searches, limited) in [(3, 4), (5, 4)] {
+        let found = prowlarr::search(app, "salt", Duration::from_secs(3)).await.unwrap();
+        let mut sites: Vec<_> = found.limited.iter().map(|(site, _)| site.id).collect();
+        sites.sort_unstable();
+        assert_eq!((sites.len(), &sites[..]), (limited, &[1, 2, 3, 5][..]));
+        assert!(found.silent.is_empty());
+        let (_, pause) = found.limited.iter().find(|(site, _)| site.id == 5).unwrap();
+        assert_eq!((pause.until - now_ms() + 59_999) / 60_000, 4 * 60);
+        assert_eq!(fake.count("/api/v1/search"), searches);
+        tested.note(&found);
+    }
+    tested.no_secret_came_out();
+}
+
+fn public_indexer(id: i64) -> Value {
+    json!({ "id": id, "name": format!("Site {id}"), "enable": true, "protocol": "torrent",
+        "privacy": "public" })
 }
 
 /// A magnet never says it: what the indexer said is all there is.
@@ -811,7 +882,7 @@ async fn a_private_release_gives_a_private_torrent() {
             // As it comes back from the database.
             let stored = json!(Link { private, place: place.clone() });
             let link = serde_json::from_value(stored).unwrap();
-            let torrent = prowlarr::torrent(&tested.server.app, &link).await.unwrap();
+            let torrent = prowlarr::torrent(&tested.server.app, &link, 0).await.unwrap().unwrap();
             assert_eq!(torrent.is_private(), private || at == 3, "{at}");
         }
     }
@@ -861,7 +932,7 @@ async fn a_release_never_leads_into_the_private_network() {
     let tested = with_prowlarr(&fake, Some(&site)).await;
     let app = &tested.server.app;
     for number in 0..count {
-        let result = prowlarr::torrent(app, &link(number as i64)).await;
+        let result = prowlarr::torrent(app, &link(number as i64), 0).await;
         tested.note(&result);
         let text = result.as_ref().unwrap_err().to_string();
         assert_eq!(text, "Prowlarr: this release leads to an address that is not public");

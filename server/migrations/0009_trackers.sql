@@ -15,3 +15,6 @@ create table tracker_pause (
 -- The info hash of its torrent: what its site said, or the one of the torrent
 -- that came. Null if nobody knows. What is read on the disk later must have it.
 alter table found_release add column info_hash text;
+-- How many times its site said "too many", or refused the account, when it was
+-- asked for this very one. After a pause the others ask first.
+alter table found_release add column limits integer not null default 0;

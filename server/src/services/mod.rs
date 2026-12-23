@@ -25,6 +25,7 @@ use crate::{Error, Result, app::App};
 
 pub mod audible;
 pub mod download;
+mod limits;
 pub mod prowlarr;
 mod public;
 mod qbittorrent;
@@ -33,6 +34,7 @@ pub mod torbox;
 pub mod torrent;
 
 pub use download::{Download, File, PrivateToTorbox, Program, Removed, Said, State};
+pub use limits::Pause;
 pub use prowlarr::Release;
 pub use settings::{is_known, is_set};
 pub use torrent::{Link, Place, Torrent};

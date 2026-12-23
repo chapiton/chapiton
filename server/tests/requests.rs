@@ -49,6 +49,7 @@ const SECRET: &str = "hush";
 const V1: &str = "/api/v1";
 const MINUTE: i64 = 60 * 1000;
 const HOUR: i64 = 60 * MINUTE;
+const DAY: i64 = 24 * HOUR;
 /// In the database.
 const NOW: &str = "cast(unixepoch('subsec') * 1000 as integer)";
 /// Between two looks at the downloads.
@@ -144,6 +145,8 @@ struct Programs {
     /// What the first one answers instead of a torrent, or to a search: a status,
     /// and when to come back.
     fetch_limit: Option<(u16, &'static str)>,
+    /// Only for the titles that end like this.
+    limited_title: &'static str,
     search_limit: Option<(u16, &'static str)>,
     /// These programs answer with an error of their own.
     down: Vec<&'static str>,
@@ -153,8 +156,10 @@ struct Programs {
     is_waiting: bool,
     /// What was asked, without the reads.
     done: Vec<String>,
-    /// Queries of the searches.
+    /// Queries of the searches of the first site.
     queries: Vec<String>,
+    /// How many searches there were on all of them.
+    searches: usize,
     torrents: Vec<Value>,
     items: Vec<Value>,
     /// TorBox never tells more about this one than its list does.
@@ -284,6 +289,7 @@ fn prowlarr(state: &mut Programs, path: &str, seen: &Seen) -> Response {
             answer(state.sites.iter().map(indexer).collect())
         }
         "/api/v1/search" => {
+            state.searches += 1;
             if seen.query("indexerIds") == "1" {
                 state.queries.push(seen.query("query").to_owned());
             }
@@ -302,8 +308,10 @@ fn prowlarr(state: &mut Programs, path: &str, seen: &Seen) -> Response {
                 let magnet =
                     format!("magnet:?xt=urn:btih:{}&tr=https://t.example/hush/a", known.hash);
                 let host = seen.headers["host"].to_str().unwrap();
-                let file =
-                    format!("http://{host}/1/download?apikey=hush-prowlarr&link=hush-b&file=S");
+                let file = format!(
+                    "http://{host}/1/download?apikey=hush-prowlarr&link=hush-b&file={}",
+                    known.title
+                );
                 let is_file = known.hash == INFO_HASH;
                 let guid =
                     format!("https://site.example/{}/{}?passkey=hush", known.hash, known.title);
@@ -319,7 +327,9 @@ fn prowlarr(state: &mut Programs, path: &str, seen: &Seen) -> Response {
             if state.down.contains(&"file") {
                 return failure(500, json!({ "message": "hush" }));
             }
-            if let Some(limit) = state.fetch_limit.filter(|_| path == "/1/download") {
+            if let Some(limit) = state.fetch_limit.filter(|_| {
+                path == "/1/download" && seen.query("file").ends_with(state.limited_title)
+            }) {
                 return limited(limit);
             }
             format!("d8:announce28:https://t.example/hush/a/b/c4:infod{INFO}ee").into_response()
@@ -804,13 +814,20 @@ impl World {
         self.change(&dates.map(older).concat()).await;
     }
 
-    /// All that happens within this time happens now.
+    /// All that happens within this time happens now. The looks at a download never
+    /// end, so they do not count.
     async fn live(&self, mut time: i64) {
-        let is_quiet = format!(
-            "not exists (select 1 from job
-                 where state = 'running' or state = 'queued' and run_at <= {NOW})"
+        let counts = format!(
+            "(kind <> '{}' or not exists
+                 (select 1 from download where state in ('active', 'leaving')))",
+            WATCH.name
         );
-        let next = format!("select min(run_at) - {NOW} from job where state = 'queued'");
+        let is_quiet = format!(
+            "not exists (select 1 from job where {counts}
+                 and (state = 'running' or state = 'queued' and run_at <= {NOW}))"
+        );
+        let next =
+            format!("select min(run_at) - {NOW} from job where state = 'queued' and {counts}");
         while time > 0 {
             self.until(&is_quiet).await;
             let step = self.one::<Option<i64>>(&next).await.unwrap_or(time).clamp(1, time);
@@ -1559,6 +1576,226 @@ async fn a_permission_that_is_withdrawn_meanwhile_is_not_used() {
     world.programs(|programs| programs.held = "");
     world.until_reason("nothing").await;
     assert_eq!(world.adds(), 0);
+}
+
+// ------------------------------------------------------ Limits of a site
+
+/// Ten books, each with a release of its own that only the first site has.
+async fn ten_books() -> World {
+    const TITLES: [&str; 10] = [
+        "Good book 000",
+        "Good book 001",
+        "Good book 002",
+        "Good book 003",
+        "Good book 004",
+        "Good book 005",
+        "Good book 006",
+        "Good book 007",
+        "Good book 008",
+        "Good book 009",
+    ];
+    World::start(TITLES.map(as_file).to_vec()).await
+}
+
+async fn ask_for_ten(world: &World) {
+    for number in 0..10 {
+        world.ask(&format!("B0BOOK000{number}")).await;
+    }
+}
+
+/// It is the account of the owner that is limited, and not one book.
+#[tokio::test]
+async fn a_site_that_says_too_many_is_left_alone() {
+    for (status, problem) in [(429, "busy"), (403, "refused")] {
+        let world = ten_books().await;
+        world.programs(|programs| {
+            programs.fetch_limit = Some((status, ""));
+            programs.held = "/1/download";
+        });
+        ask_for_ten(&world).await;
+        // Two of them ask at the same second, and hear of one limit.
+        world.until_programs(|programs| programs.count("prowlarr file") == 2).await;
+        world.programs(|programs| programs.held = "");
+        world.live(1).await;
+        assert_eq!(world.fetches(), 2);
+        for (hours, count) in [(1, 1), (4, 1), (12, 1), (24, 1), (24, 1), (7, 0)] {
+            let before = world.fetches();
+            world.live(hours * HOUR - MINUTE).await;
+            assert_eq!(world.fetches(), before, "{hours}");
+            world.live(MINUTE).await;
+            assert_eq!(world.fetches(), before + count, "{hours}");
+        }
+        assert_eq!(world.one::<i64>("select count(*) from refused_release").await, 0);
+        let to_do = world.to_do().await;
+        assert_eq!(to_do.len(), 10);
+        for one in to_do {
+            assert_eq!((&one["state"], &one["reason"]), (&json!("searching"), &json!("tracker")));
+            let detail = json!({ "tracker": "Harbour", "problem": problem });
+            assert_eq!(one["detail"], detail);
+        }
+
+        // The site is patient again: every book has its torrent, and the next limit
+        // starts from the beginning.
+        world.programs(|programs| {
+            programs.fetch_limit = None;
+            programs.down.push("full");
+        });
+        let before = world.fetches();
+        world.live(DAY).await;
+        assert_eq!(world.fetches(), before + 10);
+        assert_eq!(world.one::<i64>("select count(*) from tracker_pause").await, 0);
+        world.no_secret_came_out().await;
+    }
+}
+
+/// It may only refuse this one. The others ask first when the pause is over.
+#[tokio::test]
+async fn a_book_that_is_always_refused_does_not_stand_before_the_others() {
+    let world = ten_books().await;
+    world.programs(|programs| {
+        programs.fetch_limit = Some((403, ""));
+        programs.limited_title = "0";
+    });
+    world.ask("B0BOOK0000").await;
+    world.until_reason("tracker").await;
+    let other = world.ask("B0BOOK0001").await;
+    world.live(HOUR - MINUTE).await;
+    assert_eq!((world.fetches(), world.adds()), (1, 0));
+    world.live(5 * MINUTE).await;
+    assert_eq!((world.fetches(), world.adds()), (3, 1));
+    let state: String = world.one(&format!("select state from request where id = {other}")).await;
+    assert_eq!(state, "downloading");
+    // Then it is a first limit again.
+    assert_eq!(world.one::<i64>("select refusals from tracker_pause").await, 1);
+}
+
+#[tokio::test]
+async fn a_site_says_how_long_to_wait() {
+    let day = 24 * 60;
+    for (later, minutes) in
+        [("7200", 120), ("5", 1), ("8640000", day), ("0", 60), ("", 60), ("soon", 60)]
+    {
+        let world = World::start(vec![as_file("Good one")]).await;
+        world.programs(|programs| programs.fetch_limit = Some((429, later)));
+        world.ask(SALT).await;
+        world.until_reason("tracker").await;
+        let pause = format!("select (until - {NOW} + 59999) / 60000 from tracker_pause");
+        assert_eq!(world.one::<i64>(&pause).await, minutes, "{later}");
+        // It says "in a moment" each time: it is not believed for ever.
+        world.live(3 * DAY).await;
+        assert!(world.fetches() <= 8, "{later} {}", world.fetches());
+    }
+}
+
+/// The dates of the database are all that a new server knows.
+#[tokio::test]
+async fn the_limit_of_a_site_outlives_the_server() {
+    let world = World::asleep(&["prowlarr", "qbittorrent"], vec![as_file("Good one")]).await;
+    let pause = format!("insert into tracker_pause values (1, 'busy', 2, {NOW} + {HOUR})");
+    world.change(&pause).await;
+    world.ask(SALT).await;
+    world.wake_up();
+    world.until_reason("tracker").await;
+    assert_eq!(world.fetches(), 0);
+    // A date from a clock that was ahead holds nothing back.
+    world.change("update tracker_pause set until = until + 315360000000").await;
+    world.next_job().await;
+    world.until_state("downloading").await;
+    assert_eq!(world.fetches(), 1);
+}
+
+#[tokio::test]
+async fn another_site_may_give_the_book_meanwhile() {
+    let other = Known { indexer: 2, ..known("Good two", 'b') };
+    let world = World::start(vec![as_file("Good one"), other.clone()]).await;
+    world.programs(|programs| programs.fetch_limit = Some((429, "")));
+    world.ask(SALT).await;
+    world.until_downloading('b').await;
+    assert_eq!((world.fetches(), world.adds()), (1, 1));
+    assert_eq!(world.one::<i64>("select count(*) from refused_release").await, 0);
+
+    // It only comes later, and the search has its usual dates: the end of a pause
+    // is no reason to ask every site again.
+    let world = World::start(vec![as_file("Good one")]).await;
+    world.programs(|programs| programs.fetch_limit = Some((429, "600")));
+    world.ask(SALT).await;
+    world.until_reason("tracker").await;
+    world.live(30 * MINUTE).await;
+    assert_eq!((world.fetches(), world.programs(|programs| programs.searches)), (2, 2));
+    world.programs(|programs| programs.releases.push(other));
+    world.live(30 * MINUTE).await;
+    world.until_downloading('b').await;
+    assert_eq!((world.fetches(), world.adds()), (2, 1));
+}
+
+/// A site counts the searches of an account too.
+#[tokio::test]
+async fn a_site_that_says_too_many_is_not_searched() {
+    for status in [429, 403] {
+        let world = ten_books().await;
+        world.programs(|programs| programs.search_limit = Some((status, "")));
+        ask_for_ten(&world).await;
+        world.live(HOUR - MINUTE).await;
+        let first = world.programs(|programs| programs.queries.len());
+        assert!((1..=2).contains(&first), "{first}");
+        assert_eq!(world.first().await["reason"], "tracker");
+        assert_eq!(world.first().await["detail"]["tracker"], "Harbour");
+        world.live(2 * DAY).await;
+        let searches = world.programs(|programs| programs.queries.len());
+        assert!(searches <= 10, "{searches}");
+        assert_eq!(world.fetches(), 0);
+        world.programs(|programs| {
+            programs.search_limit = None;
+            programs.down.push("full");
+        });
+        world.live(DAY).await;
+        assert_eq!(world.fetches(), 10);
+        world.no_secret_came_out().await;
+    }
+}
+
+/// While a site is left alone nobody knows whether it still has what it had.
+#[tokio::test]
+async fn what_a_limited_site_had_is_not_forgotten() {
+    // An administrator took one that nobody takes by itself.
+    let world = World::start(vec![as_file("Maybe one")]).await;
+    let id = world.ask(SALT).await;
+    world.until_reason("doubtful").await;
+    world.programs(|programs| programs.fetch_limit = Some((429, "86400")));
+    let key: String = world.one("select release_key from found_release").await;
+    world.post(&format!("/requests/{id}/releases"), json!({ "key": key })).await;
+    world.until_reason("tracker").await;
+    world.live(12 * HOUR).await;
+    assert_eq!(world.programs(|programs| programs.queries.len()), 2);
+    world.programs(|programs| programs.fetch_limit = None);
+    world.live(13 * HOUR).await;
+    world.until_state("downloading").await;
+    assert_eq!(world.fetches(), 2);
+
+    // The same torrent is on a public site now: it is still a private one.
+    let private = Known { indexer: 2, ..known("Good one", 'a') };
+    let world = World::with(&["prowlarr", "torbox"], vec![private.clone()]).await;
+    world.ask(SALT).await;
+    world.until_reason("service").await;
+    let pause = format!("insert into tracker_pause values (2, 'busy', 1, {NOW} + {DAY})");
+    world.change(&pause).await;
+    world.programs(|programs| programs.releases.push(Known { indexer: 1, ..private }));
+    world.live(12 * HOUR).await;
+    assert_eq!(world.adds(), 0);
+}
+
+/// Whatever the time that a download may stand still.
+#[tokio::test]
+async fn a_site_that_is_limited_for_three_days_is_for_an_administrator() {
+    let world = World::start(vec![as_file("Good one")]).await;
+    world.admin(Method::PUT, "/requests/settings", json!({ "stalled_hours": 720 })).await;
+    world.programs(|programs| programs.fetch_limit = Some((429, "")));
+    world.ask(SALT).await;
+    world.live(3 * DAY - MINUTE).await;
+    assert!(world.to_do().await.is_empty());
+    world.live(MINUTE).await;
+    let one = &world.to_do().await[0];
+    assert_eq!((&one["reason"], &one["detail"]["tracker"]), (&json!("tracker"), &json!("Harbour")));
 }
 
 // --------------------------------------------------------------- Search
@@ -3446,7 +3683,7 @@ async fn every_list_reads_an_index() {
         (MINE, 4, "request_person_by_date"),
         (ALL, 3, "request_by_date"),
         (BY_STATE, 4, "request_by_state"),
-        (TO_DO, 5, "request_to_do"),
+        (TO_DO, 6, "request_to_do"),
         (KEPT, 2, "INTEGER PRIMARY KEY"),
         (IN_LIBRARY, 3, "item_by_match"),
         (IN_REQUESTS, 3, "request_by_match"),
