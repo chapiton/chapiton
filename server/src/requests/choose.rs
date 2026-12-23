@@ -151,12 +151,11 @@ impl Opinion {
     /// The whole title, the author, and no other word.
     fn read_name(&mut self, book: &Book, reading: &Reading) {
         let has_number = reading.volumes.iter().any(|(number, _)| book.volumes.contains(number));
-        // "Saga, tome 2" without the title of the volume, or the whole saga.
-        let is_in_series = reading.has_series && has_number && !reading.is_unclear;
         match reading.title {
             Title::Whole => {}
             Title::Cut => self.doubt("title_cut"),
-            Title::Missing if is_in_series => self.doubt("title_missing"),
+            // "Saga, tome 2" without the title of the volume, or the whole saga.
+            Title::Missing if has_number && !reading.is_unclear => self.doubt("title_missing"),
             Title::Missing if reading.has_series && reading.is_pack => {}
             Title::Missing | Title::Longer => self.refuse("other_title"),
         }
@@ -172,7 +171,8 @@ impl Opinion {
 
     fn read_volume(&mut self, book: &Book, reading: &Reading) {
         let is_right = |(number, in_series): &&(Number, Option<Number>)| match in_series {
-            Some(expected) => expected == number,
+            // "Sector 51" may be the second volume of "Sector".
+            Some(expected) => expected == number || book.needed == Some(*number),
             None => book.volumes.contains(number),
         };
         let right = reading.volumes.iter().filter(is_right).count();

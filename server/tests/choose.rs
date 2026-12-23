@@ -391,6 +391,48 @@ fn a_title_with_an_article_in_a_series_that_has_its_name() {
     }
 }
 
+#[test]
+fn a_title_that_is_written_like_something_else() {
+    // It names its series, and is not two books.
+    let school = book("fr", "Zoé Marin, l'école des vents", "Anne Durand", "Zoé Marin#1");
+    check(
+        &school,
+        &[
+            ("Anne Durand - Zoé Marin, l'école des vents", Good, ""),
+            ("Anne Durand - Zoé Marin, tome 2, l'école des vents", Wrong, "other_volume"),
+            ("Anne Durand - Zoé Marin", Wrong, "other_title"),
+        ],
+    );
+    // Its number is not the one of its series.
+    let sector = book("en", "Sector 51", "Ada Fields", "Sector#2");
+    check(
+        &sector,
+        &[
+            ("Ada Fields - Sector 51", Good, ""),
+            ("Ada Fields - Sector 2 - Sector 51", Good, ""),
+            ("Ada Fields - Sector 2", Doubtful, "volume_missing"),
+            ("Ada Fields - Sector", Doubtful, "volume_missing"),
+            ("Ada Fields - Sector 1", Wrong, "other_volume"),
+        ],
+    );
+    // "d'" is a part of it, and not of "Le cycle de".
+    let shadow = book("fr", "D'ombre et d'or", "Anne Durand", "Le Cycle D'ombre et d'or#1");
+    assert_eq!(verdict(&shadow, "Anne Durand - D'ombre et d'or [MP3]"), Good);
+    let cycle = book("fr", "Le Cycle de la Tour, tome 1", "Anne Durand", "La Tour#1");
+    assert_eq!(verdict(&cycle, "Anne Durand - La Tour, tome 1 [VF]"), Good);
+    // Any series has a fourth volume.
+    let fourth = book("fr", "IV", "Anne Durand", "Les Marées#4");
+    check(
+        &fourth,
+        &[
+            ("Anne Durand - Les Marées IV", Good, ""),
+            ("Anne Durand - IV", Doubtful, "title_missing"),
+            ("Anne Durand - Les Royaumes IV", Wrong, "other_title"),
+            ("Anne Durand - V", Wrong, "other_title"),
+        ],
+    );
+}
+
 /// "à", "et" and the like are only there between two names.
 #[test]
 fn a_title_that_goes_on_after_the_name_of_its_series() {
@@ -1020,4 +1062,126 @@ fn strange_titles() {
     }
     assert!(rank(&nights(), Vec::new()).is_empty());
     assert_eq!(verdict(&Wanted::default(), "Anne Durand - Les Nuits de sel"), Wrong);
+}
+
+/// A language, an article, what replaces it after "Le cycle", and a name.
+type Name = (&'static str, &'static str, &'static str, &'static str);
+
+const NAMES: [Name; 20] = [
+    ("en", "The ", "the ", "Lantern"),
+    ("en", "", "", "Lantern"),
+    ("en", "A ", "a ", "Cup of Gold"),
+    ("en", "", "", "I, Lantern"),
+    ("en", "The ", "the ", "Salt & the Sand"),
+    ("en", "The ", "the ", "English Radio"),
+    ("en", "", "", "Ada's Book"),
+    ("fr", "Les ", "des ", "Nuits"),
+    ("fr", "La ", "de la ", "Tour bleue"),
+    ("fr", "Le ", "du ", "Phare"),
+    ("fr", "L'", "de l'", "Île d'Émeraude"),
+    ("fr", "Un ", "d'un ", "Été"),
+    ("fr", "", "de ", "Cendre"),
+    ("fr", "", "", "D'ombre et d'or"),
+    ("fr", "", "de ", "Jour & Nuit"),
+    ("fr", "", "de ", "II, Braise"),
+    ("fr", "", "de ", "Zoé, la nuit"),
+    ("fr", "", "de ", "Zoé à l'école"),
+    ("fr", "", "de ", "Contes : Horreur"),
+    ("fr", "", "d'", "Extrait de lune"),
+];
+
+/// What a catalogue adds to the title of the first volume. All languages use it.
+const NUMBERS: [&str; 5] = ["", " 1", ", Volume 1", " (T1)", " - Vol. 1"];
+
+const SUBTITLES: [&str; 4] = ["", "Roman", "Thriller", "Une histoire vraie"];
+
+/// All of the releases below would take ten seconds. So each book only has one
+/// in five of them, and the next book has others.
+const STEP: usize = 5;
+
+/// The series that this title may be in, and whether they have its name.
+fn series((language, article, of, name): Name) -> Vec<(String, bool)> {
+    let (first, _) = name.split_once([' ', ',']).unwrap_or((name, ""));
+    let (cycles, others) = match language {
+        "en" => (
+            ["The # Series", "# Saga", "The # Trilogy"],
+            [format!("Tales of {of}{name}"), "Tides".to_owned()],
+        ),
+        _ => (
+            ["Le Cycle @", "La Saga @", "La Trilogie @"],
+            [format!("Les Contes {of}{name}"), "Les Marées".to_owned()],
+        ),
+    };
+    let same = cycles.map(|cycle| cycle.replace('#', name).replace('@', &format!("{of}{name}")));
+    let same = same.into_iter().chain([format!("{article}{name}"), name.to_owned()]);
+    let others = others.into_iter().chain([first.to_owned(), String::new()]);
+    let others = others.filter(|other| other != name);
+    same.map(|name| (name, true)).chain(others.map(|name| (name, false))).collect()
+}
+
+/// One volume of a series, as a catalogue may write it.
+fn volume(name: Name, series: &str, number: &str, rank: u32) -> Wanted {
+    let (language, article, _, bare) = name;
+    let title = format!("{article}{bare}{}", number.replace('1', &rank.to_string()));
+    book(language, &title, "Zoé Durand", &format!("{series}#{rank}"))
+}
+
+/// The releases that only say what the catalogue says of a volume.
+fn exact(language: &str, title: &str, series: &str, rank: u32) -> Vec<String> {
+    let (whole, by) = match language {
+        "en" => ("Unabridged", "read by"),
+        _ => ("Texte intégral", "lu par"),
+    };
+    let mut titles = vec![
+        format!("Zoé Durand - {title}"),
+        format!("{title} - Zoé Durand"),
+        format!("{title} (Zoé Durand)"),
+        format!("Zoé Durand - {title} [MP3]"),
+        format!("Zoé Durand - {title} ({whole})"),
+        format!("Zoé Durand - {title}, {by} Paul Morel"),
+        format!("[M4B] Zoé Durand - {title} ({by} Paul Morel)"),
+    ];
+    if !series.is_empty() {
+        titles.extend([
+            format!("Zoé Durand - {series} {rank} - {title}"),
+            format!("{series} {rank} - {title} - Zoé Durand [MP3]"),
+            format!("Zoé Durand - {title} ({series} {rank})"),
+        ]);
+    }
+    titles
+}
+
+fn mistake(book: &Wanted, ranked: &Ranked) -> String {
+    let Metadata { title, subtitle, series, .. } = &book.metadata;
+    let (release, reasons) = (&ranked.release.title, &ranked.reasons);
+    format!("{title} / {series:?} / {subtitle} <- {release}: {:?} {reasons:?}", ranked.verdict)
+}
+
+/// Whatever the catalogue says of a book.
+#[test]
+fn a_release_that_is_written_like_the_catalogue_is_good() {
+    let mut mistakes = Vec::new();
+    let mut count = 0;
+    let numbers = || NUMBERS.into_iter().flat_map(|number| [(number, 1), (number, 2)]);
+    for (name, (series, is_same)) in NAMES
+        .into_iter()
+        .flat_map(|name| series(name).into_iter().map(move |series| (name, series)))
+    {
+        for (number, rank) in numbers() {
+            count += 1;
+            let mut book = volume(name, &series, number, rank);
+            book.metadata.subtitle = SUBTITLES[count % SUBTITLES.len()].to_owned();
+            let releases = exact(name.0, &book.metadata.title, &series, rank);
+            for title in releases.iter().skip(count % STEP).step_by(STEP) {
+                let ranked = judge(&book, at(name.0, title));
+                // The name of its series is also the one of all the other volumes.
+                let is_vague = is_same && number.is_empty() && rank > 1;
+                let is_right = ranked.verdict == Good || (is_vague && ranked.verdict == Doubtful);
+                if !is_right {
+                    mistakes.push(mistake(&book, &ranked));
+                }
+            }
+        }
+    }
+    assert!(mistakes.is_empty(), "{}", mistakes.join("\n"));
 }

@@ -206,7 +206,7 @@ impl Text {
         !self.breaks(at) || self.words.get(at).is_some_and(|word| word.gap.trim() == ",")
     }
 
-    fn set(&mut self, range: Range<usize>, role: Role) {
+    pub fn set(&mut self, range: Range<usize>, role: Role) {
         for word in &mut self.words[range] {
             word.role = role;
         }
@@ -732,11 +732,18 @@ impl Text {
         runs
     }
 
-    pub fn with_article(&self, name: Range<usize>) -> Range<usize> {
-        let has_article = name.start > 0
-            && !self.breaks(name.start)
-            && ARTICLES.contains(&self.text(name.start - 1));
-        name.start - usize::from(has_article)..name.end
+    /// The name of a series, with the small words that the title has before it.
+    pub fn with_small_words(&self, name: Range<usize>) -> Range<usize> {
+        let mut start = name.start;
+        let is_small = |text: &str| ARTICLES.contains(&text) || JOINERS.contains(&text);
+        while start > 0 && !self.breaks(start) && is_small(self.text(start - 1)) {
+            start -= 1;
+        }
+        // "de" is not a part of "Le cycle de la Tour".
+        if start > 0 && !self.breaks(start) && SERIES.contains(&self.text(start - 1)) {
+            start += usize::from(JOINERS.contains(&self.text(start)));
+        }
+        start..name.end
     }
 
     /// "MP3-TEAM": the name of who made it comes last.
@@ -770,7 +777,7 @@ impl Text {
 
     /// "Cendre / Cendre et Braise": the first volume of a series often has the
     /// name of the series.
-    fn has_two_books(&self) -> bool {
+    pub fn has_two_books(&self) -> bool {
         let names = self.runs(Role::is_name);
         names.windows(2).any(|pair| {
             let (end, start) = (pair[0].end, pair[1].start);
@@ -915,7 +922,7 @@ impl Reading {
             is_pack: has(Role::Pack)
                 || !text.ranges.is_empty()
                 || is_all_of_it
-                || text.has_two_books(),
+                || (text.has_two_books() && !book.is_like_two),
             is_unclear,
             is_foreign: text.words.iter().any(|word| {
                 let is_person =

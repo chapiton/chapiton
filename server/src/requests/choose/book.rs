@@ -81,6 +81,8 @@ pub struct Book {
     pub part: Option<Number>,
     /// It is several volumes at once.
     pub is_pack: bool,
+    /// Its title looks like two books: "Zoé, La nuit" in the series "Zoé".
+    pub is_like_two: bool,
     /// Without this number, the title may be the one of another volume.
     pub needed: Option<Number>,
     /// Two letters, or as the catalogue writes it.
@@ -130,6 +132,7 @@ impl Book {
             series,
             part: None,
             is_pack,
+            is_like_two: false,
             needed: None,
             language: language(&metadata.language),
             is_foreign: metadata.title.chars().any(|c| c.is_alphabetic() && !c.is_ascii()),
@@ -167,7 +170,7 @@ impl Book {
 
     /// Takes the volume out of "Les Nuits, tome 2" and "Les Nuits (Saga 2)".
     fn read_title(&mut self, title: &str) {
-        let text = self.read(title);
+        let mut text = self.read(title);
         let segments = text.segments();
         let is_name = |range: &Range<usize>| {
             range.clone().any(|at| text.is_left(at))
@@ -179,7 +182,7 @@ impl Book {
             // The series explains all of the title. "Lantern Saga" has no article,
             // but "The Lantern" keeps its own.
             let series = text.runs(|role| matches!(role, Role::Series(_))).into_iter().next();
-            names.extend(series.map(|name| text.with_article(name)));
+            names.extend(series.map(|name| text.with_small_words(name)));
         }
         for range in &mut names {
             // "Les Nuits tome 2" and "Tome 2 Les Nuits", but not "Le Livre 2".
@@ -191,6 +194,10 @@ impl Book {
                 *range = start..end;
             }
         }
+        for range in &names {
+            text.set(range.clone(), Role::Title);
+        }
+        self.is_like_two = text.has_two_books();
         let is_kept = |at: usize| names.iter().any(|range| range.contains(&at));
         let mut phrases: Vec<&[Word]> =
             names.iter().map(|range| &text.words[range.clone()]).collect();
@@ -261,11 +268,12 @@ impl Book {
             self.part = Some(mark.number);
             return;
         }
-        let known = mark.series.map(|series| &mut self.series[series].number);
-        let number = known.map_or(mark.number, |known| *known.get_or_insert(mark.number));
-        self.volumes.push(number);
+        if let Some(series) = mark.series {
+            self.series[series].number.get_or_insert(mark.number);
+        }
+        self.volumes.push(mark.number);
         if is_needed {
-            self.needed = Some(number);
+            self.needed = Some(mark.number);
         }
     }
 
