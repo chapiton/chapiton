@@ -15,11 +15,12 @@ use chapiton::{
     listen::{bookmarks, history, lists},
 };
 use common::{ADMIN, LISTENER, Server};
-use futures_util::future::join_all;
+use futures_util::{StreamExt, future::join_all, stream};
 use http_body_util::BodyExt;
 use rusqlite::{ToSql, params};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::sync::Notify;
 use tower::ServiceExt;
 
 const SECOND: i64 = 1000;
@@ -55,6 +56,11 @@ async fn run(server: &Server, sql: &str, values: &[&dyn ToSql]) {
     let connection = rusqlite::Connection::open(server.dir.path().join("test.db")).unwrap();
     connection.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
     connection.execute(sql, values).unwrap();
+}
+
+fn count(server: &Server, sql: &str) -> i64 {
+    let connection = rusqlite::Connection::open(server.dir.path().join("test.db")).unwrap();
+    connection.query_row(sql, [], |row| row.get(0)).unwrap()
 }
 
 async fn put(server: &Server, item: i64, body: Value) -> Value {
@@ -791,6 +797,90 @@ async fn a_phone_that_was_offline_for_a_week_brings_everything() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// The phone does not know that the book was removed, and another one added.
+#[tokio::test]
+async fn a_position_for_a_removed_book_never_goes_to_the_next_one() {
+    let server = start(2).await;
+    let now = now_ms();
+    hear(&server, 2, HOUR, now - DAY).await;
+    run(&server, "update item set missing_at = 1 where id = 2", params![]).await;
+    let uri = "/api/v1/items/2?lose_positions=true";
+    let removed = server.call(&server.admin, Method::DELETE, uri, None).await.0;
+    assert_eq!(removed, StatusCode::NO_CONTENT);
+    let new = "insert into item (library_id, title, sort_title, added_at, duration_ms)
+               values (1, 'Nouveau', 'nouveau', 0, 36000000)";
+    run(&server, new, params![]).await;
+
+    let mark = json!({ "position_ms": HOUR });
+    for (method, uri, body) in [
+        (Method::PUT, "/api/v1/me/progress/2", heard(HOUR, now)),
+        (Method::POST, "/api/v1/items/2/bookmarks", mark),
+    ] {
+        let (status, answer) = server.call(&server.listener, method, uri, Some(body)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {answer}");
+    }
+    // The other books of the phone are not held up.
+    let queue = [queued(2, HOUR, now - MINUTE), queued(1, MINUTE, now)];
+    let saved = put_queue(&server, &queue).await;
+    assert_eq!((saved.as_array().unwrap().len(), &saved[0]["item_id"]), (1, &json!(1)));
+    assert_eq!(count(&server, "select count(*) from progress where item_id <> 1"), 0);
+    assert_eq!(count(&server, "select count(*) from listening where item_id <> 1"), 0);
+    assert_eq!(count(&server, "select count(*) from bookmark"), 0);
+}
+
+/// Its last report is still on its way when the account is removed, and another
+/// one made.
+#[tokio::test]
+async fn a_position_of_a_removed_account_never_goes_to_the_next_one() {
+    static ARRIVED: Notify = Notify::const_new();
+    static GO_ON: Notify = Notify::const_new();
+    let server = start(1).await;
+    let account = |name: &'static str| {
+        server.app.db.write(move |t| {
+            let id = accounts::create_user(t, name, "", accounts::Role::Listener)?;
+            Ok((id, accounts::create_session(t, id, "phone")?))
+        })
+    };
+    let (old, token) = account("old").await.unwrap();
+    let report = heard(HOUR, now_ms()).to_string();
+    let first = stream::once(async {
+        ARRIVED.notify_one();
+        Ok::<_, std::convert::Infallible>("{".to_owned())
+    });
+    let rest = stream::once(async move {
+        GO_ON.notified().await;
+        Ok(report[1..].to_owned())
+    });
+    let request = Request::put("/api/v1/me/progress/1")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from_stream(first.chain(rest)))
+        .unwrap();
+    let router = http::router(server.app.clone(), Vec::new());
+    let change = async {
+        ARRIVED.notified().await;
+        let uri = format!("/api/v1/users/{old}");
+        let removed = server.call(&server.admin, Method::DELETE, &uri, None).await.0;
+        assert_eq!(removed, StatusCode::NO_CONTENT);
+        let new = account("new").await.unwrap().0;
+        // The page of another administrator still shows the old one.
+        let disable = Some(json!({ "disabled": true }));
+        let status = server.call(&server.admin, Method::PATCH, &uri, disable).await.0;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        GO_ON.notify_one();
+        new
+    };
+    let (answer, new) = tokio::join!(router.oneshot(request), change);
+    assert!(!answer.unwrap().status().is_success());
+    assert_ne!(new, old);
+    for table in ["progress", "listening"] {
+        assert_eq!(count(&server, &format!("select count(*) from {table}")), 0, "{table}");
+    }
+    let body = Some(heard(HOUR, now_ms()));
+    let (status, _) = server.call(&token, Method::PUT, "/api/v1/me/progress/1", body).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
 #[tokio::test]
 async fn strange_numbers_break_nothing() {
     let server = start(1).await;
@@ -1315,11 +1405,14 @@ async fn bookmarks_keep_their_notes() {
     let (_, new) = call(Method::POST, list, json!({ "position_ms": HOUR, "note": "Autre" })).await;
     assert_eq!((&new["id"], &new["note"]), (&first["id"], &json!("Autre")));
     // Beyond the end, as the scan knows it today.
+    let mut ids = Vec::new();
     for position in [0, 11 * HOUR, 12 * HOUR] {
-        let (status, _) = call(Method::POST, list, json!({ "position_ms": position })).await;
+        let (status, new) = call(Method::POST, list, json!({ "position_ms": position })).await;
         assert_eq!(status, StatusCode::CREATED);
+        ids.push(new["id"].as_i64().unwrap());
     }
-    assert_eq!(all_ids(&server, list).await, [2, 1, 3, 4]);
+    ids.insert(1, 1);
+    assert_eq!(all_ids(&server, list).await, ids);
     assert_eq!(get(&server, list).await["items"][3]["position_ms"], 10 * HOUR);
 
     for (length, expected) in [(2000, StatusCode::OK), (2001, StatusCode::BAD_REQUEST)] {
