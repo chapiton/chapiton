@@ -319,7 +319,7 @@ async fn a_body_that_does_not_come_is_given_up() {
     let mut all = with_a_body(&server, &books).await;
     all.extend(PUBLIC[..4].iter().map(|path| (Method::POST, *path, Bytes::from_static(b"{}"), 0)));
     let moment = Duration::from_millis(50);
-    server.app.patience = Patience { body: moment, piece: moment };
+    server.app.patience = Patience { body: moment, piece: moment, ..Patience::default() };
     let before = content(&server);
     let requests = all.iter().map(|(method, path, body, _)| {
         let body = stream::iter([body.slice(..1)]).chain(stream::pending());
@@ -340,7 +340,7 @@ async fn a_body_that_does_not_come_is_given_up() {
 async fn a_slow_body_has_the_time_that_it_needs() {
     let mut server = Server::start().await;
     let mut send = async |body: Duration, piece: Duration, count: u64, size: usize| {
-        server.app.patience = Patience { body, piece };
+        server.app.patience = Patience { body, piece, ..Patience::default() };
         // At once for the first one, then 300 ms in all.
         let pieces = stream::iter(0..count).then(move |index| async move {
             let pause = if index == 0 { 0 } else { 300 / (count - 1) };

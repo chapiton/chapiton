@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use axum::{
     body::Body,
@@ -54,7 +54,7 @@ async fn add_volume(server: &Server, series: i64, item: i64, number: f64) {
 /// Changes the database behind the back of the server.
 async fn run(server: &Server, sql: &str, values: &[&dyn ToSql]) {
     let connection = rusqlite::Connection::open(server.dir.path().join("test.db")).unwrap();
-    connection.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    connection.busy_timeout(Duration::from_secs(5)).unwrap();
     connection.execute(sql, values).unwrap();
 }
 
@@ -295,16 +295,43 @@ async fn nothing_in_the_folder_of_the_server_is_sent() {
     }
 }
 
-/// Up to 16 pieces wait in memory for a client that reads slowly.
-#[tokio::test]
-async fn a_file_is_sent_in_small_pieces() {
-    let (server, _disk) = start_with_files().await;
+/// As a player that takes it piece after piece.
+async fn play(server: &Server) -> Body {
     let request = Request::get("/api/v1/files/1")
         .header("host", "localhost")
         .header("authorization", format!("Bearer {}", server.listener))
         .body(Body::empty());
     let router = http::router(server.app.clone(), Vec::new());
-    let mut body = router.oneshot(request.unwrap()).await.unwrap().into_body();
+    let answer = router.oneshot(request.unwrap()).await.unwrap();
+    assert_eq!(answer.headers()[header::CONTENT_LENGTH], "100000");
+    answer.into_body()
+}
+
+/// It may last for hours, and the player may have the start only.
+#[tokio::test]
+async fn a_file_stops_for_whoever_is_signed_out() {
+    let (mut server, _disk) = start_with_files().await;
+    server.app.patience.look = Duration::ZERO;
+    for (change, stops) in [
+        ("update user set role = 'admin' where id = 2", false),
+        ("update user set disabled = 1 where id = 2", true),
+        ("delete from session where user_id = 2", true),
+    ] {
+        let mut body = play(&server).await;
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        run(&server, change, params![]).await;
+        let rest = body.collect().await;
+        assert_eq!(rest.is_err(), stops, "{change}");
+        assert!(stops || first.len() + rest.unwrap().to_bytes().len() == 100_000, "{change}");
+        run(&server, "update user set disabled = 0", params![]).await;
+    }
+}
+
+/// Up to 16 pieces wait in memory for a client that reads slowly.
+#[tokio::test]
+async fn a_file_is_sent_in_small_pieces() {
+    let (server, _disk) = start_with_files().await;
+    let mut body = play(&server).await;
     let mut pieces = 0;
     while let Some(piece) = body.frame().await {
         assert!(piece.unwrap().into_data().unwrap().len() <= 8 * 1024);

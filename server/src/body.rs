@@ -28,11 +28,17 @@ pub struct Patience {
     pub body: Duration,
     /// For the next piece of it.
     pub piece: Duration,
+    /// Between two looks at who listens, while a file is sent.
+    pub look: Duration,
 }
 
 impl Default for Patience {
     fn default() -> Self {
-        Self { body: Duration::from_secs(30), piece: Duration::from_secs(2 * 60) }
+        Self {
+            body: Duration::from_secs(30),
+            piece: Duration::from_secs(2 * 60),
+            look: Duration::from_secs(60),
+        }
     }
 }
 

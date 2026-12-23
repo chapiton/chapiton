@@ -62,6 +62,8 @@ library, and that a small home machine does not notice.
 - **A body has 30 seconds, and one more for each KiB that came** (`body::in_time`), whoever sends it. So a phone on a
   bad network and a backup of several GB have the time that they need. Two minutes without a byte end it too. The answer
   is 408: nothing was done, and the same request may be sent again.
+- A file of audio is sent as slowly as it is played. So who listens is looked at again each minute, and the file stops
+  for whoever was signed out. A backup that is already on its way is sent to its end.
 - **What opens the server is allowed once more in the transaction** (`still_admin`), because a request may still wait
   for others after its body.
 - **Administrators are made in one place** (`create_user_for`), which asks for the rights and for the proof by itself.

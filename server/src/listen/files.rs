@@ -3,26 +3,35 @@
 use std::{
     io,
     path::{Path as FilePath, PathBuf},
+    sync::Arc,
+    time::Instant,
 };
 
 use axum::{
-    body::Body,
+    body::{Body, BodyDataStream},
     extract::{Path, Request, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use futures_util::{TryStreamExt, stream};
 use rusqlite::OptionalExtension;
 use tower_http::services::ServeFile;
 
-use crate::{Error, Result, app::App, catalog};
+use crate::{
+    Error, Result,
+    accounts::{self, User},
+    app::App,
+    catalog,
+};
 
 /// hyper keeps up to 16 of them for a client that reads slowly, and a player
 /// always does once it is a few minutes ahead. That is 190 KiB for each
 /// listener, and 540 with the 64 KiB that `ServeFile` reads by default.
 const CHUNK: usize = 8 * 1024;
 
-pub async fn stream(
+pub async fn send(
     State(app): State<App>,
+    user: User,
     Path(id): Path<i64>,
     mut request: Request,
 ) -> Result<Response> {
@@ -43,7 +52,8 @@ pub async fn stream(
                 .ok_or(Error::NotFound)
         })
         .await?;
-    let path = tokio::task::spawn_blocking(move || real_path(folder.into(), path, &app.data_dir))
+    let own = Arc::clone(&app.data_dir);
+    let path = tokio::task::spawn_blocking(move || real_path(folder.into(), path, &own))
         .await
         .map_err(|_| Error::Interrupted)?
         .map_err(missing)?;
@@ -72,7 +82,28 @@ pub async fn stream(
     // each time whether the file is still the same.
     let cache = HeaderValue::from_static("private, no-cache");
     response.headers_mut().insert(header::CACHE_CONTROL, cache);
-    Ok(response.into_response())
+    if !response.status().is_success() {
+        // There is no file in it.
+        return Ok(response.into_response());
+    }
+    Ok(response.map(|file| while_signed_in(app, user.session, Body::new(file).into_data_stream())))
+}
+
+/// A player takes a file as it plays it, which may last for hours. The account may
+/// be closed since, or the device signed out.
+fn while_signed_in(app: App, session: i64, file: BodyDataStream) -> Body {
+    let start = (app, file, Instant::now());
+    Body::from_stream(stream::try_unfold(start, move |(app, mut file, mut looked)| async move {
+        if looked.elapsed() >= app.patience.look {
+            let role = app.db.read(move |c| accounts::role_of(c, session)).await;
+            // Any other trouble stops nobody who listens.
+            if let Err(Error::Unauthorized) = role {
+                return Err(axum::Error::new(Error::Unauthorized));
+            }
+            looked = Instant::now();
+        }
+        Ok(file.try_next().await?.map(|piece| (piece, (app, file, looked))))
+    }))
 }
 
 /// Follows the links. The database may come from another machine, and name any

@@ -451,7 +451,7 @@ pub async fn authenticate(app: &App, token: &str) -> Result<User> {
 }
 
 /// The role that a session gives now, for what goes on long after `authenticate`.
-fn role_of(connection: &Connection, session: i64) -> Result<Role> {
+pub(crate) fn role_of(connection: &Connection, session: i64) -> Result<Role> {
     let sql = "select role from session join user on user.id = user_id
                    where session.id = ?1 and expires_at > ?2 and disabled = 0";
     let role = connection
