@@ -2407,29 +2407,104 @@ async fn a_login_with_a_code_needs_no_key() {
     tested.no_secret_came_out();
 }
 
+const LOGIN: &str = "/services/torbox/login";
+const CHECK: &str = "/services/torbox/login/check";
+
+/// Each login has a number, and gives a key with the same one: "hush-1", then "hush-2". While
+/// the server waits for the answer to this address, account 1 loses its rights, once.
+async fn logins(loses_at: Arc<Mutex<Option<(&'static str, PathBuf)>>>) -> Fake {
+    let count = AtomicUsize::new(0);
+    Fake::start(move |seen| {
+        let lost = loses_at.lock().unwrap().take_if(|(path, _)| seen.path.ends_with(*path));
+        if let Some((_, database)) = lost {
+            let database = rusqlite::Connection::open(database).unwrap();
+            database.execute("update user set role = 'listener' where id = 1", []).unwrap();
+        }
+        if seen.path.ends_with("/device/start") {
+            let code = format!("hush-{}", count.fetch_add(1, Ordering::Relaxed) + 1);
+            let url = "https://torbox.example/oauth/device";
+            said(json!({ "device_code": code, "verification_url": url }))
+        } else if seen.path.ends_with("/device/token") {
+            said(json!({ "access_token": seen.json()["device_code"], "token_type": "bearer" }))
+        } else {
+            said(json!({ "plan": 1 }))
+        }
+    })
+    .await
+}
+
+/// A second administrator, on another device.
+async fn second(tested: &Tested, path: &str) -> (StatusCode, Value) {
+    let sql = "update user set role = 'admin' where id = 2";
+    tested.server.app.db.write(move |t| Ok(t.execute(sql, [])?)).await.unwrap();
+    let uri = format!("{V1}{path}");
+    let answer = tested.server.call(&tested.server.listener, Method::POST, &uri, None).await;
+    tested.note(&answer);
+    answer
+}
+
+/// The key that the server uses, as TorBox sees it.
+async fn key_in_use(tested: &Tested, torbox: &Fake) -> String {
+    let uri = format!("{V1}/services/torbox/test");
+    let body = Some(json!({}));
+    let server = &tested.server;
+    server.call(&server.listener, Method::POST, &uri, body).await;
+    torbox.seen().last().unwrap().header("authorization").to_owned()
+}
+
 /// Whoever confirms a login gives the server their own account of TorBox, which then sees all that
 /// is asked for here.
 #[tokio::test]
 async fn a_login_is_only_kept_for_an_administrator() {
-    let database = Arc::new(Mutex::new(PathBuf::new()));
-    let path = Arc::clone(&database);
-    let torbox = Fake::start(move |seen| {
-        if seen.path.ends_with("/start") {
-            let url = "https://torbox.example/oauth/device";
-            return said(json!({ "device_code": "hush-device", "verification_url": url }));
+    let refused = (StatusCode::FORBIDDEN, json!({ "error": "not allowed" }));
+    for lost in ["/device/start", "/device/token"] {
+        let loses_at = Arc::<Mutex<_>>::default();
+        let torbox = logins(Arc::clone(&loses_at)).await;
+        let tested = Tested::start(None, Some(&torbox)).await;
+        assert_eq!(second(&tested, LOGIN).await.0, StatusCode::OK);
+        let is_start = lost == "/device/start";
+        if !is_start {
+            let started = tested.admin(Method::POST, LOGIN, Value::Null).await;
+            assert_eq!(started.0, StatusCode::OK);
         }
-        // While the server waits for this answer.
-        let database = rusqlite::Connection::open(&*path.lock().unwrap()).unwrap();
-        database.execute("update user set role = 'listener' where id = 1", []).unwrap();
-        said(json!({ "access_token": TORBOX_KEY, "token_type": "bearer" }))
-    })
-    .await;
+        let path = if is_start { LOGIN } else { CHECK };
+        *loses_at.lock().unwrap() = Some((lost, tested.server.dir.path().join("test.db")));
+        assert_eq!(tested.admin(Method::POST, path, Value::Null).await, refused, "{lost}");
+        assert!(!is_set(&tested.server.app, Service::Torbox).await.unwrap());
+        if is_start {
+            // The login of the other one is still there.
+            assert_eq!(second(&tested, CHECK).await.1["state"], "done");
+            assert_eq!(key_in_use(&tested, &torbox).await, "Bearer hush-1");
+        }
+        tested.no_secret_came_out();
+    }
+}
+
+/// Their page would say that it is done, with the account of somebody else.
+#[tokio::test]
+async fn a_login_is_only_for_who_started_it() {
+    let torbox = logins(Arc::default()).await;
     let tested = Tested::start(None, Some(&torbox)).await;
-    *database.lock().unwrap() = tested.server.dir.path().join("test.db");
-    let (status, _) = tested.admin(Method::POST, "/services/torbox/login", Value::Null).await;
-    assert_eq!(status, StatusCode::OK);
-    let check = tested.admin(Method::POST, "/services/torbox/login/check", Value::Null).await;
-    assert_eq!(check, (StatusCode::FORBIDDEN, json!({ "error": "not allowed" })));
+    let state = |answer: (StatusCode, Value)| {
+        assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+        answer.1["state"].as_str().unwrap_or("started").to_owned()
+    };
+    let first = async |path: &str| state(tested.admin(Method::POST, path, Value::Null).await);
+    let other = async |path: &str| state(second(&tested, path).await);
+
+    assert_eq!(first(LOGIN).await, "started");
+    assert_eq!(other(CHECK).await, "expired");
     assert!(!is_set(&tested.server.app, Service::Torbox).await.unwrap());
+    assert_eq!(first(CHECK).await, "done", "nobody ended it");
+    assert_eq!(key_in_use(&tested, &torbox).await, "Bearer hush-1");
+
+    // The last one who starts wins.
+    assert_eq!((first(LOGIN).await, other(LOGIN).await), ("started".into(), "started".into()));
+    assert_eq!(first(CHECK).await, "expired");
+    assert_eq!(other(CHECK).await, "done");
+    assert_eq!(key_in_use(&tested, &torbox).await, "Bearer hush-3");
+
+    assert_eq!((first(LOGIN).await, first(CHECK).await), ("started".into(), "done".into()));
+    assert_eq!(key_in_use(&tested, &torbox).await, "Bearer hush-4");
     tested.no_secret_came_out();
 }
