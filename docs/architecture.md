@@ -339,6 +339,8 @@ into the library. `people.rs` and `admin.rs` are the addresses.
   whole or not, and in `kept_files`. The rest goes on from the backup. At worst a book is fetched twice.
 - **A restore takes back every permission to send private torrents to TorBox** (`settings::take_permissions_back`): it
   may have been withdrawn since, and the owner can lose their account for ever. What TorBox has is only followed.
+- **A restore forgets no private torrent**: `copy::carry_over` writes what `torrent_site` learned since the backup in
+  the content that comes back. Only a damaged database loses it.
 - **A torrent file is fetched once for all the attempts** (`requests/torrents.rs`), because a tracker counts each fetch
   and the owner is the one who is punished. Nothing is fetched while none of the programs that may have it answers, nor
   if the release is private and only TorBox is left without the permission. TorBox does not say how many places are
@@ -346,7 +348,8 @@ into the library. `people.rs` and `admin.rs` are the addresses.
   was kept.
 - **A limited site says nothing about a release.** It is not refused, and it stays in the list while its site is not
   searched. Another one may be taken meanwhile, with the usual dates of the searches: the end of a pause alone is no
-  reason to search every site again. The reason is `tracker`, its detail names the site, and after three days it is in
+  reason to search every site again. Of two sites with the same torrent, one that gave nothing since its last limit
+  comes last, however many people share it there. The reason is `tracker`, its detail names the site, and after three days it is in
   `to_do` even if an administrator chose a longer time.
 - **A kept file holds the passkey of the owner**: it is in `torrents/` of the data folder (0600), and not in the
   database, because a backup is a copy of the database. Its name is made of the release, its tracker and whether it is
@@ -356,14 +359,20 @@ into the library. `people.rs` and `admin.rs` are the addresses.
 - **The rule of a tracker is read just before TorBox is asked**, not before Prowlarr gave the torrent or while
   qBittorrent says no, which may take minutes: a permission that is withdrawn meanwhile is not used. Accepted: one that
   is withdrawn while Chapiton already talks to TorBox comes too late.
-- **A private torrent belongs to each private site that has it.** Two sites that say the same info hash share the key of
-  a release, and only the best place to get it is kept. So `release_site` knows every site that had it in a search of an
-  open request, and TorBox gets it only if an administrator allowed it for each private one (`sites.rs`, the one place
-  that decides). Once private stays private. A torrent that was read is also known by its own info hashes, because
-  another site may have a magnet of it under another key.
-- **Prowlarr is asked just before TorBox gets a torrent of a public site**, about all the public sites that had it: one
-  may be private since the search, and a magnet never tells it. Another name for the same number counts as private too.
-  If Prowlarr does not answer, or the site that gives the torrent is gone from it, the request waits.
+- **A private torrent belongs to each private site that has it**, for ever: the account of the owner is still there once
+  the book is in the library. `torrent_site` knows by info hash every site that had a torrent, whichever request found
+  it, and TorBox gets it only if an administrator allowed it for each private one (`sites.rs`, the one place that
+  decides). Once private stays private. The hashes of a torrent that was read are written too, because another site may
+  have a magnet of it under another key.
+- **A site is the one that Prowlarr lists today** with the same number or the same name: an administrator may rename it
+  or add it again, and their permission is for what they see. If two sites fit, both must be allowed. If none does,
+  TorBox does not get this torrent, and another release is taken: a doubt is private. Only a public site that is gone
+  is forgotten, by the next search.
+- **Prowlarr is asked just before TorBox gets a torrent**: a site may be private since the search, and a magnet never
+  tells it. The permissions and what other searches found meanwhile are read in the transaction that writes the
+  download, after that answer. If Prowlarr does not answer, the request waits.
+- **A site that is gone from Prowlarr holds no book back**: its release is passed, and a new search follows at once. The
+  same torrent under another number of the site is another release.
 - **Accepted: one release may be in both programs** if the server dies between the answer of TorBox and the database,
   and the permission for TorBox goes at that moment: qBittorrent is asked next. The one in TorBox stays there
   until the owner of the account removes it.
