@@ -744,7 +744,7 @@ fn read_files(
             content.tracks.clear();
             false
         }
-        Some(before) => content.is_another(book, &before, duration_ms),
+        Some(before) => content.is_another(&before, duration_ms),
         None => false,
     };
     let is_kept = !content.tracks.is_empty();
@@ -879,6 +879,27 @@ mod tests {
         assert!(matches!(found, Err(Error::Interrupted)));
         let removed = remove_old_covers(&app, &stop).await;
         assert!(matches!(removed, Err(Error::Interrupted)));
+
+        // After a restore on a new machine, all of them are lost.
+        let books =
+            "with recursive n (i) as (select 100 union all select i + 1 from n where i < 3000)
+             insert into item (library_id, title, sort_title, added_at, cover)
+             select 1, '', '', 1, i from n";
+        app.db.write(|t| Ok(t.execute_batch(books)?)).await.unwrap();
+        let forgotten = async || -> i64 {
+            let sql = "select count(*) from item where cover = 0";
+            app.db.read(|c| Ok(c.query_row(sql, [], |row| row.get(0))?)).await.unwrap()
+        };
+        let stop = Stop::default();
+        let tell = async {
+            while forgotten().await == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            stop.now();
+        };
+        let (found, ()) = tokio::join!(forget_lost_covers(&app, &stop, 1), tell);
+        assert!(matches!(found, Err(Error::Interrupted)));
+        assert!(forgotten().await < 2900);
     }
 
     /// A share that leaves during a scan has no file any more, or no folder.

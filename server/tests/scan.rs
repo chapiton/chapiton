@@ -21,8 +21,9 @@ use axum::{
 use chapiton::{
     Error, accounts,
     app::App,
+    db::Db,
     http,
-    jobs::{self, Kind, Stop, Task},
+    jobs::{self, Kind, Rules, Stop, Task},
     scan::{self, walk::Walk},
 };
 use common::{ADMIN, LISTENER, Server};
@@ -30,6 +31,7 @@ use http_body_util::BodyExt;
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::runtime::Builder;
 use tower::ServiceExt;
 
 const PLAIN: &[u8] = include_bytes!("fixtures/plain.mp3");
@@ -603,33 +605,33 @@ async fn another_book_in_the_same_folder_is_a_new_one() {
         (wav(9 * HOUR, &[phare, first]), wav(7 * HOUR, &[phare, second]), true),
         (wav(9 * HOUR, &[phare, first]), wav(9 * HOUR, &[mer, second]), true),
         // Another recording, other tags, or both but the same number.
-        (wav(9 * HOUR, &[phare]), wav(7 * HOUR, &[phare]), false),
+        (wav(9 * HOUR, &[phare]), wav(7 * HOUR, &[("TALB", "« LEPHÂRE ! »")]), false),
         (wav(9 * HOUR, &[phare]), wav(9 * HOUR + 60, &[mer]), false),
-        (wav(9 * HOUR, &[phare]), wav(7 * HOUR, &[("TALB", "Le Phare (version longue)")]), false),
         (wav(9 * HOUR, &[phare, isbn[0]]), wav(7 * HOUR, &[mer, isbn[1]]), false),
         // Two shops sell it, each with its own number.
         (wav(9 * HOUR, &[phare, first]), wav(9 * HOUR, &[phare, second]), false),
-        // Only its folder gave it a name.
-        (wav(9 * HOUR, &[]), wav(7 * HOUR, &[mer]), false),
-        // The words of a title are also in others.
-        (
-            wav(20 * HOUR, &[("TALB", "Dune")]),
-            wav(9 * HOUR, &[("TALB", "Le Messie de Dune")]),
-            true,
-        ),
-        (wav(9 * HOUR, &[("TALB", "Les Étés 2 - Le Phare")]), wav(7 * HOUR, &[phare]), false),
-        // The names of its people and of its series are not titles.
-        (
-            wav(9 * HOUR, &[("TALB", "Anne Durand - Le Phare"), ("TPE1", "Anne Durand")]),
-            wav(7 * HOUR, &[("TALB", "Le Phare - Anne Durand")]),
-            false,
-        ),
-        (
-            wav(9 * HOUR, &[("TALB", "Les Étés"), ("TXXX", "SERIES\0Les Étés")]),
-            wav(7 * HOUR, &[("TALB", "Les Étés : Le Phare")]),
-            true,
-        ),
+        // Without tags, it had the name of its folder.
+        (wav(9 * HOUR, &[]), wav(7 * HOUR, &[mer]), true),
     ];
+    // Nobody can tell a note from what makes another book: with another length,
+    // only the whole title counts.
+    let titles = [
+        ("Dune", "Le Messie de Dune"),
+        ("Le Phare", "Le Phare (version longue)"),
+        ("Les Misérables (Tome I)", "Les Misérables (Tome II)"),
+        (
+            "The Way of Kings (1 of 5) [Dramatized Adaptation]",
+            "The Way of Kings (2 of 5) [Dramatized Adaptation]",
+        ),
+        ("Le Phare (Partie 1)", "Le Phare (Partie 2)"),
+        ("Le Phare (1/2)", "Le Phare (2/2)"),
+        ("Dune - Livre audio", "Hypérion - Livre audio"),
+        ("Le Phare - Lu par Paul Petit", "La Mer - Lu par Paul Petit"),
+    ];
+    let other = |(before, after)| {
+        (wav(9 * HOUR, &[("TALB", before)]), wav(7 * HOUR, &[("TALB", after)]), true)
+    };
+    let cases: Vec<_> = cases.into_iter().chain(titles.map(other)).collect();
     for (index, (before, ..)) in cases.iter().enumerate() {
         home.add(&format!("{index}/Lecture/a.wav"), before);
     }
@@ -650,8 +652,8 @@ async fn another_book_in_the_same_folder_is_a_new_one() {
         // Nobody loses a position, whichever book it is.
         assert_eq!(home.book(*id).await["missing_at"].is_i64(), is_another, "{path}");
     }
-    assert_eq!(counts(&outcome), [13, 5, 8, 5, 0], "{outcome}");
-    assert_eq!(home.positions().await.len(), 13);
+    assert_eq!(counts(&outcome), [16, 12, 4, 12, 0], "{outcome}");
+    assert_eq!(home.positions().await.len(), 16);
 
     // It comes back somewhere else, and is the book that people know.
     fs::create_dir(home.root.join("Le Phare")).unwrap();
@@ -1389,6 +1391,36 @@ async fn a_cover_inside_a_refused_file_stays() {
     assert_eq!(home.book(id).await["cover"], before);
 }
 
+/// The numbers of its tags say more than the names of the files.
+#[tokio::test]
+async fn a_refused_file_keeps_its_place_when_all_is_read_again() {
+    let home = Home::new().await;
+    let (first, last) = (home.root.join("x/b.mp3"), home.root.join("x/a.mp3"));
+    home.add("x/b.mp3", mp3(&[("TALB", "Le Phare"), ("TRCK", "1")]));
+    home.add("x/a.mp3", mp3(&[("TIT2", "Fin"), ("TRCK", "2")]));
+    home.scan().await;
+    let id = home.id("x").await;
+    let files = "select path, position from file order by position";
+    let before = home.rows(files).await;
+    assert_eq!(before, [("x/b.mp3".to_owned(), 0), ("x/a.mp3".to_owned(), 1)]);
+    let title = home.book(id).await["title"].clone();
+    for file in [first, last] {
+        let uri = format!("/items/{id}/scan");
+        assert_eq!(home.admin(Method::POST, &uri, Value::Null).await.0, StatusCode::NO_CONTENT);
+        if !refuse(&file) {
+            return;
+        }
+        for _ in 0..2 {
+            home.scan_now().await;
+            assert_eq!(home.rows(files).await, before);
+            assert_eq!(home.book(id).await["title"], title);
+        }
+        allow(&file);
+        assert_eq!(problems(&home, &home.scan_now().await), vec![]);
+        assert_eq!(home.rows(files).await, before);
+    }
+}
+
 /// The names of its files are listed, and nothing else.
 #[tokio::test]
 async fn a_folder_that_only_gives_names_changes_nothing() {
@@ -1427,6 +1459,7 @@ async fn a_metadata_json_that_is_refused_takes_nothing_away() {
     home.scan().await;
     let id = home.id("x").await;
     let before = home.book(id).await;
+    let kept = fs::read(home.root.join("x/2.mp3")).unwrap();
     home.add("x/1.mp3", mp3(&[("TALB", "Autre titre"), ("TIT2", "c")]));
     home.add("x/3.mp3", mp3(&[("TALB", "Faux titre"), ("TIT2", "d")]));
     settle(&home.root);
@@ -1451,7 +1484,14 @@ async fn a_metadata_json_that_is_refused_takes_nothing_away() {
         // Also when somebody asks to read all of it again.
         asked().await;
     }
+    home.scan_now().await;
     allow(&json);
+    // That was not done to the end: this file is opened once more.
+    poison(&home.root.join("x/2.mp3"));
+    let broken = pairs(&[("x/2.mp3", "file_broken")]);
+    assert_eq!(problems(&home, &home.scan_now().await), broken);
+    home.add("x/2.mp3", kept);
+    settle(&home.root);
     home.scan_now().await;
     let book = home.book(id).await;
     assert_eq!((&book["title"], &book["chapters"]), (&before["title"], &before["chapters"]));
@@ -2315,6 +2355,60 @@ async fn a_scan_that_somebody_cancels_comes_back() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     until(&app, is_planned).await;
     assert_eq!(home.next_scan().await, 6 * 60);
+}
+
+/// A server that starts again by itself must not do it for ever because of one
+/// file: after three times it has some hours.
+#[test]
+fn a_scan_that_crashes_the_server_is_given_up() {
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+    static CRASH: Kind = Kind {
+        name: "scan",
+        heavy: true,
+        timeout: Duration::from_secs(60),
+        attempts: 3,
+        run: |_, _| {
+            RUNS.fetch_add(1, Ordering::Relaxed);
+            Box::pin(std::future::pending())
+        },
+    };
+    let runtime = || Builder::new_current_thread().enable_all().build().unwrap();
+    let first = runtime();
+    let home = first.block_on(Home::new());
+    let data = home.server.dir.path();
+    // What the runner deals with as soon as it starts.
+    let is_done = "select count(*) = 0 from job where kind = 'scan'
+         and (state = 'running' or state = 'queued' and run_at <= unixepoch('subsec') * 1000)";
+    let start = async || {
+        let app = App::new(Db::open(&data.join("test.db")).unwrap().0, data);
+        scan::start(&app, None).await;
+        let (kinds, pause) = (vec![&CRASH].leak(), Duration::ZERO);
+        jobs::start_with(&app, Rules { kinds, pause, ..Rules::default() });
+        loop {
+            let read = app.db.read(move |c| Ok(c.query_row(is_done, [], |row| row.get(0))?));
+            let is_done: bool = read.await.unwrap();
+            let runs = RUNS.swap(0, Ordering::Relaxed);
+            if is_done || runs > 0 {
+                return runs;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    // Each one ends without a word when its runtime is dropped.
+    let starts: Vec<_> = (0..12).map(|_| runtime().block_on(start())).collect();
+    assert_eq!(starts, [1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0]);
+
+    // The other libraries do not wait for that one.
+    let due = first.block_on(async {
+        let sql = "insert into library (id, name, created_at) values (100, 'Autres', 1);
+             delete from job;
+             insert into job (kind, key, state, attempts, run_at, created_at)
+             select 'scan', id, 'running', 1, 0, 0 from library where id <> 100";
+        home.server.app.db.write(|t| Ok(t.execute_batch(sql)?)).await.unwrap();
+        scan::start(&home.server.app, None).await;
+        home.rows("select key, 1 from job where state = 'queued'").await
+    });
+    assert_eq!(due, [("100".to_owned(), 1)]);
 }
 
 /// The backup has no picture, and the disk went on without it.

@@ -114,10 +114,23 @@ pub async fn start(app: &App, books: Option<PathBuf>) {
     {
         tracing::warn!(path = %books.display(), %error, "CHAPITON_BOOKS cannot be a library");
     }
-    // Things changed while the server was stopped.
-    if let Err(error) = app.db.write(|t| queue(t, None, Duration::ZERO)).await {
+    if let Err(error) = app.db.write(scan_what_changed).await {
         tracing::warn!(%error, "the libraries are not scanned now, but in a few hours");
     }
+}
+
+/// Things changed while the server was stopped. A scan that still runs in the
+/// table was cut by a crash, and the runner tries it again or gives it up: one
+/// more beside it would start afresh, and crash the server for ever.
+fn scan_what_changed(t: &Transaction) -> Result<()> {
+    let sql = "select id from library where not exists
+         (select 1 from job where kind = ?1 and key = library.id and state = 'running')";
+    let mut statement = t.prepare(sql)?;
+    let libraries = statement.query_map([LIBRARY.name], |row| row.get(0))?;
+    for library in libraries.collect::<rusqlite::Result<Vec<_>>>()? {
+        queue(t, Some(library), Duration::ZERO)?;
+    }
+    Ok(())
 }
 
 /// Work on files stays off the threads that answer requests.

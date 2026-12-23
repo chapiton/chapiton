@@ -85,8 +85,9 @@ library, and that a small home machine does not notice.
   first place. A copy whose original left later, with the same durations, takes its place unless somebody opened it.
   Inodes are not stable on network shares: nothing uses them.
 - A place where every file is new is read after all the others: its book may be in the next folder, in a series that was
-  numbered again. If it is nowhere, the new files are a better copy of it, unless they are clearly another book: another
-  ASIN or ISBN, or another title with another duration. That one is new, and the old one is missing with its positions.
+  numbered again. If it is nowhere, the new files are a better copy of it, unless they are another book: another ASIN or
+  ISBN, or another title with another duration. That one is new, and the old one is missing with its positions. **Titles
+  are compared as a whole.** No rule tells a note, "(version longue)", from what makes another book, "(1 of 5)".
 - **A scan never deletes a book.** Without its files it is missing, and it waits for them.
 - **A refusal of the disk says nothing about a file.** What is known stays, and the next scan reads it again. The
   readers of tags take an error for the end of the file, so they read through `Source`, which remembers it.
@@ -99,8 +100,10 @@ library, and that a small home machine does not notice.
 - The watcher only makes the page right sooner. Network shares say nothing, so every library is scanned every six hours.
   It adds jobs and writes nothing else.
 - **A start and a restore scan everything at once.** The disk went on without the database, and the backups have no
-  cover. The address of a lost cover is a 404 until the scan has made it again.
-- A request to read a book again stays until all its files were read, even if it comes while a scan reads them.
+  cover. The address of a lost cover is a 404 until the scan has made it again. But a scan that was cut by a crash
+  belongs to the runner: one more beside it would start afresh, and one file would crash the server for ever.
+- A request to read a book again stays until all its files were read, even if it comes while a scan reads them. Until
+  then the book keeps its order and what is known of it.
 - A cover is named after its content. Its address never shows another picture, and a browser asks for it once.
 
 ## Background jobs

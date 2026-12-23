@@ -81,20 +81,14 @@ impl Content {
         self.tracks.iter().map(|track| track.duration_ms).sum()
     }
 
-    /// Whether these are clearly not the files of the book that was in this
-    /// place. A better copy of it is still the same book.
-    pub fn is_another(&self, book: &Book, before: &Metadata, duration_ms: i64) -> bool {
+    /// Whether these are the files of another book than the one that was in this
+    /// place. A better copy of it is as long, or has the same title. All of the
+    /// title counts: nobody can tell which of its words make another book.
+    pub fn is_another(&self, before: &Metadata, duration_ms: i64) -> bool {
         let Some(now) = &self.metadata else { return false };
         let is_as_long = same_duration(duration_ms, self.duration_ms());
-        let both = [before, now];
-        let authors: Vec<_> =
-            both.iter().flat_map(|book| &book.authors).map(|name| key(name)).collect();
-        let series: Vec<_> =
-            both.iter().flat_map(|book| &book.series).map(|series| key(&series.name)).collect();
-        // The name of the folder says nothing: it did not change.
-        let named = key(&named(book).0.title);
-        let has_same_title = [&before.title, &now.title].map(|title| key(title)).contains(&named)
-            || names::is_same_title(&before.title, &now.title, &authors, &series);
+        let [old, new] = [before, now].map(|book| key(&book.title).replace(' ', ""));
+        let has_same_title = old == new;
         let code = |code: &Option<String>| code.as_deref().unwrap_or_default().to_uppercase();
         let codes = [
             [&before.asin, &now.asin].map(code),
@@ -150,6 +144,7 @@ pub fn read(
         }),
         None => Json::default(),
     };
+    let places: HashMap<_, _> = known.iter().map(|track| track.id).zip(0..).collect();
     let is_there = |track: &Track| book.sounds.iter().any(|file| track.is(file));
     // What it said before stays until it can be read again.
     let is_waited_for = content.retry && known.iter().any(is_there);
@@ -163,7 +158,7 @@ pub fn read(
     for track in &known {
         *dates.entry((track.size, track.modified_at)).or_insert(0) += 1;
     }
-    let mut lost_description = false;
+    let (mut lost_description, mut lost_place) = (false, false);
     for (file, same) in book.sounds.iter().zip(find_known(known, &book.sounds)) {
         let is_named =
             is_waited_for || content.metadata.as_ref().is_some_and(|tags| !tags.title.is_empty());
@@ -197,12 +192,19 @@ pub fn read(
                 content.complete &= reason == Reason::FileBroken;
                 content.problems.push(Problem::new(root, &file.path, reason));
                 let kept = same.filter(|_| reason == Reason::FileUnreadable);
-                lost_description |= kept.as_ref().is_some_and(|track| track.describes);
+                // Who asked to read all again also made its numbers forgotten.
+                lost_place |= again && kept.is_some();
+                lost_description |= kept.as_ref().is_some_and(|track| again || track.describes);
                 content.tracks.extend(kept);
             }
         }
     }
-    order(&mut content.tracks, &book.sounds);
+    if lost_place {
+        let place = |track: &Track| places.get(&track.id).copied().unwrap_or(usize::MAX);
+        content.tracks.sort_by_key(place);
+    } else {
+        order(&mut content.tracks, &book.sounds);
+    }
     if let Some(tags) = content.metadata.take().filter(|_| !lost_description) {
         let title =
             if let [only] = &content.tracks[..] { only.title.clone() } else { String::new() };
@@ -307,21 +309,16 @@ fn order(tracks: &mut [Track], files: &[File]) {
     }
 }
 
-/// What its folder says about a book, and the number of the volume.
-fn named(book: &Book) -> (Metadata, String) {
+/// The best source first: the file beside the book, its tags, then its folders.
+fn describe(book: &Book, mut metadata: Metadata, tags: Metadata, title: String) -> Metadata {
+    fill(&mut metadata, tags);
+    fill(&mut metadata, Metadata { title, ..Metadata::default() });
     // The only file of the book gives it its name, without ".m4b".
     let path = match mime(&book.path).and_then(|_| book.path.rsplit_once('.')) {
         Some((path, _)) if book.sounds.iter().any(|file| file.path == book.path) => path,
         _ => &book.path,
     };
-    names::read(path)
-}
-
-/// The best source first: the file beside the book, its tags, then its folders.
-fn describe(book: &Book, mut metadata: Metadata, tags: Metadata, title: String) -> Metadata {
-    fill(&mut metadata, tags);
-    fill(&mut metadata, Metadata { title, ..Metadata::default() });
-    let (mut named, number) = named(book);
+    let (mut named, number) = names::read(path);
     // "Genre/Author/Title" is not a series named after its author.
     named.series.retain(|series| !metadata.authors.iter().any(|a| key(a) == key(&series.name)));
     fill(&mut metadata, named);
