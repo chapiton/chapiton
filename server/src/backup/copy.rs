@@ -13,7 +13,7 @@ use std::{
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, config::DbConfig, ffi};
 
 use super::{DAILY, Name};
-use crate::{Error, Result, accounts, app::now_ms, db, jobs::Stop, scan};
+use crate::{Error, Result, accounts, app::now_ms, db, jobs::Stop, requests, scan};
 
 const BROKEN: Error = Error::BadRequest("this file is not a whole backup of Chapiton");
 /// More rows than the server adds to a table in a millisecond, on average since
@@ -363,6 +363,8 @@ pub fn prepare(backup: &Path, folder: &Path) -> Result<Part> {
     forget_backups(&copy)?;
     let t = copy.transaction()?;
     skip_given_numbers(&t)?;
+    requests::keep_what_was_leaving(&t)?;
+    requests::take_permissions_back(&t)?;
     // The disk went on without this database, and its covers are not in it.
     scan::queue(&t, None, Duration::ZERO)?;
     t.commit()?;

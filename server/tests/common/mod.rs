@@ -23,7 +23,7 @@ pub const LISTENER: i64 = 2;
 
 /// Each table whose numbers can be used to change or to play something, and a
 /// new row of it. They belong to the listener, to the library 1 and to the book 1.
-pub const NUMBERED: [(&str, &str); 11] = [
+pub const NUMBERED: [(&str, &str); 12] = [
     ("bookmark", "(user_id, item_id, position_ms, created_at) values (2, 1, 1, 0)"),
     (
         "file",
@@ -41,9 +41,10 @@ pub const NUMBERED: [(&str, &str); 11] = [
     ),
     (
         "download",
-        "(request_id, program, remote_id, release_key, title, moved_at, created_at)
-         values ((select max(id) from request), 'torbox', '', '', '', 0, 0)",
+        "(request_id, program, release_key, title, state, seen_at, moved_at, created_at)
+         values ((select max(id) from request), 'torbox', '', '', 'done', 0, 0, 0)",
     ),
+    ("kept_files", "(title, folder, reason, created_at) values ('Contes', '/contes', 'unused', 0)"),
     (
         "session",
         "(token_hash, user_id, created_at, last_seen_at, expires_at) values (x'00', 2, 0, 0, 0)",
@@ -107,8 +108,12 @@ impl Server {
 
     /// As it is when it first starts: without any account.
     pub fn empty() -> Self {
-        let dir = TempDir::new().unwrap();
-        let app = App::new(Db::open(&dir.path().join("test.db")).unwrap().0, dir.path());
+        Self::on(TempDir::new().unwrap(), "test.db")
+    }
+
+    /// On a database of this folder, which may be there already.
+    pub fn on(dir: TempDir, database: &str) -> Self {
+        let app = App::new(Db::open(&dir.path().join(database)).unwrap().0, dir.path());
         let router = http::router(app.clone(), vec!["books.example.org".to_owned()]);
         Self { app, admin: String::new(), listener: String::new(), router, dir }
     }
