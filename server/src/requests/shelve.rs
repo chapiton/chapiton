@@ -124,8 +124,11 @@ fn put(
     stop: &Stop,
 ) -> Result<Checked<String>> {
     let check_disk = || match has_books && !walk::has_files(root)? {
-        // The book would be hidden under the disk once it is back.
-        true => Err(Error::Conflict("the folder of the library is empty: is its disk there?")),
+        // The book would be hidden under the disk once it is back. Nothing tells a disk that left
+        // from a person who removed the only book: the scan has the same doubt, and keeps it.
+        true => Err(Error::Conflict(
+            "the folder of the library is empty: if its disk is there, create any folder in it",
+        )),
         false => Ok(()),
     };
     check_disk()?;

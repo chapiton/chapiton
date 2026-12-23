@@ -1019,6 +1019,33 @@ async fn what_may_pass_is_an_error_and_not_a_refusal() {
 }
 
 #[tokio::test]
+async fn somebody_may_remove_the_only_book() {
+    let home = Home::new().await;
+    // The scan knows a book that moved by the sizes of its files.
+    for (more, name) in [(0, "a.wav"), (30, "b.wav"), (60, "c.wav")] {
+        home.download(name, wav(3 * HOUR + more, &[]));
+    }
+    home.shelve("a.wav", &wanted("Le Phare", 3)).await;
+    // The folder of the author is still there.
+    fs::remove_dir_all(home.library.join("Zoé Durand/Le Phare")).unwrap();
+    home.shelve("b.wav", &wanted("Le Vent", 3)).await;
+    // Now it may also be a disk that left, until somebody follows the advice of the error.
+    fs::remove_dir_all(home.library.join("Zoé Durand")).unwrap();
+    let book = wanted("La Pluie", 3);
+    for _ in 0..2 {
+        assert!(matches!(home.try_shelve("c.wav", &book).await, Err(Error::Conflict(_))));
+        home.scan().await;
+    }
+    // The scan has the same doubt, and keeps the two books.
+    assert_eq!(home.count("select count(*) from item where missing_at is not null").await, 0);
+    fs::create_dir(home.library.join("any folder")).unwrap();
+    home.shelve("c.wav", &book).await;
+    home.scan().await;
+    assert_eq!(home.count("select count(*) from item where missing_at is not null").await, 2);
+    assert_eq!(home.count("select count(*) from item").await, 3);
+}
+
+#[tokio::test]
 async fn a_missing_book_that_comes_back_keeps_its_positions() {
     let home = Home::new().await;
     home.download("a.wav", wav(3 * HOUR, &[]));
