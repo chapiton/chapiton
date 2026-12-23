@@ -84,6 +84,7 @@ export const text = inLanguage({
 		deadLink: 'Ce lien ne marche plus',
 		deadLinkIntro:
 			'Il a déjà servi, il a plus de 7 jours, ou il est incomplet. Demandez-en un nouveau à la personne qui vous l’a envoyé.',
+		maybeAccepted: 'Si vous venez de l’accepter, votre compte existe déjà.',
 		haveAccount: 'J’ai déjà un compte',
 		alreadyIn: (name: string) =>
 			`Cet appareil est connecté au compte de ${name}. Si vous continuez, il quittera ce compte.`,
@@ -223,6 +224,7 @@ export const text = inLanguage({
 		deadLink: 'This link does not work any more',
 		deadLinkIntro:
 			'It was already used, it is more than 7 days old, or a part of it is missing. Ask the person who sent it for a new one.',
+		maybeAccepted: 'If you have just accepted it, your account already exists.',
 		haveAccount: 'I already have an account',
 		alreadyIn: (name) =>
 			`This device is signed in to the account of ${name}. If you go on, it leaves this account.`,
@@ -274,7 +276,8 @@ export const text = inLanguage({
 		disconnected: 'Device disconnected',
 
 		proof: 'Is it really you?',
-		proofIntro: 'To protect your account, show once more that it is you. The rest will follow by itself.',
+		proofIntro:
+			'To protect your account, show once more that it is you. The rest will follow by itself.',
 		proofWrong: 'This is not your password.',
 		proofRefused: 'This passkey is not one of your account. Try another one.',
 		noProof:

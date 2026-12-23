@@ -48,7 +48,8 @@
 
 {#if !invitation}
 	<Screen title={text.deadLink} intro={text.deadLinkIntro} logo>
-		{#if left}<p>{left}</p>{/if}
+		<!-- Or the answer was lost, and they try again. -->
+		<p>{left || text.maybeAccepted}</p>
 		<Button kind="other" href="/sign-in">{text.haveAccount}</Button>
 	</Screen>
 {:else if invitation.account}

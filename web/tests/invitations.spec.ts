@@ -206,6 +206,33 @@ test('a link that is opened while somebody is signed in', async ({ page, chapito
 	await expect(page.getByRole('button', { name: 'Jeanne' })).toBeVisible();
 });
 
+test('an invitation whose answer was lost', async ({ page, chapiton, visitor }) => {
+	await setUp(page, chapiton);
+	await visitor.goto(linkOf(await invite(page, { name: 'Jeanne' })));
+	await visitor.getByRole('button', { name: 'Choisir un mot de passe' }).click();
+	await visitor.getByLabel('Mot de passe').fill(password);
+	const create = visitor.getByRole('button', { name: 'Créer mon compte' });
+	// It is done, but nobody hears of it.
+	await visitor.route(
+		'**/api/v1/invitation',
+		async (route) => {
+			await call(page, 'POST', '/invitation', route.request().postDataJSON());
+			await route.abort();
+		},
+		{ times: 1 }
+	);
+	await create.click();
+	await expect(visitor.getByText('C’est peut-être fait quand même')).toBeVisible();
+	await create.click();
+	await expect(visitor.getByRole('heading', { name: 'Ce lien ne marche plus' })).toBeVisible();
+	await expect(visitor.getByText('votre compte existe déjà')).toBeVisible();
+	await visitor.getByRole('link', { name: 'J’ai déjà un compte' }).click();
+	await visitor.getByLabel('Votre nom').fill('Jeanne');
+	await visitor.getByLabel('Mot de passe', { exact: true }).fill(password);
+	await visitor.getByRole('button', { name: 'Se connecter' }).click();
+	await expect(visitor.getByRole('button', { name: 'Jeanne' })).toBeVisible();
+});
+
 test('what was typed is still there in a page that the browser kept', async ({
 	page,
 	chapiton,
