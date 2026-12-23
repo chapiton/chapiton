@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import { call, expect, password, setUp, test } from './chapiton.ts';
+import { call, expect, invite, password, setUp, test } from './chapiton.ts';
 
 const html = (page: Page) => page.locator('html');
 
@@ -42,9 +42,8 @@ test('what each person chose is there before the first paint', async ({ page, ch
 });
 
 test('two people on one device do not share their choices', async ({ page, chapiton }) => {
-	test.skip(!chapiton.knowsPasskeys, 'this server does not know the invitations');
 	await setUp(page, chapiton);
-	const { code } = await call<{ code: string }>(page, 'POST', '/invitations', { name: '' });
+	const code = await invite(page, { name: '' });
 	await page.goto('/display');
 	await pick(page, 'Grande');
 	await call(page, 'POST', '/invitation', { code, name: 'Jeanne', password });
@@ -102,7 +101,6 @@ test('everything by keyboard, in the order of the eye', async ({ page, chapiton 
 });
 
 test('the keyboard goes on from the title when its button is gone', async ({ page, chapiton }) => {
-	test.skip(!chapiton.knowsPasskeys, 'this server does not know the invitations');
 	await setUp(page, chapiton);
 	await call(page, 'POST', '/invitations', { name: 'Marcel' });
 	await page.goto('/settings/people');
@@ -143,4 +141,57 @@ test('the header stays in one line, however long the name', async ({ page, chapi
 		const difference = (await middle('button', name)) - (await middle('link', 'Demandes'));
 		expect(Math.abs(difference), text).toBeLessThan(2);
 	}
+});
+
+test('the words of the tabs stay whole', async ({ page, chapiton }) => {
+	await setUp(page, chapiton);
+	await page.goto('/library');
+	const tabs = page.getByRole('navigation', { name: 'Principal' }).getByRole('link');
+	const usual = 15;
+	for (const width of [360, 320]) {
+		await page.setViewportSize({ width, height: 640 });
+		for (const text of ['usual', 'large', 'largest']) {
+			await html(page).evaluate((root, text) => (root.dataset.text = text), text);
+			const seen = await tabs.evaluateAll((links) =>
+				links.map((link) => {
+					const words = document.createRange();
+					words.selectNodeContents(link.lastChild!);
+					const { left, right } = link.getBoundingClientRect();
+					const lines = [...words.getClientRects()].filter(({ width }) => width > 0);
+					return {
+						lines: lines.length,
+						inside: lines.every((line) => line.left >= left && line.right <= right),
+						size: parseFloat(getComputedStyle(link).fontSize)
+					};
+				})
+			);
+			expect(seen).toHaveLength(3);
+			for (const { lines, inside, size } of seen) {
+				expect({ lines, inside }, `${text}, ${width}`).toEqual({ lines: 1, inside: true });
+				expect(size, `${text}, ${width}`).toBeGreaterThanOrEqual(usual);
+			}
+		}
+	}
+});
+
+test('the same message is read out each time', async ({ page, chapiton }) => {
+	await page.context().grantPermissions(['clipboard-write']);
+	await setUp(page, chapiton);
+	await page.goto('/settings/people');
+	await page.getByRole('button', { name: 'Inviter quelqu’un' }).click();
+	await page.getByLabel('Son nom').fill('Jeanne');
+	await page.getByRole('button', { name: 'Créer le lien' }).click();
+	const copy = page.getByRole('button', { name: 'Copier le lien' });
+	await copy.click();
+	const message = page.getByRole('status');
+	await expect(message).toHaveText('Lien copié');
+	// A screen reader reads what comes into the page, not what was there.
+	await message.evaluate((status) => {
+		new MutationObserver((changes) => {
+			if (changes.some(({ addedNodes }) => addedNodes.length)) status.dataset.again = 'yes';
+		}).observe(status, { childList: true });
+	});
+	await copy.click();
+	await expect(message).toHaveAttribute('data-again', 'yes');
+	await expect(message).toHaveText('Lien copié');
 });

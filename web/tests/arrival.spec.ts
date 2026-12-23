@@ -1,4 +1,18 @@
-import { call, expect, goBack, password, setUp, test } from './chapiton.ts';
+import type { Page } from '@playwright/test';
+import { addJeanne, call, expect, goBack, password, setUp, test } from './chapiton.ts';
+
+const signOut = async (page: Page, name: string) => {
+	await page.getByRole('button', { name }).click();
+	await page.getByRole('button', { name: 'Se déconnecter' }).click();
+	await expect(page.getByRole('heading', { name: 'Qui écoute ?' })).toBeVisible();
+};
+
+/** The limit of time comes forty times sooner. */
+const hurry = (page: Page) =>
+	page.addInitScript(() => {
+		const timeout = AbortSignal.timeout.bind(AbortSignal);
+		AbortSignal.timeout = (ms) => timeout(ms / 40);
+	});
 
 test('from the code of the log to the home page, with a password', async ({ page, chapiton }) => {
 	await page.goto('/library');
@@ -47,6 +61,28 @@ test('the steps of the first start are steps for the way back too', async ({ pag
 	await expect(page.getByLabel('Votre nom')).toHaveValue('Zoé');
 	await page.goBack();
 	await expect(page.getByLabel('Code du journal')).toHaveValue(chapiton.code);
+});
+
+test('a server that was started again between the two steps', async ({ page, chapiton }) => {
+	await page.goto('/setup');
+	const code = page.getByLabel('Code du journal');
+	await code.fill(chapiton.code);
+	await page.getByRole('button', { name: 'Continuer' }).click();
+	await page.getByLabel('Votre nom').fill('Zoé');
+	await page.getByRole('button', { name: 'Choisir un mot de passe' }).click();
+	await chapiton.restart();
+	await page.getByLabel('Mot de passe').fill(password);
+	await page.getByRole('button', { name: 'Créer mon compte' }).click();
+	await expect(code).toHaveAccessibleDescription(/Ce n’est pas le bon code. Prenez le dernier/);
+	await expect(code).toBeFocused();
+
+	await code.fill(chapiton.code);
+	await code.press('Enter');
+	await expect(page.getByLabel('Votre nom')).toHaveValue('Zoé');
+	await page.getByRole('button', { name: 'Choisir un mot de passe' }).click();
+	await page.getByLabel('Mot de passe').fill(password);
+	await page.getByRole('button', { name: 'Créer mon compte' }).click();
+	await expect(page.getByRole('heading', { name: 'Accueil' })).toBeVisible();
 });
 
 test('a wrong password, then the right one, then back to where they were', async ({
@@ -130,7 +166,6 @@ test('signing out, then the way back shows nothing', async ({ page, chapiton }) 
 });
 
 test('signed out from another device in the middle of an action', async ({ page, chapiton }) => {
-	test.skip(!chapiton.knowsPasskeys, 'this server does not know the page of the account');
 	await setUp(page, chapiton);
 	await page.goto('/account');
 	await page.getByRole('button', { name: 'Changer' }).click();
@@ -142,7 +177,6 @@ test('signed out from another device in the middle of an action', async ({ page,
 });
 
 test('a new password signs the other devices out', async ({ page, chapiton, visitor }) => {
-	test.skip(!chapiton.knowsPasskeys, 'this server does not know the page of the account');
 	await setUp(page, chapiton);
 	await call(visitor, 'POST', '/session', { name: 'Zoé', password });
 	await page.goto('/account');
@@ -171,6 +205,106 @@ test('a server that stops, then comes back', async ({ page, chapiton }) => {
 	await page.unroute('**/api/**');
 	await page.getByRole('button', { name: 'Réessayer' }).click();
 	await expect(page.getByRole('heading', { name: 'Accueil' })).toBeVisible();
+});
+
+test('after the sign-in, the address says which page this is', async ({ page, chapiton }) => {
+	await setUp(page, chapiton);
+	await page.route('**/api/v1/libraries', (route) =>
+		route.fulfill({ json: [{ id: 1, name: 'Romans', items: 1 }] })
+	);
+	const book = { id: 1, title: 'Un titre', author: 'Une autrice', duration_ms: 1, size: 1 };
+	await page.route('**/api/v1/libraries/1/items*', (route) =>
+		route.fulfill({ json: { items: [book], next: null } })
+	);
+	await page.goto('/requests');
+	await signOut(page, 'Zoé');
+	await page.goto('/library/1');
+	await page.getByRole('button', { name: 'Zoé' }).click();
+	await page.getByLabel('Mot de passe', { exact: true }).fill(password);
+	await page.getByRole('button', { name: 'Se connecter' }).click();
+	await expect(page.getByRole('heading', { name: 'Romans' })).toBeVisible();
+	await goBack(page);
+	await expect(page.getByRole('heading', { name: 'Romans' })).toBeVisible();
+	await expect(page).toHaveURL('/library/1');
+
+	const recent = page.getByRole('link', { name: 'Ajoutés récemment' });
+	// Whatever the address bar says.
+	await expect(recent).toHaveAttribute('href', '/library/1?sort=added');
+	await recent.click();
+	await expect(recent).toHaveAttribute('aria-current', 'true');
+	await expect(page.getByRole('heading', { name: 'Romans' })).toBeVisible();
+});
+
+test('a name is taken off this device, and nothing else', async ({ page, chapiton }) => {
+	await setUp(page, chapiton);
+	await page.goto('/requests');
+	await addJeanne(page, page);
+	await page.goto('/requests');
+	await signOut(page, 'Jeanne');
+	const zoe = page.getByRole('button', { name: 'Zoé' });
+	const jeanne = page.getByRole('button', { name: 'Jeanne' });
+
+	await page.getByRole('button', { name: 'Enlever un nom' }).click();
+	await expect(page.getByText('Le nom part seulement de cet appareil')).toBeVisible();
+	await page.getByRole('button', { name: 'Enlever Jeanne' }).press('Enter');
+	await expect(page.getByText('Jeanne n’est plus dans la liste')).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Enlever un nom' })).toBeFocused();
+	await page.getByRole('button', { name: 'Terminé' }).click();
+	await expect(zoe).toBeVisible();
+	await expect(jeanne).toBeHidden();
+	await page.reload();
+	await expect(zoe).toBeVisible();
+	await expect(jeanne).toBeHidden();
+
+	// The last one leaves the form. The account is still there.
+	await page.getByRole('button', { name: 'Enlever un nom' }).click();
+	await page.getByRole('button', { name: 'Enlever Zoé' }).click();
+	await page.getByLabel('Votre nom').fill('Jeanne');
+	await page.getByLabel('Mot de passe', { exact: true }).fill(password);
+	await page.getByRole('button', { name: 'Se connecter' }).click();
+	await expect(jeanne).toBeVisible();
+});
+
+test('a server that hangs says so', async ({ page, chapiton }) => {
+	await setUp(page, chapiton);
+	await hurry(page);
+	await page.route('**/api/v1/me', () => {});
+	await page.goto('/');
+	await expect(page.getByRole('heading', { name: 'Chapiton ne répond pas' })).toBeVisible();
+});
+
+test('a change without an answer may have been done', async ({ page, chapiton }) => {
+	await setUp(page, chapiton);
+	await call(page, 'POST', '/invitations', { name: 'Marcel' });
+	await hurry(page);
+	await page.goto('/settings/people');
+	let sent = 0;
+	await page.route('**/api/v1/invitations/*', () => void sent++);
+	await page.getByRole('button', { name: 'Annuler Marcel' }).click();
+	await expect(page.getByRole('alert').filter({ hasText: 'C’est peut-être fait' })).toBeVisible();
+	expect(sent).toBe(1);
+});
+
+test('a sign-in without an answer can be tried again', async ({ page, chapiton, visitor }) => {
+	await setUp(page, chapiton);
+	await visitor.goto('/sign-in');
+	await visitor.route('**/api/v1/session', (route) => route.abort());
+	await visitor.getByLabel('Votre nom').fill('Zoé');
+	await visitor.getByLabel('Mot de passe', { exact: true }).fill(password);
+	await visitor.getByRole('button', { name: 'Se connecter' }).click();
+	await expect(visitor.getByRole('alert').filter({ hasText: 'puis réessayez' })).toBeVisible();
+});
+
+test('a page that the browser kept asks again who is there', async ({ page, chapiton }) => {
+	await setUp(page, chapiton);
+	await page.goto('/requests');
+	await expect(page.getByRole('heading', { name: 'Demandes' })).toBeVisible();
+	await page.context().clearCookies();
+	// The browser of the tests keeps no page: this is what the others say.
+	await page.evaluate(() =>
+		dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+	);
+	await expect(page).toHaveURL('/sign-in?to=%2Frequests');
 });
 
 test('without a name, not a word about passkeys', async ({ page, chapiton }) => {

@@ -1,9 +1,15 @@
 import type { Page } from '@playwright/test';
-import { addAuthenticator, call, expect, goBack, password, setUp, test } from './chapiton.ts';
-
-test.beforeEach(({ chapiton }) => {
-	test.skip(!chapiton.knowsPasskeys, 'this server does not know the invitations');
-});
+import {
+	addAuthenticator,
+	addJeanne,
+	call,
+	expect,
+	goBack,
+	invite,
+	password,
+	setUp,
+	test
+} from './chapiton.ts';
 
 const linkOf = (code: string) => `/invitation#${code}`;
 
@@ -49,10 +55,16 @@ test('somebody new, from the link to the home page', async ({ page, chapiton, vi
 	await visitor.getByRole('button', { name: 'Jeanne' }).click();
 	await expect(visitor.getByRole('link', { name: 'Ma connexion' })).toBeVisible();
 	await expect(visitor.getByRole('link', { name: 'Réglages du serveur' })).toBeHidden();
-	await visitor.goto('/settings');
-	await expect(
-		visitor.getByRole('heading', { name: 'Cette page n’est pas pour vous' })
-	).toBeVisible();
+	const calls: string[] = [];
+	visitor.on('request', (request) => calls.push(new URL(request.url()).pathname));
+	for (const path of ['/settings', '/settings/people', '/settings/people/1']) {
+		await visitor.goto(path);
+		await expect(
+			visitor.getByRole('heading', { name: 'Cette page n’est pas pour vous' })
+		).toBeVisible();
+	}
+	expect(calls).toContain('/api/v1/me');
+	expect(calls.filter((path) => /users|invitations/.test(path))).toEqual([]);
 
 	await page.reload();
 	await expect(page.getByRole('link', { name: /Jeanne/ })).toBeVisible();
@@ -81,7 +93,7 @@ test('the link goes to another app, or is copied', async ({ page, chapiton }) =>
 
 test('a link that was used', async ({ page, chapiton, visitor }) => {
 	await setUp(page, chapiton);
-	const { code } = await call<{ code: string }>(page, 'POST', '/invitations', { name: 'Jeanne' });
+	const code = await invite(page, { name: 'Jeanne' });
 	await call(visitor, 'POST', '/invitation', { code, name: 'Jeanne', password });
 	await visitor.context().clearCookies();
 	await visitor.goto(linkOf(code));
@@ -92,7 +104,7 @@ test('a link that was used', async ({ page, chapiton, visitor }) => {
 
 test('a link that is used while the page is open', async ({ page, chapiton, visitor }) => {
 	await setUp(page, chapiton);
-	const { code } = await call<{ code: string }>(page, 'POST', '/invitations', { name: 'Jeanne' });
+	const code = await invite(page, { name: 'Jeanne' });
 	await visitor.goto(linkOf(code));
 	await visitor.getByRole('button', { name: 'Choisir un mot de passe' }).click();
 	await call(page, 'POST', '/invitation', { code, name: 'Jeanne', password });
@@ -107,8 +119,7 @@ test('somebody who lost their way in comes back with a passkey', async ({
 	visitor
 }) => {
 	await setUp(page, chapiton);
-	const { code: first } = await call<{ code: string }>(page, 'POST', '/invitations', { name: '' });
-	await call(visitor, 'POST', '/invitation', { code: first, name: 'Jeanne', password });
+	await addJeanne(page, visitor);
 	await visitor.context().clearCookies();
 
 	await page.goto('/settings/people');
@@ -128,8 +139,7 @@ test('somebody who lost their way in comes back with a passkey', async ({
 
 test('closed first, and only then removed', async ({ page, chapiton, visitor }) => {
 	await setUp(page, chapiton);
-	const { code } = await call<{ code: string }>(page, 'POST', '/invitations', { name: '' });
-	await call(visitor, 'POST', '/invitation', { code, name: 'Jeanne', password });
+	await addJeanne(page, visitor);
 
 	await page.goto('/settings/people');
 	await page.getByRole('link', { name: /Jeanne/ }).click();
@@ -156,7 +166,7 @@ test('an invitation that is cancelled, and what a new password ends', async ({
 	visitor
 }) => {
 	await setUp(page, chapiton);
-	const { code } = await call<{ code: string }>(page, 'POST', '/invitations', { name: 'Marcel' });
+	const code = await invite(page, { name: 'Marcel' });
 	await page.goto('/account');
 	await page.getByRole('button', { name: 'Changer' }).click();
 	await expect(page.getByText('Les invitations que vous avez envoyées')).toBeVisible();
@@ -167,4 +177,31 @@ test('an invitation that is cancelled, and what a new password ends', async ({
 	await expect(page.getByRole('heading', { name: 'Invitations' })).toBeHidden();
 	await visitor.goto(linkOf(code));
 	await expect(visitor.getByRole('heading', { name: 'Ce lien ne marche plus' })).toBeVisible();
+});
+
+test('a link that is opened while somebody is signed in', async ({ page, chapiton }) => {
+	await setUp(page, chapiton);
+	await page.goto(linkOf(await invite(page, { name: 'Jeanne' })));
+	await expect(page.getByText('Cet appareil est connecté au compte de Zoé.')).toBeVisible();
+	await page.getByRole('link', { name: 'Aller à l’accueil' }).click();
+	await expect(page.getByRole('button', { name: 'Zoé' })).toBeVisible();
+
+	// Going on is possible too, and is what the page said.
+	await page.goBack();
+	await page.getByRole('button', { name: 'Choisir un mot de passe' }).click();
+	await page.getByLabel('Mot de passe').fill(password);
+	await page.getByRole('button', { name: 'Créer mon compte' }).click();
+	await expect(page.getByRole('button', { name: 'Jeanne' })).toBeVisible();
+});
+
+test('a new way in for the account that is open here', async ({ page, chapiton, visitor }) => {
+	await setUp(page, chapiton);
+	await addJeanne(page, visitor);
+	const code = await invite(page, { user: 2 });
+	await visitor.goto(linkOf(code));
+	await expect(visitor.getByRole('heading', { name: 'Bon retour, Jeanne' })).toBeVisible();
+	await expect(visitor.getByText('Cet appareil est connecté')).toBeHidden();
+	// Zoé leaves her account by opening it.
+	await page.goto(linkOf(code));
+	await expect(page.getByText('Cet appareil est connecté au compte de Zoé.')).toBeVisible();
 });

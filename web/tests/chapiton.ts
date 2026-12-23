@@ -19,15 +19,16 @@ export interface Chapiton {
 	origin: string;
 	/** The same page without a name. */
 	bareOrigin: string;
-	/** The one in the log. */
+	/** The last one in the log. */
 	code: string;
-	/** Without it, the tests of the passkeys and of the invitations are skipped. */
-	knowsPasskeys: boolean;
+	/** Only before the first account: then there is no code to wait for. */
+	restart: () => Promise<void>;
 	stop: () => Promise<void>;
 }
 
+/** Free on every address: "localhost" is `127.0.0.1` and `::1`. */
 async function freePort() {
-	const probe = createServer().listen(0, '127.0.0.1');
+	const probe = createServer().listen(0);
 	await once(probe, 'listening');
 	const { port } = probe.address() as AddressInfo;
 	probe.close();
@@ -51,36 +52,43 @@ function setupCode(server: ChildProcess) {
 
 async function start(folder: string): Promise<Chapiton> {
 	if (!existsSync(program)) throw new Error(`no server at ${program}: give one in CHAPITON_BIN`);
-	const port = await freePort();
-	const server = spawn(program, {
-		env: { CHAPITON_LISTEN: `127.0.0.1:${port}`, CHAPITON_DATA: folder, NO_COLOR: '1' }
-	});
+	const listen = `127.0.0.1:${await freePort()}`;
+	const launch = () =>
+		spawn(program, {
+			env: { CHAPITON_LISTEN: listen, CHAPITON_DATA: folder, NO_COLOR: '1' }
+		});
+	const end = async () => {
+		if (server.exitCode !== null) return;
+		server.kill();
+		await once(server, 'exit');
+	};
+	let server = launch();
 	const code = await setupCode(server);
-	const proxied = `http://127.0.0.1:${port}`;
 	const page = await preview({
 		root: fileURLToPath(new URL('..', import.meta.url)),
 		logLevel: 'error',
-		preview: { host: '127.0.0.1', port: await freePort(), proxy: { '/api': proxied } }
+		preview: {
+			host: '127.0.0.1',
+			port: await freePort(),
+			proxy: { '/api': `http://${listen}` }
+		}
 	});
-	const challenge = await fetch(`${proxied}/api/v1/passkeys/challenge`, {
-		method: 'POST',
-		headers: { 'content-type': 'application/json' },
-		body: '{}'
-	});
-	const { port: pagePort } = page.httpServer.address() as AddressInfo;
-	return {
-		origin: `http://localhost:${pagePort}`,
-		bareOrigin: `http://127.0.0.1:${pagePort}`,
+	const { port } = page.httpServer.address() as AddressInfo;
+	const chapiton: Chapiton = {
+		origin: `http://localhost:${port}`,
+		bareOrigin: `http://127.0.0.1:${port}`,
 		code,
-		knowsPasskeys: challenge.ok,
+		async restart() {
+			await end();
+			server = launch();
+			chapiton.code = await setupCode(server);
+		},
 		async stop() {
 			await page.close();
-			if (server.exitCode === null) {
-				server.kill();
-				await once(server, 'exit');
-			}
+			await end();
 		}
 	};
+	return chapiton;
 }
 
 interface Fixtures {
@@ -143,9 +151,36 @@ export async function addAuthenticator(page: Page) {
 	return {
 		refuse: (refuses: boolean) =>
 			browser.send('WebAuthn.setUserVerified', { authenticatorId, isUserVerified: !refuses }),
-		async count() {
+		/** The names of the passkeys that it keeps. */
+		async names() {
 			const all = await browser.send('WebAuthn.getCredentials', { authenticatorId });
-			return all.credentials.length;
+			return all.credentials.map(({ userName }) => userName);
 		}
 	};
+}
+
+/** Shows who is there, with the password. */
+export async function prove(page: Page) {
+	const proof = page.getByRole('dialog', { name: 'C’est bien vous ?' });
+	await proof.getByLabel('Mot de passe').fill(password);
+	await proof.getByRole('button', { name: 'Continuer' }).click();
+}
+
+/** In the page of the account, long after the sign-in. */
+export async function addPasskey(page: Page) {
+	await page.getByRole('button', { name: 'Ajouter une clé d’accès' }).click();
+	await prove(page);
+	await expect(page.getByRole('button', { name: /^Retirer/ })).toBeVisible();
+}
+
+/** Returns the code of the new link. */
+export async function invite(page: Page, whom: { name: string } | { user: number }) {
+	const { code } = await call<{ code: string }>(page, 'POST', '/invitations', whom);
+	return code;
+}
+
+/** Jeanne has an account, and `hers` is signed in to it. */
+export async function addJeanne(page: Page, hers: Page) {
+	const code = await invite(page, { name: 'Jeanne' });
+	await call(hers, 'POST', '/invitation', { code, name: 'Jeanne', password });
 }

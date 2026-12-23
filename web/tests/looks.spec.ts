@@ -2,9 +2,13 @@ import AxeBuilder from '@axe-core/playwright';
 import type { Page } from '@playwright/test';
 import {
 	addAuthenticator,
+	addJeanne,
+	addPasskey,
 	call,
 	expect,
+	invite,
 	password,
+	prove,
 	setUp,
 	test,
 	type Chapiton
@@ -21,8 +25,6 @@ interface Setting {
 interface Screen {
 	/** Leads there. */
 	open: (setting: Setting) => Promise<unknown>;
-	/** Needs a server that knows the passkeys and the invitations. */
-	passkeys?: true;
 }
 
 const sizes = {
@@ -49,8 +51,7 @@ async function enterCode({ page, chapiton }: Setting) {
 /** Zoé is signed in, Jeanne has an account. */
 async function setUpWithJeanne({ page, chapiton }: Setting) {
 	await setUp(page, chapiton);
-	const { code } = await call<{ code: string }>(page, 'POST', '/invitations', { name: '' });
-	await call(page, 'POST', '/invitation', { code, name: 'Jeanne', password });
+	await addJeanne(page, page);
 	await call(page, 'POST', '/session', { name: 'Zoé', password, device: 'Mac' });
 }
 
@@ -62,7 +63,8 @@ async function openJeanne(setting: Setting) {
 async function openInvitation(setting: Setting, whom: { name: string } | { user: number }) {
 	const { page } = setting;
 	await setUpWithJeanne(setting);
-	const { code } = await call<{ code: string }>(page, 'POST', '/invitations', whom);
+	const code = await invite(page, whom);
+	await page.context().clearCookies();
 	await page.goto(`/invitation#${code}`);
 }
 
@@ -98,6 +100,13 @@ const screens: Record<string, Screen> = {
 			await expect(page.getByRole('heading', { name: 'Qui écoute ?' })).toBeVisible();
 		}
 	},
+	'sign-in-names': {
+		async open(setting) {
+			await screens['sign-in-people'].open(setting);
+			await press(setting.page, 'Enlever un nom');
+			await expect(setting.page.getByRole('button', { name: 'Terminé' })).toBeVisible();
+		}
+	},
 	'sign-in': {
 		async open({ page, chapiton }) {
 			await setUp(page, chapiton);
@@ -116,13 +125,18 @@ const screens: Record<string, Screen> = {
 		}
 	},
 	'sign-in-forgotten': { open: goTo('/sign-in/forgotten') },
-	'sign-in-offer': { passkeys: true, open: goTo('/passkey') },
+	'sign-in-offer': { open: goTo('/passkey') },
 	'invitation-new': {
-		passkeys: true,
 		open: (setting) => openInvitation(setting, { name: 'Marcel' })
 	},
-	'invitation-known': { passkeys: true, open: (setting) => openInvitation(setting, { user: 2 }) },
-	'invitation-dead': { passkeys: true, open: ({ page }) => page.goto('/invitation#nothing') },
+	'invitation-known': { open: (setting) => openInvitation(setting, { user: 2 }) },
+	'invitation-signed-in': {
+		async open({ page, chapiton }) {
+			await setUp(page, chapiton);
+			await page.goto(`/invitation#${await invite(page, { name: 'Marcel' })}`);
+		}
+	},
+	'invitation-dead': { open: ({ page }) => page.goto('/invitation#nothing') },
 	home: { open: goTo('/') },
 	menu: {
 		async open(setting) {
@@ -141,23 +155,51 @@ const screens: Record<string, Screen> = {
 		}
 	},
 	account: {
-		passkeys: true,
 		async open(setting) {
 			await addAuthenticator(setting.page);
 			await openAccount(setting);
-			await press(setting.page, 'Ajouter une clé d’accès');
-			await expect(setting.page.getByRole('button', { name: /^Retirer/ })).toBeVisible();
+			await addPasskey(setting.page);
 		}
 	},
 	'account-remove-passkey': {
-		passkeys: true,
 		async open(setting) {
 			await screens.account.open(setting);
 			await press(setting.page, /^Retirer/);
 		}
 	},
+	'account-second-way-in': {
+		async open({ page, chapiton }) {
+			await addAuthenticator(page);
+			await enterCode({ page, chapiton });
+			await press(page, 'Créer une clé d’accès');
+			await expect(page.getByRole('heading', { name: 'Accueil' })).toBeVisible();
+			await page.goto('/account');
+			await expect(page.getByText('Prévoyez un deuxième moyen d’entrer')).toBeVisible();
+		}
+	},
+	'account-passkey-removed': {
+		async open(setting) {
+			await screens['account-remove-passkey'].open(setting);
+			await press(setting.page, 'Retirer la clé');
+			await expect(setting.page.getByText('Voir mes appareils')).toBeVisible();
+		}
+	},
+	'account-passkey-refused': {
+		async open(setting) {
+			const { page } = setting;
+			await addAuthenticator(page);
+			await openAccount(setting);
+			await page.route('**/api/v1/me/passkeys', (route) =>
+				route.request().method() === 'GET'
+					? route.fallback()
+					: route.fulfill({ status: 400, json: { error: 'too late' } })
+			);
+			await press(page, 'Ajouter une clé d’accès');
+			await prove(page);
+			await expect(page.getByText('vous pouvez l’y supprimer')).toBeVisible();
+		}
+	},
 	'account-password': {
-		passkeys: true,
 		async open(setting) {
 			await openAccount(setting);
 			await call(setting.page, 'POST', '/invitations', { name: 'Marcel' });
@@ -166,18 +208,17 @@ const screens: Record<string, Screen> = {
 		}
 	},
 	'account-proof': {
-		passkeys: true,
 		async open(setting) {
-			await openAccount(setting);
+			await screens.account.open(setting);
 			await setting.page.route('**/api/v1/me/sessions/*', (route) =>
 				route.fulfill({ status: 403, json: { error: 'prove it', reason: 'proof' } })
 			);
 			await press(setting.page, /^Déconnecter/);
+			await expect(setting.page.getByRole('dialog')).toBeVisible();
 		}
 	},
-	settings: { passkeys: true, open: goTo('/settings') },
+	settings: { open: goTo('/settings') },
 	people: {
-		passkeys: true,
 		async open(setting) {
 			await setUpWithJeanne(setting);
 			await call(setting.page, 'POST', '/invitations', { name: 'Marcel' });
@@ -186,16 +227,14 @@ const screens: Record<string, Screen> = {
 		}
 	},
 	'people-invite': {
-		passkeys: true,
 		async open(setting) {
 			await setUpWithJeanne(setting);
 			await setting.page.goto('/settings/people');
 			await press(setting.page, 'Inviter quelqu’un');
 		}
 	},
-	person: { passkeys: true, open: openJeanne },
+	person: { open: openJeanne },
 	'person-new-link': {
-		passkeys: true,
 		async open(setting) {
 			await openJeanne(setting);
 			await press(setting.page, 'Créer un nouveau lien');
@@ -203,7 +242,6 @@ const screens: Record<string, Screen> = {
 		}
 	},
 	'person-closed': {
-		passkeys: true,
 		async open(setting) {
 			await openJeanne(setting);
 			await press(setting.page, 'Fermer le compte');
@@ -211,7 +249,6 @@ const screens: Record<string, Screen> = {
 		}
 	},
 	'person-remove': {
-		passkeys: true,
 		async open(setting) {
 			await screens['person-closed'].open(setting);
 			await press(setting.page, 'Supprimer le compte');
@@ -275,9 +312,8 @@ const small = (page: Page) =>
 			.map((target) => target.outerHTML);
 	});
 
-for (const [name, { open, passkeys }] of Object.entries(screens)) {
+for (const [name, { open }] of Object.entries(screens)) {
 	test(name, async ({ page, chapiton }) => {
-		test.skip(Boolean(passkeys) && !chapiton.knowsPasskeys, 'this server does not know it');
 		test.slow();
 		await open({ page, chapiton });
 		await expect(page.locator('h1')).toBeVisible();
