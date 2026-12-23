@@ -2,11 +2,13 @@
 //! opened here.
 
 use std::{
-    fs,
+    fs, io,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
+use super::step;
 use crate::{
     Error, Result,
     catalog::{extension, mime},
@@ -31,8 +33,12 @@ pub struct Download {
 /// A file as it was when it was found. What is read, copied or linked later is this very file, and
 /// not another one that took its place: whoever shares the folder could otherwise make the library
 /// show any file of this machine.
+///
+/// What remains: somebody who changes a folder for a link and back, between two of these checks.
 pub struct Found {
     pub source: PathBuf,
+    /// The real path of the download, without any link. The one of the file is below it.
+    root: Arc<Path>,
     /// Its path is relative to the downloaded folder.
     pub file: File,
     /// The number of its disk, and its number on this disk.
@@ -50,7 +56,7 @@ const PLAIN: i32 = 0x100 | 0x4;
 const PLAIN: i32 = 0;
 
 impl Found {
-    pub fn new(source: PathBuf, path: String) -> Result<Self> {
+    pub fn new(source: PathBuf, path: String, root: Arc<Path>) -> Result<Self> {
         let metadata = fs::symlink_metadata(&source)?;
         let file = File {
             disc: parent(&path).split('/').find_map(names::disc),
@@ -58,7 +64,7 @@ impl Found {
             size: metadata.len() as i64,
             modified_at: walk::modified_at(&metadata),
         };
-        let found = Self { source, file, place: (metadata.dev(), metadata.ino()) };
+        let found = Self { source, root, file, place: (metadata.dev(), metadata.ino()) };
         if metadata.is_file() { Ok(found) } else { Err(CHANGED) }
     }
 
@@ -69,9 +75,14 @@ impl Found {
             && self.file.modified_at == walk::modified_at(metadata)
     }
 
+    /// Not so if a folder of its path became a link to somewhere else.
+    pub fn is_inside(&self) -> io::Result<bool> {
+        Ok(fs::canonicalize(&self.source)?.starts_with(&self.root))
+    }
+
     pub fn open(&self) -> Result<fs::File> {
         let file = fs::File::options().read(true).custom_flags(PLAIN).open(&self.source)?;
-        if self.is(&file.metadata()?) { Ok(file) } else { Err(CHANGED) }
+        if self.is(&file.metadata()?) && self.is_inside()? { Ok(file) } else { Err(CHANGED) }
     }
 }
 
@@ -99,10 +110,11 @@ pub fn without_extension(name: &str) -> &str {
 /// `None` if there are too many files for one book.
 pub fn read(source: &Path, stop: &Stop) -> Result<Option<Download>> {
     let mut download = Download::default();
+    let root: Arc<Path> = fs::canonicalize(source)?.into();
     let kind = fs::symlink_metadata(source)?.file_type();
     if kind.is_file() {
         let name = source.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        download.add(source.to_owned(), name)?;
+        download.add(source.to_owned(), name, &root)?;
     }
     let mut folders = Vec::new();
     if kind.is_dir() {
@@ -121,8 +133,9 @@ pub fn read(source: &Path, stop: &Stop) -> Result<Option<Download>> {
             let path = if path.is_empty() { name } else { format!("{path}/{name}") };
             // Not followed: a link is neither of them.
             let kind = entry.file_type()?;
+            step();
             if kind.is_file() {
-                download.add(entry.path(), path)?;
+                download.add(entry.path(), path, &root)?;
             } else if kind.is_dir() && !walk::is_ignored(self::name(&path)) {
                 folders.push((entry.path(), path));
             }
@@ -132,7 +145,7 @@ pub fn read(source: &Path, stop: &Stop) -> Result<Option<Download>> {
 }
 
 impl Download {
-    fn add(&mut self, source: PathBuf, path: String) -> Result<()> {
+    fn add(&mut self, source: PathBuf, path: String, root: &Arc<Path>) -> Result<()> {
         let name = name(&path);
         if walk::is_ignored(name) {
             let is_sound = mime(without_extension(name)).is_some();
@@ -150,7 +163,11 @@ impl Download {
         } else {
             return Ok(());
         };
-        list.push(Found::new(source, path)?);
+        let found = Found::new(source, path, Arc::clone(root))?;
+        // Left out like any other link.
+        if found.is_inside()? {
+            list.push(found);
+        }
         Ok(())
     }
 }

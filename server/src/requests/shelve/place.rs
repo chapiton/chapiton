@@ -228,7 +228,7 @@ fn link(sound: &Found, target: &Path) -> io::Result<bool> {
         return Ok(false);
     }
     // What was linked is what was checked.
-    if sound.is(&fs::symlink_metadata(target)?) {
+    if sound.is(&fs::symlink_metadata(target)?) && sound.is_inside()? {
         return Ok(true);
     }
     fs::remove_file(target)?;
@@ -542,7 +542,7 @@ mod tests {
             let dir = TempDir::new().unwrap();
             let found = |path: &&str| {
                 add(dir.path(), path);
-                Found::new(dir.path().join(path), (*path).to_owned()).unwrap()
+                Found::new(dir.path().join(path), (*path).to_owned(), dir.path().into()).unwrap()
             };
             file_names(&paths.iter().map(found).collect::<Vec<_>>())
         };

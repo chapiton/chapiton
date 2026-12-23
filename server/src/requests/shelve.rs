@@ -340,4 +340,40 @@ mod tests {
         }
         assert!(changes >= 40, "only {changes} changes");
     }
+
+    /// A folder may be a link from the start, as some torrents make them, or become one meanwhile.
+    #[test]
+    fn a_folder_that_leads_outside_brings_nothing() {
+        let secret = [MP3, MP3, MP3].concat();
+        for step in std::iter::once(None).chain((0..).map(Some)) {
+            let dir = TempDir::new().unwrap();
+            let library = dir.path().join("books");
+            fs::create_dir(&library).unwrap();
+            let [source, outside] =
+                ["downloads/Le Phare", "private"].map(|path| dir.path().join(path));
+            for (folder, content) in [(source.join("CD1"), MP3), (outside.clone(), &secret)] {
+                fs::create_dir_all(&folder).unwrap();
+                fs::write(folder.join("1.mp3"), content).unwrap();
+            }
+            let folder = source.join("CD1");
+            let change = move || {
+                fs::remove_dir_all(&folder).unwrap();
+                symlink(&outside, &folder).unwrap();
+            };
+            match step {
+                Some(step) => MEANWHILE.set(Some((step, Box::new(change)))),
+                None => change(),
+            }
+            let answer = run(dir.path(), &source);
+            let is_over = step.is_some() && MEANWHILE.take().is_some();
+            let came_in = files(&library).into_values().any(|(found, _)| found == secret);
+            assert!(!came_in, "step {step:?}: {answer:?}");
+            if step.is_none() {
+                assert_eq!(answer.unwrap(), Err("no_audio"));
+            }
+            if is_over {
+                break;
+            }
+        }
+    }
 }
