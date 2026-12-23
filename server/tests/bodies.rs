@@ -339,11 +339,11 @@ async fn a_body_that_does_not_come_is_given_up() {
 #[tokio::test]
 async fn a_slow_body_has_the_time_that_it_needs() {
     let mut server = Server::start().await;
-    let mut send = async |body: Duration, piece: Duration, count: u64, size: usize| {
+    let mut send = async |body: Duration, piece: Duration, count: u64, size: usize, all: u64| {
         server.app.patience = Patience { body, piece, ..Patience::default() };
-        // At once for the first one, then 300 ms in all.
+        // At once for the first one, then these milliseconds in all.
         let pieces = stream::iter(0..count).then(move |index| async move {
-            let pause = if index == 0 { 0 } else { 300 / (count - 1) };
+            let pause = if index == 0 { 0 } else { all / (count - 1) };
             sleep(Duration::from_millis(pause)).await;
             Bytes::from(vec![b' '; size])
         });
@@ -351,11 +351,12 @@ async fn a_slow_body_has_the_time_that_it_needs() {
         send(&server, &server.admin, &Method::POST, "/api/v1/lists", body).await.status
     };
     let (short, long) = (Duration::from_millis(100), Duration::from_secs(9));
-    assert_eq!(send(short, long, 7, 1024).await, StatusCode::CREATED);
-    // As long, with nearly nothing.
-    assert_eq!(send(short, long, 31, 1).await, StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(send(short, long, 7, 1024, 300).await, StatusCode::CREATED);
+    // The answer comes long before the end, or a computer that stops for a moment would
+    // find the rest there. First with nearly nothing.
+    assert_eq!(send(short, long, 31, 1, 3000).await, StatusCode::REQUEST_TIMEOUT);
     // It came fast, then it stopped.
-    assert_eq!(send(long, short, 2, 4096).await, StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(send(long, short, 2, 4096, 3000).await, StatusCode::REQUEST_TIMEOUT);
 }
 
 /// The server does not even read what they send.
