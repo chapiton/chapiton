@@ -280,7 +280,11 @@ into the library. `people.rs` and `admin.rs` are the addresses.
 - **A restore takes back every permission to send private torrents to TorBox** (`settings::take_permissions_back`): it
   may have been withdrawn since, and the owner can lose their account for ever. What TorBox has is only followed.
 - **The rule of a tracker is read just before TorBox is asked**, not before Prowlarr gave the torrent or while
-  qBittorrent says no, which may take minutes: a permission that is withdrawn meanwhile is not used.
+  qBittorrent says no, which may take minutes: a permission that is withdrawn meanwhile is not used. Accepted: one that
+  is withdrawn while Chapiton already talks to TorBox comes too late.
+- **Accepted: one release may be in both programs** if the server dies between the answer of TorBox and the database,
+  and the permission for TorBox goes at that moment: qBittorrent is asked next. The one in TorBox stays there
+  until the owner of the account removes it.
 - **A download is asked for again once its files are there**: TorBox may need hours. What was refused meanwhile does not
   go into the library, nor does a book that somebody else brought.
 - **The folder of qBittorrent is found by its end**, because another container names it in another way (`folders.rs`).
