@@ -4,7 +4,7 @@ use std::{cmp::Reverse, ops::Range};
 
 use super::{
     title::{Kind, Mark, Number, Role, Text, Word, join, split},
-    words::{ARTICLES, DICTIONARY, ENGLISH, JOINERS, LINKS, SERIES, Sense},
+    words::{ARTICLES, DICTIONARY, ENGLISH, JOINERS, LINKS, SERIES, Sense, has_sense},
 };
 use crate::{requests::Wanted, text::fold};
 
@@ -85,6 +85,9 @@ pub struct Book {
     pub is_pack: bool,
     /// Its title looks like two books: "Zoé, La nuit" in the series "Zoé".
     pub is_like_two: bool,
+    /// It is the first volume and has more behind the name of its series, which may
+    /// be a subtitle: "The Lantern: A Story of Salt".
+    pub may_be_cut: bool,
     /// Without this number, the title may be the one of another volume.
     pub needed: Option<Number>,
     /// Two letters, or as the catalogue writes it.
@@ -136,6 +139,7 @@ impl Book {
             part: None,
             is_pack,
             is_like_two: false,
+            may_be_cut: false,
             needed: None,
             language: language(&metadata.language),
             is_foreign: metadata.title.chars().any(|c| c.is_alphabetic() && !c.is_ascii()),
@@ -180,7 +184,16 @@ impl Book {
                 || (range.start == 0
                     && range.clone().any(|at| text.role(at).is_some_and(Role::is_technical)))
         };
-        let mut names: Vec<_> = segments.iter().filter(|range| is_name(range)).cloned().collect();
+        // "The Lantern: A Thriller" is "The Lantern", but "The Thriller" may be a title.
+        let is_kind = |range: &Range<usize>| {
+            let words: Vec<_> = range.clone().map(|at| text.text(at)).collect();
+            range.start > 0
+                && matches!(words[0], "a" | "an" | "un" | "une")
+                && has_sense(&words[1..].join(" "), Sense::Genre)
+        };
+        let (kinds, mut names): (Vec<_>, Vec<_>) =
+            segments.iter().filter(|range| is_name(range)).cloned().partition(is_kind);
+        self.known.extend(kinds.into_iter().map(|range| join(&text.words[range])));
         let mut title_series = None;
         if names.is_empty() {
             // The series explains all of the title. "Lantern Saga" has no article,
@@ -188,13 +201,9 @@ impl Book {
             let series = self.name_in_series(&text);
             title_series = series.as_ref().and_then(|name| text.series(name.start));
             // All of "The Lantern Trilogy" is not its first volume, "The Lantern".
-            let is_pack = |word: &Word| {
-                DICTIONARY.iter().any(|(sense, _, words)| {
-                    *sense == Sense::Pack && words.contains(&word.text.as_str())
-                })
-            };
             let mut words = series.iter().flat_map(|name| &text.words[name.clone()]);
-            if let Some(rank) = title_series.filter(|_| words.any(is_pack)) {
+            let is_pack = words.any(|word| has_sense(&word.text, Sense::Pack));
+            if let Some(rank) = title_series.filter(|_| is_pack) {
                 self.series[rank].short = self.series[rank].name.clone();
             }
             names.extend(series.map(|name| text.with_small_words(name)));
@@ -263,6 +272,9 @@ impl Book {
                 .any(|at| text.role(at) == Some(Role::Pack) && !is_kept(at))
                 || text.ranges.iter().any(|(at, ..)| !is_kept(*at));
         }
+        let first = segments.first().and_then(|part| part.clone().find_map(|at| text.series(at)));
+        self.may_be_cut = first
+            .is_some_and(|series| self.series[series].number.is_none_or(|number| number == 100));
         if self.title.is_empty() {
             // "Tome 2" is the second volume of its series.
             self.title.extend(self.series.first().map(|series| Phrase {
@@ -364,9 +376,7 @@ impl Book {
         for range in text.segments() {
             if range.clone().any(|at| text.is_left(at)) {
                 let name = join(&text.words[range]);
-                let is_label = DICTIONARY.iter().any(|(sense, _, words)| {
-                    *sense == Sense::Label && words.contains(&name.as_str())
-                });
+                let is_label = has_sense(&name, Sense::Label);
                 if is_label { &mut self.labels } else { &mut self.known }.push(name);
             } else {
                 self.is_pack |= range.clone().any(|at| text.role(at) == Some(Role::Pack));

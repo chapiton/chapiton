@@ -36,6 +36,10 @@ use Sense::*;
 /// languages, it is the one that they name.
 type Entry = (Sense, &'static str, &'static [&'static str]);
 
+pub fn has_sense(words: &str, wanted: Sense) -> bool {
+    DICTIONARY.iter().any(|(sense, _, entries)| *sense == wanted && entries.contains(&words))
+}
+
 pub const DICTIONARY: &[Entry] = &[
     (
         Plain,

@@ -14,7 +14,7 @@ use super::{
     words::{
         AROUND_LANGUAGES, ARTICLES, BITRATES, BY, CODES, DICTIONARY, DISCS, FORMATS, HOURS,
         JOINERS, LETTERS, MINUTES, NOT_ENGLISH, OF, PARTS, SERIES, SEVERAL, Sense, TO, UNITS,
-        USUAL_BITRATES, VOLUMES,
+        USUAL_BITRATES, VOLUMES, has_sense,
     },
 };
 use crate::text::fold;
@@ -846,10 +846,7 @@ impl Text {
     /// "La trilogie du sel", where a series alone may also be its first volume.
     fn names_series_alone(&self) -> bool {
         let says = |word: &Word| {
-            let is_pack = |(sense, _, words): &(Sense, _, &[&str])| {
-                *sense == Sense::Pack && words.contains(&word.text.as_str())
-            };
-            SERIES.contains(&word.text.as_str()) || DICTIONARY.iter().any(is_pack)
+            SERIES.contains(&word.text.as_str()) || has_sense(&word.text, Sense::Pack)
         };
         let has = |role: Role| self.words.iter().any(|word| word.role == role);
         let is_series = |word: &&Word| matches!(word.role, Role::Series(_));

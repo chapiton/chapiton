@@ -516,7 +516,7 @@ fn a_title_that_is_written_like_something_else() {
         &[
             ("Anne Durand - Zoé Marin, l'école des vents", Good, ""),
             ("Anne Durand - Zoé Marin, tome 2, l'école des vents", Wrong, "other_volume"),
-            ("Anne Durand - Zoé Marin", Wrong, "other_title"),
+            ("Anne Durand - Zoé Marin", Doubtful, "title_cut"),
         ],
     );
     // Its number is not the one of its series.
@@ -547,6 +547,60 @@ fn a_title_that_is_written_like_something_else() {
             ("Anne Durand - V", Wrong, "other_title"),
         ],
     );
+}
+
+/// "The Lantern: A Thriller" is called "The Lantern" by everybody.
+#[test]
+fn a_subtitle_behind_the_name_of_the_series() {
+    for (language, title, series, kind, other) in [
+        ("en", "The Lantern", "The Lantern", "A Thriller", "A Mystery"),
+        ("en", "The Lantern", "The Lantern Series", "A Thriller", "A Mystery"),
+        ("en", "The Lantern", "", "A Thriller", "A Mystery"),
+        ("fr", "Le Phare", "La Trilogie du Phare", "Un thriller", "Un polar"),
+    ] {
+        for rank in [1, 2] {
+            let number = format!("{series}#{rank}");
+            let kind_of = book(language, &format!("{title}: {kind}"), "Ada Fields", &number);
+            let is_told = rank == 1 || series.is_empty();
+            for (release, expected) in [
+                (title.to_owned(), if is_told { Good } else { Doubtful }),
+                (format!("{title}: {kind}"), if is_told { Good } else { Doubtful }),
+                (format!("{title}: {other}"), Doubtful),
+                (format!("{title} and Salt"), Wrong),
+                (format!("{title} - Salt"), Doubtful),
+            ] {
+                let ranked = judge(&kind_of, at(language, &format!("Ada Fields - {release}")));
+                assert_eq!(ranked.verdict, expected, "{number} <- {release}: {:?}", ranked.reasons);
+            }
+        }
+    }
+    // Nobody can tell a subtitle from the title of a volume.
+    for (title, series, expected) in [
+        ("The Lantern: A Story of Salt and Sand", "The Lantern#1", Doubtful),
+        ("The Lantern: A Story of Salt and Sand", "The Lantern#", Doubtful),
+        ("The Lantern: A Story of Salt and Sand", "The Lantern#2", Wrong),
+        ("The Lantern, Book 2: A Story of Salt and Sand", "The Lantern#", Wrong),
+        ("A Story of Salt and Sand: The Lantern", "The Lantern#1", Wrong),
+    ] {
+        let first = book("en", title, "Ada Fields", series);
+        check(
+            &first,
+            &[
+                ("Ada Fields - The Lantern", expected, ""),
+                ("Ada Fields - The Lantern 3", Wrong, ""),
+                ("Ada Fields - The Lantern Road", Wrong, "other_title"),
+                ("Ada Fields - The Lantern: The Road", Wrong, "other_title"),
+                ("Ada Fields - A Story of Salt and Sand", Good, ""),
+            ],
+        );
+    }
+    let mystery = book("en", "The Lantern: The Mystery", "Ada Fields", "The Lantern#1");
+    assert_eq!(verdict(&mystery, "Ada Fields - The Lantern"), Doubtful);
+    // A genre without an article may be all that tells two books apart.
+    let horror = book("fr", "Contes de sel : Horreur", "Anne Durand", "Contes de sel#1");
+    assert_eq!(verdict(&horror, "Anne Durand - Contes de sel : Horreur"), Good);
+    assert_eq!(verdict(&horror, "Anne Durand - Contes de sel"), Doubtful);
+    assert_eq!(verdict(&horror, "Anne Durand - Contes de sel : Policier"), Doubtful);
 }
 
 #[test]
@@ -1352,7 +1406,7 @@ fn a_release_that_is_written_like_the_catalogue_is_good() {
 
 /// What a catalogue writes in the title itself: "@" is the title, and "#" the
 /// series.
-const TITLES: [(&str, [&str; 6]); 2] = [
+const TITLES: [(&str, [&str; 7]); 2] = [
     (
         "en",
         [
@@ -1362,6 +1416,7 @@ const TITLES: [(&str, [&str; 6]); 2] = [
             "# 1 - @",
             "@ (Unabridged Edition)",
             "@: A Novel",
+            "@: A Thriller",
         ],
     ),
     (
@@ -1373,6 +1428,7 @@ const TITLES: [(&str, [&str; 6]); 2] = [
             "# 1 - @",
             "@ (Version intégrale)",
             "@ : un roman",
+            "@ : un thriller",
         ],
     ),
 ];

@@ -232,6 +232,8 @@ only `Good` is taken without a person.
   is not 1 must also be in the release when the title does not tell the volume by itself: it stands beside the title ("Le
   Phare, tome 2") or the title is the name of the series ("Le Phare : La Trilogie du Phare 2"). "Le Phare" alone is how
   people write the first volume. But "Le Jour de sel (Les Marées 2)" is enough without its number.
+- What the catalogue writes behind the name of a series may be a title or a subtitle. "A Thriller" is a subtitle. For the
+  others, a release that only says "The Lantern" is a doubt when the book may be the first volume.
 - "61 Hours", "1793" and "128 kbps" are words like the others in the title of the catalogue. In a release, the title of
   the book is looked for first, and what is left may say how the release was made.
 - A book that is several volumes is always a doubt: nobody writes in the same way which volumes it holds.

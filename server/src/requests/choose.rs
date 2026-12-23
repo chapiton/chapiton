@@ -212,12 +212,16 @@ impl Opinion {
     /// The whole title, the author, and no other word.
     fn read_name(&mut self, book: &Book, reading: &Reading) {
         let has_number = reading.volumes.iter().any(|(number, _)| book.volumes.contains(number));
+        let is_series_alone =
+            reading.has_series && reading.volumes.is_empty() && !reading.is_unclear;
         match reading.title {
             Title::Whole => {}
             Title::Cut => self.doubt("title_cut"),
             // "Saga, tome 2" without the title of the volume, or the whole saga.
             Title::Missing if has_number && !reading.is_unclear => self.doubt("title_missing"),
             Title::Missing if reading.has_series && reading.is_pack => {}
+            // "The Lantern", for "The Lantern: A Story of Salt".
+            Title::Missing if book.may_be_cut && is_series_alone => self.doubt("title_cut"),
             Title::Missing | Title::Longer => self.refuse("other_title"),
         }
         match (reading.has_author, reading.has_stranger) {
