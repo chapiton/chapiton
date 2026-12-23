@@ -180,6 +180,7 @@ mod tests {
                     "11 Minutes",
                     "Zoé Durand - 13 chapitres",
                     "Autobiography",
+                    "Roman",
                 ],
             ),
             (
