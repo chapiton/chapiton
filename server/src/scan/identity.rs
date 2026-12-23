@@ -83,14 +83,18 @@ pub fn accept(root: &Path) -> Result<Option<u64>> {
 
 /// `None` without a whole number: a power cut may have left the start of one.
 fn read(root: &Path) -> io::Result<Option<u64>> {
-    use ErrorKind::{InvalidData, IsADirectory, NotADirectory, NotFound};
-    let mut text = String::new();
-    let file = File::open(root.join(NAME));
+    use ErrorKind::{InvalidData, NotADirectory, NotFound};
+    let (path, mut text) = (root.join(NAME), String::new());
+    // Not a link, nor a pipe: opening one may wait for ever.
+    let file = fs::symlink_metadata(&path).and_then(|found| match found.is_file() {
+        true => File::open(&path),
+        false => Err(NotFound.into()),
+    });
     match file.and_then(|file| file.take(MAX_SIZE).read_to_string(&mut text)) {
         Ok(_) => Ok(text.split_once('\n').and_then(|(number, _)| number.trim().parse().ok())),
         Err(error) if is_refused(&error) => Ok(None),
         Err(error) => match error.kind() {
-            NotFound | NotADirectory | IsADirectory | InvalidData => Ok(None),
+            NotFound | NotADirectory | InvalidData => Ok(None),
             _ => Err(error),
         },
     }
@@ -117,13 +121,17 @@ pub fn write(root: &Path) -> Result<u64> {
     Ok(number)
 }
 
+/// Linux says the last one for a folder that has the name of the file.
 fn is_refused(error: &io::Error) -> bool {
-    matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem)
+    use ErrorKind::{IsADirectory, PermissionDenied, ReadOnlyFilesystem};
+    matches!(error.kind(), PermissionDenied | ReadOnlyFilesystem | IsADirectory)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::{os::unix::fs::symlink, process::Command};
+
     use super::*;
 
     #[test]
@@ -201,5 +209,25 @@ mod tests {
             assert_eq!(read(home.path()).unwrap(), next);
         }
         assert!(matches!(accept(&home.path().join("nowhere")), Err(Error::Io(_))));
+    }
+
+    #[test]
+    fn only_a_file_has_a_number() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(NAME);
+        fs::write(home.path().join("number"), "7\n").unwrap();
+        let link = |to: &str| symlink(to, &path).unwrap();
+        let pipe = || assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
+        let all: [&dyn Fn(); 3] = [&|| link(NAME), &|| link("number"), &pipe];
+        for put in all {
+            put();
+            assert_eq!(read(home.path()).unwrap(), None);
+            assert!(accept(home.path()).unwrap().is_some());
+            fs::remove_file(&path).unwrap();
+        }
+        // Nobody takes it away, so the library stays without a number.
+        fs::create_dir(&path).unwrap();
+        assert_eq!(accept(home.path()).unwrap(), None);
+        assert!(path.is_dir());
     }
 }
