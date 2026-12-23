@@ -446,7 +446,21 @@ pub const ARTICLES: [&str; 16] = [
 ];
 
 /// They go with the name of a series, and are not a part of it.
-pub const SERIES: [&str; 6] = ["chronicles", "chroniques", "cycle", "saga", "serie", "series"];
+pub const SERIES: [&str; 13] = [
+    "chronicles",
+    "chroniques",
+    "cycle",
+    "duologie",
+    "duology",
+    "saga",
+    "serie",
+    "series",
+    "pentalogie",
+    "tetralogie",
+    "tetralogy",
+    "trilogie",
+    "trilogy",
+];
 pub const JOINERS: [&str; 5] = ["de", "du", "des", "d", "of"];
 /// With the articles and the joiners, between the name of a series and the rest
 /// of a title: "Zoé Marin à l'école", "Zoé Marin et la nuit".

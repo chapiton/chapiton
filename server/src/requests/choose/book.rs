@@ -178,10 +178,12 @@ impl Book {
                     && range.clone().any(|at| text.role(at).is_some_and(Role::is_technical)))
         };
         let mut names: Vec<_> = segments.into_iter().filter(is_name).collect();
+        let mut title_series = None;
         if names.is_empty() {
             // The series explains all of the title. "Lantern Saga" has no article,
             // but "The Lantern" keeps its own.
             let series = text.runs(|role| matches!(role, Role::Series(_))).into_iter().next();
+            title_series = series.as_ref().and_then(|name| text.series(name.start));
             names.extend(series.map(|name| text.with_small_words(name)));
         }
         for range in &mut names {
@@ -206,11 +208,13 @@ impl Book {
             phrases.push(&text.words);
         }
         self.title = phrases.into_iter().map(|words| self.phrase(words)).collect();
-        self.title_series = self.find_title_series();
+        self.title_series = self.find_title_series().or(title_series);
         if !is_number {
             for mark in text.marks.iter().filter(|mark| !is_kept(mark.at)) {
                 let is_beside = mark.at > 0 && is_kept(mark.at - 1);
                 let is_needed = match (mark.series, self.title_series) {
+                    // Without it, "Le Phare 2" is the first volume.
+                    _ if mark.number != 100 => true,
                     // "Cendre, tome 1", but not "Cendre (Le cycle de Cendre 1)".
                     (Some(_), series) => series.is_some() && is_beside,
                     (None, Some(_)) => true,

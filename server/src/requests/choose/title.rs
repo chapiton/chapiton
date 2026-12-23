@@ -192,6 +192,13 @@ impl Text {
         self.words.get(at).map(|word| word.role)
     }
 
+    pub fn series(&self, at: usize) -> Option<usize> {
+        match self.role(at) {
+            Some(Role::Series(series)) => Some(series),
+            _ => None,
+        }
+    }
+
     fn is_unknown(&self, at: usize) -> bool {
         self.role(at) == Some(Role::Unknown)
     }

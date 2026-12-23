@@ -345,6 +345,31 @@ fn titles_that_only_differ_by_a_number() {
     assert_eq!(verdict(&yearly, "Anne Durand - Contes de sel (2020)"), Doubtful);
 }
 
+/// "Le Phare" alone is the ordinary name of the first volume.
+#[test]
+fn a_volume_that_is_not_the_first_must_say_its_number() {
+    for (title, series) in [
+        ("Le Phare, tome 2", "La Trilogie du Phare#2"),
+        ("Le Phare", "La Trilogie du Phare#2"),
+        ("Le Phare 2", "Les Marées#2"),
+        ("Le Phare 2", "Les Marées#5"),
+        ("Le Phare 2", "Le Phare#2"),
+        ("Le Phare 2", ""),
+        ("Le Phare (Les Marées 2)", "Les Marées#2"),
+    ] {
+        let second = book("fr", title, "Zoé Durand", series);
+        check(&second, &[("Zoé Durand - Le Phare [MP3] FRENCH", Doubtful, "volume_missing")]);
+        if title != "Le Phare" {
+            assert_eq!(verdict(&second, &format!("Zoé Durand - {title} [MP3]")), Good, "{title}");
+        }
+    }
+    // Here it is no volume.
+    let sector = book("en", "Sector 51", "Ada Fields", "");
+    assert_eq!(verdict(&sector, "Ada Fields - Sector 51 [MP3]"), Good);
+    let year = book("en", "1987", "Ada Fields", "Years#2");
+    assert_eq!(verdict(&year, "Ada Fields - 1987 [MP3]"), Good);
+}
+
 #[test]
 fn a_title_that_starts_with_a_letter_is_not_a_volume() {
     let first_person = book("en", "I, Lantern", "Ada Fields", "Lantern#0.1");
@@ -498,16 +523,17 @@ fn what_the_catalogue_adds_to_a_title() {
         book.metadata.subtitle = subtitle.to_owned();
         book
     };
-    for book in [
-        with("Le Jour de sel", ""),
-        with("Le Jour de sel : Les Royaumes 2", ""),
-        with("Le Jour de sel (Les Royaumes, tome 2)", ""),
-        with("Les Royaumes 2 : Le Jour de sel", ""),
-        with("Le Jour de sel, livre 2", "Les Royaumes 2"),
-        with("Le Jour de sel", "Une enquête, tome 2"),
+    // Without the number that is in its title, it may be the first volume.
+    for (book, verdict, reason) in [
+        (with("Le Jour de sel", ""), Good, ""),
+        (with("Le Jour de sel : Les Royaumes 2", ""), Doubtful, "volume_missing"),
+        (with("Le Jour de sel (Les Royaumes, tome 2)", ""), Doubtful, "volume_missing"),
+        (with("Les Royaumes 2 : Le Jour de sel", ""), Doubtful, "volume_missing"),
+        (with("Le Jour de sel, livre 2", "Les Royaumes 2"), Doubtful, "volume_missing"),
+        (with("Le Jour de sel", "Une enquête, tome 2"), Good, ""),
     ] {
         let titles = [
-            ("Anne Durand - Le Jour de sel", Good, ""),
+            ("Anne Durand - Le Jour de sel", verdict, reason),
             ("Anne Durand - Les Royaumes T2 - Le Jour de sel", Good, ""),
             ("Anne Durand - Les Royaumes T1 - Les Nuits de sel", Wrong, "other_title"),
             ("Anne Durand - Les Royaumes T2", Doubtful, "title_missing"),
@@ -1178,6 +1204,40 @@ fn a_release_that_is_written_like_the_catalogue_is_good() {
                 let is_vague = is_same && number.is_empty() && rank > 1;
                 let is_right = ranked.verdict == Good || (is_vague && ranked.verdict == Doubtful);
                 if !is_right {
+                    mistakes.push(mistake(&book, &ranked));
+                }
+            }
+        }
+    }
+    assert!(mistakes.is_empty(), "{}", mistakes.join("\n"));
+}
+
+/// Neither with its own title, nor without its number.
+#[test]
+fn the_first_volume_is_never_good_for_another_one() {
+    let mut mistakes = Vec::new();
+    let mut count = 0;
+    let numbers = || NUMBERS.into_iter().flat_map(|number| [2, 3, 10].map(|rank| (number, rank)));
+    for (name, (series, is_same)) in NAMES
+        .into_iter()
+        .flat_map(|name| series(name).into_iter().map(move |series| (name, series)))
+    {
+        for (number, rank) in numbers() {
+            count += 1;
+            let book = volume(name, &series, number, rank);
+            let mut releases = Vec::new();
+            for first in ["", number] {
+                let first = volume(name, &series, first, 1).metadata.title;
+                releases.extend(exact(name.0, &first, &series, 1));
+            }
+            // Only the name of the series is the title of two volumes.
+            if number.is_empty() && !is_same {
+                let says = format!("{series} 1");
+                releases.retain(|title| !series.is_empty() && title.contains(&says));
+            }
+            for title in releases.iter().skip(count % STEP).step_by(STEP) {
+                let ranked = judge(&book, at(name.0, title));
+                if ranked.verdict == Good {
                     mistakes.push(mistake(&book, &ranked));
                 }
             }
