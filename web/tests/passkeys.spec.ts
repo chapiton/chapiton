@@ -412,6 +412,22 @@ test('a name that is taken leaves no passkey behind', async ({ page, chapiton, v
 	await expect(visitor.getByRole('heading', { name: 'Accueil' })).toBeVisible();
 });
 
+test('whoever leaves after a name that is taken leaves no passkey', async ({ page, chapiton }) => {
+	const device = await addAuthenticator(page);
+	await setUp(page, chapiton);
+	await page.goto('/account');
+	await addPasskey(page);
+	await page.goto(`/invitation#${await invite(page, { name: 'zoé' })}`);
+	await page.getByRole('button', { name: 'Créer une clé d’accès' }).click();
+	await expect(page.getByText(/Quelqu’un porte déjà ce nom/)).toBeVisible();
+	expect((await device.names()).sort()).toEqual(['Zoé', 'zoé'].sort());
+	await page.getByRole('link', { name: 'Aller à l’accueil' }).click();
+	await expect(page.getByRole('heading', { name: 'Accueil' })).toBeVisible();
+	await expect(page.getByText('vous pouvez l’y supprimer')).toBeVisible();
+	// The one that opens the account is not touched.
+	await expect.poll(device.names).toEqual(['Zoé']);
+});
+
 test('a passkey that became too old while they looked for a name', async ({
 	page,
 	chapiton,

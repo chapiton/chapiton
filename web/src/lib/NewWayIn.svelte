@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { Snippet } from 'svelte';
+	import { onDestroy, type Snippet } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { challenge, type NewWayIn } from '#lib/api/account.ts';
@@ -41,6 +41,8 @@
 		passkey: NewPasskey;
 		handle: string;
 		name: string;
+		/** The server refused it with this name: it opens nothing yet. */
+		waits: boolean;
 		/** Sent, but nobody answered: the server may know it. */
 		unsure: boolean;
 	}
@@ -78,17 +80,21 @@
 
 	async function make(name: string): Promise<Made> {
 		const given = await challenge();
-		return { passkey: await create(name, given), handle: given.handle, name, unsure: false };
+		const passkey = await create(name, given);
+		return { passkey, handle: given.handle, name, waits: false, unsure: false };
 	}
 
 	/** After a name that is taken, the same passkey goes with the next name. */
 	async function withPasskey(name: string) {
 		const isFirst = !made;
-		made ??= await make(name);
+		const sent = (made ??= await make(name));
+		sent.waits = false;
 		try {
-			await enter(name, { passkey: made.passkey }, giveUp);
+			await enter(name, { passkey: sent.passkey }, giveUp);
 		} catch (error) {
-			if (!isRefused(error)) made.unsure = true;
+			// What is not from the server may come after it made the account.
+			if (error instanceof ApiError && isRefused(error)) sent.waits = true;
+			else sent.unsure = true;
 			if (!(error instanceof ApiError) || error.status !== 400) throw error;
 			giveUp();
 			if (isFirst) throw new UnusedPasskey();
@@ -112,6 +118,12 @@
 		forget(passkey);
 		return common.keyStays;
 	}
+
+	/** They go elsewhere instead of looking for another name. */
+	onDestroy(() => {
+		const left = made?.waits && giveUp();
+		if (left) say(left);
+	});
 
 	async function finish(action: () => Promise<unknown>) {
 		await work.run(action, {
