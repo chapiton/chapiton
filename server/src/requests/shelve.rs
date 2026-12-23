@@ -123,10 +123,12 @@ fn put(
     trust: Trust,
     stop: &Stop,
 ) -> Result<Checked<String>> {
-    if has_books && !walk::has_files(root)? {
+    let check_disk = || match has_books && !walk::has_files(root)? {
         // The book would be hidden under the disk once it is back.
-        return Err(Error::Conflict("the folder of the library is empty: is its disk there?"));
-    }
+        true => Err(Error::Conflict("the folder of the library is empty: is its disk there?")),
+        false => Ok(()),
+    };
+    check_disk()?;
     let place = Place::new(root, &book.metadata)?;
     place.clean()?;
     let files = match check::right_files(source, book, trust, stop)? {
@@ -136,6 +138,8 @@ fn put(
     if let Some(path) = place.find(&files, &book.metadata)? {
         return Ok(Ok(path));
     }
+    // Reading the download may have taken minutes.
+    check_disk()?;
     place.put(&files, &book.metadata, stop).map(Ok)
 }
 
@@ -311,6 +315,25 @@ mod tests {
             }
             assert!(step >= 9, "only {step} steps");
         }
+    }
+
+    /// The checks may take minutes, and a disk that leaves shows the empty folder under it.
+    #[test]
+    fn a_disk_that_leaves_during_the_checks_gets_nothing() {
+        let dir = TempDir::new().unwrap();
+        let library = dir.path().join("books");
+        fs::create_dir(&library).unwrap();
+        fs::write(library.join("notes.txt"), "").unwrap();
+        let source = &downloads(dir.path())[0];
+        let (folder, away) = (library.clone(), dir.path().join("away"));
+        let leave = move || {
+            fs::rename(&folder, away).unwrap();
+            fs::create_dir(folder).unwrap();
+        };
+        MEANWHILE.set(Some((1, Box::new(leave))));
+        let answer = put(&library, true, source, &book(), Trust::Nobody, &Stop::default());
+        assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}");
+        assert_eq!(names(&files(&library)), ["/"]);
     }
 
     #[test]
