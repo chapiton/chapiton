@@ -1265,8 +1265,8 @@ async fn put_away(app: &App, task: &Task, request: &Request, fetched: &Fetched) 
     let source = match fetched.program {
         Program::Qbittorrent => {
             let known = app.db.read(library_folders).await?;
-            let folder = fetched.folder.clone();
-            match blocking(move || Ok(folders::find(&folder, &files, &known))).await? {
+            let (folder, remote) = (fetched.folder.clone(), fetched.remote.clone());
+            match blocking(move || Ok(folders::find(&folder, &remote, &files, &known))).await? {
                 Some(source) => source,
                 None => return Ok(Put::Nowhere),
             }
@@ -1274,6 +1274,7 @@ async fn put_away(app: &App, task: &Task, request: &Request, fetched: &Fetched) 
         Program::Torbox => {
             let place = torbox_folder(app, &fetched.remote)?;
             tokio::fs::create_dir_all(&place).await?;
+            let place = tokio::fs::canonicalize(place).await?;
             torbox::fetch(app, &fetched.remote, &files, &place, task).await?;
             place
         }

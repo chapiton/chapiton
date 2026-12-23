@@ -5,10 +5,15 @@
 //! Nobody has to describe this. The end of the path is looked for below every
 //! folder that Chapiton can guess, and only a place that has every expected file,
 //! with its size, is the right one.
+//!
+//! A name and a size prove little, and everything in the folder that is found
+//! may come into the library. So a folder that others share is never the answer,
+//! and neither is one of two that match: a person decides then.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -20,26 +25,35 @@ const MAX_DEPTH: usize = 32;
 /// Where Linux says what is mounted, with the volumes of a container.
 const MOUNTS: &str = "/proc/self/mountinfo";
 /// The folders of the system itself.
-const SYSTEM: [&str; 4] = ["/proc", "/sys", "/dev", "/etc"];
+const SYSTEM: [&str; 9] =
+    ["/proc", "/sys", "/dev", "/etc", "/boot", "/bin", "/sbin", "/lib", "/usr"];
 
-/// The file or the folder that holds these files and nothing else. `folder` is
-/// the name that qBittorrent gives, and `known` the folders of the libraries.
+/// The file or the folder that holds these files and nothing else, by its real
+/// path. `folder` and `remote` are the names that qBittorrent gives to the folder
+/// and to the torrent, and `known` the folders of the libraries.
+///
 /// `None` if they are nowhere, or if the disk does not answer: most of the places
 /// are guesses, so an error says nothing about these files.
-pub fn find(folder: &str, files: &[File], known: &[PathBuf]) -> Option<PathBuf> {
+pub fn find(folder: &str, remote: &str, files: &[File], known: &[PathBuf]) -> Option<PathBuf> {
     let parts: Vec<_> = folder.split(['/', '\\']).filter(|part| !part.is_empty()).collect();
-    if parts.iter().any(|part| matches!(*part, "." | "..")) {
+    if files.is_empty() || parts.iter().any(|part| matches!(*part, "." | "..")) {
         return None;
     }
+    // `Program::add` names it so. Without both of these names, a folder is not
+    // the one of this torrent.
+    let is_own = matches!(parts[..], [.., "chapiton", hash]
+        if remote.split('-').any(|one| one.eq_ignore_ascii_case(hash)));
+    let last = parts.len().checked_sub(if is_own { 2 } else { 1 })?;
     let roots = roots(known);
     // The longest end first: it is the least likely to be somewhere by chance.
-    for start in parts.len().saturating_sub(MAX_DEPTH)..=parts.len() {
+    for start in parts.len().saturating_sub(MAX_DEPTH)..=last {
         let end: PathBuf = parts[start..].iter().collect();
-        for root in &roots {
-            let place = root.join(&end);
-            if has(&place, files) {
-                return content(place, &parts, files);
-            }
+        // The same folder may have several names here.
+        let places: HashMap<_, _> =
+            roots.iter().filter_map(|root| place(&root.join(&end), files)).collect();
+        if !places.is_empty() {
+            let place = Some(places).filter(|places| places.len() == 1)?.into_values().next()?;
+            return if is_own { Some(place) } else { content(&place, files, known) };
         }
     }
     None
@@ -54,8 +68,9 @@ fn roots(known: &[PathBuf]) -> Vec<PathBuf> {
             roots.push(parent.to_owned());
             let Ok(children) = fs::read_dir(parent) else { continue };
             let children = children.take(MAX_CHILDREN).flatten();
-            let folders =
-                children.filter(|child| child.file_type().is_ok_and(|kind| !kind.is_file()));
+            let folders = children.filter(|child| {
+                !is_hidden(child) && child.file_type().is_ok_and(|kind| !kind.is_file())
+            });
             roots.extend(folders.map(|child| child.path()));
         }
     }
@@ -79,30 +94,62 @@ fn plain(text: &str) -> String {
         .fold(text.to_owned(), |text, (code, letter)| text.replace(code, letter))
 }
 
-/// Every file, with its size.
-fn has(place: &Path, files: &[File]) -> bool {
-    let Ok(real) = fs::canonicalize(place) else { return false };
-    let is_there = |file: &File| {
+/// What the system calls this folder, and its real path, if it has every file
+/// with its size.
+fn place(folder: &Path, files: &[File]) -> Option<((u64, u64), PathBuf)> {
+    let real = fs::canonicalize(folder).ok()?;
+    let is_shared = real.parent().is_none() || SYSTEM.iter().any(|system| real.starts_with(system));
+    let has = |file: &File| {
         let path = real.join(&file.path);
         // Not one that is reached through a link: it could be any file.
         fs::symlink_metadata(&path)
             .is_ok_and(|found| found.is_file() && found.len() == file.size as u64)
             && fs::canonicalize(&path).is_ok_and(|path| path.starts_with(&real))
     };
-    !files.is_empty() && files.iter().all(is_there)
+    if is_shared || !files.iter().all(has) {
+        return None;
+    }
+    Some((number(&real)?, real))
 }
 
-/// Without what other torrents have in the same place, if somebody moved this
-/// one to a folder that is not its own.
-fn content(place: PathBuf, parts: &[&str], files: &[File]) -> Option<PathBuf> {
-    // `Program::add` names it so.
-    let is_own = matches!(parts, [.., "chapiton", hash] if hash.len() == 40);
-    if is_own {
-        return Some(place);
+/// The same for all the names of a folder, which may be mounted twice.
+fn number(path: &Path) -> Option<(u64, u64)> {
+    fs::metadata(path).ok().map(|found| (found.dev(), found.ino()))
+}
+
+fn is_hidden(entry: &fs::DirEntry) -> bool {
+    entry.file_name().as_encoded_bytes().starts_with(b".")
+}
+
+/// The files of the torrent alone: somebody moved it to a folder that is not its
+/// own, where others may have theirs.
+fn content(place: &Path, files: &[File], known: &[PathBuf]) -> Option<PathBuf> {
+    // What is in a library already is a book, not a download.
+    let libraries: Vec<_> = known.iter().filter_map(|folder| number(folder)).collect();
+    if place.ancestors().filter_map(number).any(|number| libraries.contains(&number)) {
+        return None;
     }
     let first = |file: &File| file.path.split('/').next().unwrap_or_default().to_owned();
     let top = first(files.first()?);
-    files.iter().all(|file| first(file) == top).then(|| place.join(top))
+    if files.iter().any(|file| first(file) != top) {
+        return None;
+    }
+    let named: HashSet<_> = files.iter().map(|file| place.join(&file.path)).collect();
+    let top = place.join(top);
+    has_only(&top, &named).then_some(top)
+}
+
+/// Whether there is nothing else in it. What is hidden is never read.
+fn has_only(path: &Path, named: &HashSet<PathBuf>) -> bool {
+    if named.contains(path) {
+        return true;
+    }
+    if !named.iter().any(|file| file.starts_with(path)) {
+        return false;
+    }
+    let Ok(mut children) = fs::read_dir(path) else { return false };
+    children
+        .all(|child| child.is_ok_and(|child| is_hidden(&child) || has_only(&child.path(), named)))
 }
 
 #[cfg(test)]
@@ -140,24 +187,67 @@ mod tests {
             format!("C:\\torrents\\chapiton\\{HASH}"),
             own.to_str().unwrap().to_owned(),
         ] {
-            assert_eq!(find(&name, &files, &known), Some(own.clone()), "{name}");
+            assert_eq!(find(&name, HASH, &files, &known), Some(own.clone()), "{name}");
         }
         // It is there, and it is not what was downloaded.
         let name = format!("/downloads/chapiton/{HASH}");
         for wrong in [file("Salt/2.mp3", 21), file("Salt/3.mp3", 20)] {
             let files = [files[0].clone(), wrong];
-            assert_eq!(find(&name, &files, &known), None);
+            assert_eq!(find(&name, HASH, &files, &known), None);
         }
-        assert_eq!(find(&name, &[], &known), None);
-        assert_eq!(find(&format!("/x/../chapiton/{HASH}"), &files, &known), None);
+        assert_eq!(find(&name, HASH, &[], &known), None);
+        assert_eq!(find(&format!("/x/../chapiton/{HASH}"), HASH, &files, &known), None);
 
         // A link in a torrent may lead to any file of the machine.
         write(&root.join("secret"), 30);
         symlink(root.join("secret"), own.join("Salt/3.mp3")).unwrap();
         symlink(&root, own.join("Out")).unwrap();
         for link in ["Salt/3.mp3", "Out/secret"] {
-            assert_eq!(find(&name, &[file(link, 30)], &known), None, "{link}");
+            assert_eq!(find(&name, HASH, &[file(link, 30)], &known), None, "{link}");
         }
+    }
+
+    #[test]
+    fn a_shared_folder_is_never_the_download() {
+        let home = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(home.path()).unwrap();
+        let known = [root.join("media/books")];
+        fs::create_dir_all(&known[0]).unwrap();
+        // The own folder is not there, and others have a file that is the same.
+        let files = [file("Salt.m4b", 20)];
+        for place in ["media", "media/downloads", "media/books", "media/downloads/chapiton"] {
+            write(&root.join(place).join("Salt.m4b"), 20);
+            write(&root.join(place).join("Private.txt"), 30);
+            write(&root.join(place).join(HASH).join("Salt.m4b"), 20);
+        }
+        fs::remove_dir_all(root.join("media/downloads/chapiton").join(HASH)).unwrap();
+        let name = format!("/downloads/chapiton/{HASH}");
+        assert_eq!(find(&name, HASH, &files, &known), None);
+        // Neither for a torrent that was in no folder at all.
+        for name in ["/", "", "/nowhere", "C:\\"] {
+            assert_eq!(find(name, HASH, &files, &known), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn two_folders_that_are_the_same_need_a_person() {
+        let home = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(home.path()).unwrap();
+        let known = [root.join("books")];
+        fs::create_dir_all(&known[0]).unwrap();
+        let (files, own) = ([file("Salt.m4b", 20)], format!("chapiton/{HASH}"));
+        write(&root.join("one").join(&own).join("Salt.m4b"), 20);
+        let name = format!("/downloads/{own}");
+        let first = root.join("one").join(&own);
+        assert_eq!(find(&name, HASH, &files, &known), Some(first.clone()));
+        // The same folder under two names is one folder.
+        symlink(root.join("one"), root.join("link")).unwrap();
+        assert_eq!(find(&name, HASH, &files, &known), Some(first));
+        write(&root.join("two").join(&own).join("Salt.m4b"), 20);
+        assert_eq!(find(&name, HASH, &files, &known), None);
+        // More of the name says which one.
+        let name = format!("/torrents/two/{own}");
+        assert_eq!(find(&name, HASH, &files, &known), Some(root.join("two").join(&own)));
     }
 
     #[test]
@@ -170,11 +260,22 @@ mod tests {
         write(&place.join("Salt/1.mp3"), 10);
         write(&place.join("Salt.m4b"), 20);
         write(&place.join("Other.m4b"), 30);
-        let find = |files: &[File]| find("/downloads/finished", files, &known);
+        let find = |files: &[File]| find("/downloads/finished", HASH, files, &known);
         assert_eq!(find(&[file("Salt/1.mp3", 10)]), Some(place.join("Salt")));
         assert_eq!(find(&[file("Salt.m4b", 20)]), Some(place.join("Salt.m4b")));
         // Nothing tells them from the rest of the folder.
         assert_eq!(find(&[file("Salt.m4b", 20), file("Other.m4b", 30)]), None);
+        // Neither here, once somebody put something else beside them.
+        write(&place.join("Salt/.hidden"), 1);
+        assert_eq!(find(&[file("Salt/1.mp3", 10)]), Some(place.join("Salt")));
+        write(&place.join("Salt/CD 2/1.mp3"), 10);
+        assert_eq!(find(&[file("Salt/1.mp3", 10)]), None);
+        // The folder of the library is not a place for downloads.
+        write(&known[0].join("Pier/1.mp3"), 10);
+        let books = root.join("books");
+        let pier = [file("Pier/1.mp3", 10)];
+        assert_eq!(super::find("/downloads/books", HASH, &pier, &known), None);
+        assert_eq!(super::find(books.to_str().unwrap(), HASH, &pier, &known), None);
     }
 
     #[test]

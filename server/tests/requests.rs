@@ -1253,6 +1253,13 @@ async fn a_folder_that_chapiton_does_not_see_is_named() {
         programs.disk.clone_from(&away);
         programs.finish('a');
     });
+    // Folders that others share, with the same names and sizes in them.
+    let other = world.server.dir.path().join("media");
+    for folder in ["Salt", "torrents/Salt", "books/Salt"] {
+        fs::create_dir_all(other.join(folder)).unwrap();
+        fs::write(other.join(folder).join("1.mp3"), "A SOUND").unwrap();
+        fs::write(other.join(folder).join("2.mp3"), "ANOTHER SOUND").unwrap();
+    }
     world.until_reason("folder_not_found").await;
     let first = world.first().await;
     let folder = format!("/downloads/chapiton/{}", hash('a'));
@@ -1260,7 +1267,8 @@ async fn a_folder_that_chapiton_does_not_see_is_named() {
         (&first["state"], &first["detail"]),
         (&json!("shelving"), &json!({ "path": folder }))
     );
-    fs::remove_dir(&disk).unwrap();
+    assert_eq!(world.one::<i64>("select count(*) from item").await, 0);
+    fs::remove_dir_all(&disk).unwrap();
     fs::rename(&away, &disk).unwrap();
     world.next_job().await;
     world.until_state("done").await;
