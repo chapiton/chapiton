@@ -14,6 +14,9 @@ use crate::{
 /// What programs write instead of an author.
 const NOBODY: [&str; 6] =
     ["various", "various artists", "audible", "audiobook", "audiobooks", "livre audio"];
+/// After a number, these are in titles: "61 Hours", "11 Minutes". The short ones, "12 h", are not.
+const UNITS: [&str; 9] =
+    ["hour", "hours", "heure", "heures", "minutes", "chapters", "chapitres", "discs", "disques"];
 /// Words, and signs between them. No title has so many of them with all its notes.
 const MAX_PIECES: usize = 100;
 /// Whoever comes after so many others is not the author.
@@ -75,9 +78,9 @@ impl Known {
         let words = words(name);
         let mut next = words.iter().skip(1);
         words.iter().any(|word| {
-            let is_time = next.next().is_some_and(|unit| matches!(&**unit, "hours" | "heures"));
+            let has_unit = next.next().is_some_and(|unit| UNITS.contains(&unit.as_str()));
             let is_number = word.bytes().all(|byte| byte.is_ascii_digit());
-            is_number && (is_time || word.len() == 4 && *word != self.year)
+            is_number && (has_unit || word.len() == 4 && *word != self.year)
         })
     }
 
@@ -174,6 +177,8 @@ mod tests {
                     "1984",
                     "Zoé Durand - 1984 (Unabridged)",
                     "61 Hours",
+                    "11 Minutes",
+                    "Zoé Durand - 13 chapitres",
                     "Autobiography",
                 ],
             ),
