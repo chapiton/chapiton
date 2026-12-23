@@ -1214,13 +1214,17 @@ async fn files_stay_if_a_torrent_without_a_folder_has_them() {
         // It does not say it.
         (json!("hush"), false),
     ] {
-        let mut theirs = row(&hash('f'), "films");
-        theirs["content_path"] = theirs["save_path"].clone();
-        state.lock().unwrap().rows = vec![row(&hash('a'), "chapiton"), theirs];
-        state.lock().unwrap().files = files.clone();
-        DOWNLOAD.remove(app, &hash('a'), true).await.unwrap();
-        let sent = fake.seen().pop().unwrap().form();
-        assert_eq!(sent["deleteFiles"], is_alone.to_string(), "{files}");
+        // Older versions write a slash at the end, and so does the root of a disk.
+        for end in ["", "/"] {
+            let mut theirs = row(&hash('f'), "films");
+            let place = format!("{}{end}", theirs["save_path"].as_str().unwrap());
+            (theirs["save_path"], theirs["content_path"]) = (json!(place), json!(place));
+            state.lock().unwrap().rows = vec![row(&hash('a'), "chapiton"), theirs];
+            state.lock().unwrap().files = files.clone();
+            DOWNLOAD.remove(app, &hash('a'), true).await.unwrap();
+            let sent = fake.seen().pop().unwrap().form();
+            assert_eq!(sent["deleteFiles"], is_alone.to_string(), "{place} {files}");
+        }
     }
 }
 

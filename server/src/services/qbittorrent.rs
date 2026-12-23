@@ -429,7 +429,7 @@ async fn may_hold(app: &App, hash: &str, place: &str, folder: &str) -> bool {
         name: String,
     }
     let files: Result<Vec<Raw>> = read(app, "torrents/files", &[("hash", hash)]).await;
-    let is_inside = |file: &Raw| path(&format!("{place}/{}", file.name)).starts_with(folder);
+    let is_inside = |file: &Raw| path(&(path(place) + &file.name)).starts_with(folder);
     files.map_or(true, |files| files.iter().any(is_inside))
 }
 
