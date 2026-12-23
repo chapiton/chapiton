@@ -34,6 +34,7 @@
 	<Button icon="key" busy={work.busy} onclick={() => work.run(makeOne)}>
 		{text.createPasskey}
 	</Button>
+	<p>{text.onlyHere(location.host)}</p>
 	<Button kind="other" onclick={later}>{text.later}</Button>
 	<p>{text.passwordStays}</p>
 </Screen>

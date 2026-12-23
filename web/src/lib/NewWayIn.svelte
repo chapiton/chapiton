@@ -145,7 +145,7 @@
 			{@render askName()}
 			<Problem text={work.problem} />
 			<Button type="submit" icon="key" busy={work.busy}>{text.createPasskey}</Button>
-			<p>{text.how}</p>
+			<p>{text.how} {text.onlyHere(location.host)}</p>
 			<Button type="submit" kind="other" value="password">{text.choosePassword}</Button>
 		</form>
 	</Screen>

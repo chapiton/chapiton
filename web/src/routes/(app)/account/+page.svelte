@@ -21,7 +21,10 @@
 	const work = new Work();
 	/** The passkey to remove, once the person has said yes. */
 	let removing = $state<Passkey>();
+	/** One was removed: the devices that came in with it are still in. */
+	let removed = $state(false);
 	let changing = $state(false);
+	const others = $derived(data.devices.length > 1);
 
 	async function done(message: string) {
 		await refreshAll();
@@ -39,6 +42,7 @@
 		return work.run(
 			async () => {
 				await removePasskey(id);
+				removed = true;
 				await done(text.passkeyRemoved);
 			},
 			{ passkey: ({ reason }) => reason === 'last_way_in' && text.lastWayIn }
@@ -54,6 +58,13 @@
 
 <Screen title={common.mySignIn} back="/">
 	<Problem text={work.wrong.passkey ?? work.problem} />
+	{#if data.keys.length === 1 && !data.user.has_password}
+		<section>
+			<h2>{text.oneWayIn}</h2>
+			<p>{data.alone ? text.oneWayInAlone : text.oneWayInText}</p>
+			<Button onclick={() => (changing = true)}>{text.choosePassword}</Button>
+		</section>
+	{/if}
 	<section>
 		<h2>{text.passkeys}</h2>
 		{#each data.keys as key (key.id)}
@@ -73,10 +84,15 @@
 		{:else}
 			{#if possible}<p>{text.noPasskey}</p>{/if}
 		{/each}
+		{#if removed && others}
+			<p>{text.stillIn}</p>
+			<Button kind="quiet" href="/account#devices">{text.seeDevices}</Button>
+		{/if}
 		{#if possible}
 			<Button kind="other" icon="key" busy={work.busy} onclick={() => work.run(add)}>
 				{text.addPasskey}
 			</Button>
+			<p>{text.onlyHere(location.host)}</p>
 		{:else}
 			<p>{text.needsHttps}</p>
 		{/if}
@@ -94,7 +110,7 @@
 		</Row>
 	</section>
 	<section>
-		<h2>{text.devices}</h2>
+		<h2 id="devices" tabindex="-1">{text.devices}</h2>
 		{#each data.devices as { id, device, current, last_seen_at } (id)}
 			<Row
 				icon="device"
@@ -123,7 +139,7 @@
 {#if changing}
 	<Password
 		user={data.user}
-		endsDevices={data.devices.length > 1}
+		endsDevices={others}
 		endsInvitations={data.invitations.length > 0}
 		onclose={() => (changing = false)}
 		onchanged={() => {

@@ -7,6 +7,7 @@ export const text = inLanguage({
 		passwordHint: '8 caractères au moins. Une phrase est plus facile à retenir.',
 		createPasskey: 'Créer une clé d’accès',
 		how: 'Avec votre visage, votre empreinte ou le code de cet appareil. Rien à retenir.',
+		onlyHere: (address: string) => `Elle marchera seulement à cette adresse : ${address}.`,
 		choosePassword: 'Choisir un mot de passe',
 		passwordTitle: 'Choisissez un mot de passe',
 		passwordFor: (name: string) => `Pour le compte de ${name}.`,
@@ -88,6 +89,11 @@ export const text = inLanguage({
 			`Cet appareil est connecté au compte de ${name}. Si vous continuez, il quittera ce compte.`,
 
 		// My sign-in
+		oneWayIn: 'Prévoyez un deuxième moyen d’entrer',
+		oneWayInText:
+			'Vous n’avez qu’une clé d’accès. Si vous la perdez, il faudra demander un nouveau lien. Choisissez aussi un mot de passe, ou ajoutez une clé sur un autre appareil.',
+		oneWayInAlone:
+			'Vous n’avez qu’une clé d’accès, et personne d’autre ne s’occupe de ce serveur. Si vous la perdez, personne ne pourra vous envoyer un nouveau lien. Choisissez aussi un mot de passe, ou ajoutez une clé sur un autre appareil.',
 		passkeys: 'Vos clés d’accès',
 		noPasskey: 'Vous n’en avez pas encore.',
 		used: (day: string) => `Utilisée ${day}`,
@@ -101,6 +107,9 @@ export const text = inLanguage({
 		removeText: (name: string) =>
 			`La clé « ${name} » n’ouvrira plus Chapiton. Vos livres et vos positions sont gardés.`,
 		removeConfirm: 'Retirer la clé',
+		stillIn:
+			'Vos appareils connectés le restent, même sans cette clé. Si vous en avez perdu un, déconnectez-le.',
+		seeDevices: 'Voir mes appareils',
 		lastWayIn:
 			'C’est votre seul moyen d’entrer. Choisissez d’abord un mot de passe, ou ajoutez une autre clé d’accès.',
 		passwordSet: 'Défini',
@@ -143,6 +152,7 @@ export const text = inLanguage({
 		passwordHint: 'At least 8 characters. A sentence is easier to remember.',
 		createPasskey: 'Create a passkey',
 		how: 'With your face, your fingerprint or the code of this device. Nothing to remember.',
+		onlyHere: (address) => `It will only work at this address: ${address}.`,
 		choosePassword: 'Choose a password',
 		passwordTitle: 'Choose a password',
 		passwordFor: (name) => `For the account of ${name}.`,
@@ -217,6 +227,11 @@ export const text = inLanguage({
 		alreadyIn: (name) =>
 			`This device is signed in to the account of ${name}. If you go on, it leaves this account.`,
 
+		oneWayIn: 'Prepare a second way in',
+		oneWayInText:
+			'You have a single passkey. If you lose it, you will have to ask for a new link. Choose a password too, or add a passkey on another device.',
+		oneWayInAlone:
+			'You have a single passkey, and nobody else looks after this server. If you lose it, nobody will be able to send you a new link. Choose a password too, or add a passkey on another device.',
 		passkeys: 'Your passkeys',
 		noPasskey: 'You do not have one yet.',
 		used: (day) => `Used ${day}`,
@@ -230,6 +245,9 @@ export const text = inLanguage({
 		removeText: (name) =>
 			`The passkey “${name}” will not open Chapiton any more. Your books and your positions are kept.`,
 		removeConfirm: 'Remove the passkey',
+		stillIn:
+			'Your connected devices stay connected, even without this passkey. If you lost one, disconnect it.',
+		seeDevices: 'See my devices',
 		lastWayIn: 'This is your only way in. Choose a password first, or add another passkey.',
 		passwordSet: 'Set',
 		passwordSetText: 'Also works without a passkey',
