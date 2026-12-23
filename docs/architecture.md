@@ -11,8 +11,13 @@ library, and that a small home machine does not notice.
   everything it skips.
 - **Every list has an index, and a test checks the query plan.** While choosing the language, one query corrected this way
   went from 57 ms to 0.6 ms on 10,000 books. No change of language gave as much.
-- `bench/` runs the release binary on 10,000 books with 16 clients. CI refuses a change that goes over the budget. To
-  raise the limit, say why in the commit.
+- **SQLite keeps little.** The system has the pages of the file in memory anyway, and gives that memory back when others
+  need it. Each connection keeps 256 KiB, and a reader is opened only when the others work.
+- `bench/` runs the release binary on 10,000 books: the first scan of the folders, a new start with the scan and the
+  backup of the day, the rest after them, then 16 clients. Each has its line, because a job counts in the budget too. CI
+  refuses a change that goes over the budget. To raise the limit, say why in the commit.
+- On a Mac the bench shows more than on Linux. The certificates and the watch of the folders load frameworks of the
+  system, about 5 MiB, and its allocator keeps most of what a job gave back.
 
 ## Reliability
 
