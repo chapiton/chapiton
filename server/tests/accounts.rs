@@ -69,11 +69,8 @@ async fn the_first_account_needs_the_code_of_the_log() {
     assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.json());
     assert_eq!(answer.json()["user"]["role"], "admin");
     assert_eq!(answer.json()["token"], Value::Null, "only for the apps");
-    let cookie = answer.headers["set-cookie"].to_str().unwrap();
-    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax"), "{cookie}");
-
-    let cookie = cookie.split(';').next().unwrap();
-    let me = server.send(Method::GET, "/api/v1/me", &[("cookie", cookie)], None).await;
+    let cookie = format!("chapiton={}", answer.cookie());
+    let me = server.send(Method::GET, "/api/v1/me", &[("cookie", &cookie)], None).await;
     assert_eq!(me.json(), json!({ "id": 1, "name": "Zoé", "role": "admin", "has_password": true }));
 
     assert_eq!(anonymous(&server, Method::POST, setup, form(&code)).await, StatusCode::CONFLICT);

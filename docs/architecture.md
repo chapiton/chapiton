@@ -38,7 +38,8 @@ library, and that a small home machine does not notice.
   a session. A test reads the addresses in the code and tries each one without an account.
 - An address that everyone reads and only an administrator changes is in both, each time with its own methods.
 - The first administrator proves that they can read the log of the server, where the setup code is.
-- The page gets a cookie that no script can read. The apps get a token. The database only has its hash.
+- The page gets a cookie that no script can read. The apps get a token, and no cookie: one app may hold two accounts,
+  and the cookie of the second would take the place of the first. The database only has the hash.
 - Hashing a password takes 7 MiB, so one at a time.
 - An account has a password, passkeys, or both. Without a password its hash is an empty text: no password is right, and
   the answer takes as long as any other. The last way in cannot be removed.

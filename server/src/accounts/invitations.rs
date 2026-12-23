@@ -196,7 +196,7 @@ pub async fn accept(
     }
     let way_in = WayIn::new(&app, &headers, form.password, form.passkey).await?;
     let gate = Arc::clone(&app.gate);
-    let replaced = replaced(&headers);
+    let replaced = replaced(&headers, form.app);
     let (user, token) = app
         .db
         .write(move |t| {

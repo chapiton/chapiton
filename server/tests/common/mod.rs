@@ -140,6 +140,13 @@ impl Answer {
     pub fn json(&self) -> Value {
         serde_json::from_slice(&self.body).unwrap_or(Value::Null)
     }
+
+    /// The token that a page gets, which only its browser sees.
+    pub fn cookie(&self) -> &str {
+        let cookie = self.headers["set-cookie"].to_str().unwrap();
+        assert!(cookie.contains("; HttpOnly; SameSite=Lax"), "{cookie}");
+        cookie.split(';').next().unwrap().strip_prefix("chapiton=").unwrap()
+    }
 }
 
 impl Server {

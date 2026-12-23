@@ -388,9 +388,10 @@ pub fn create_session(t: &Transaction, user: i64, device: &str) -> Result<String
     Ok(token)
 }
 
-/// The session that the browser has already, for `replace_session`.
-fn replaced(headers: &HeaderMap) -> Option<Vec<u8>> {
-    cookie(headers).map(hash_token)
+/// The session that the browser has already, for `replace_session`. An application
+/// gets no cookie, so it keeps the one that it has.
+fn replaced(headers: &HeaderMap, is_app: bool) -> Option<Vec<u8>> {
+    cookie(headers).filter(|_| !is_app).map(hash_token)
 }
 
 /// `create_session` for an answer that replaces the cookie of the browser. The
@@ -670,7 +671,7 @@ async fn sign_in(
     headers: HeaderMap,
     Json(form): Json<SignIn>,
 ) -> Result<Response> {
-    let replaced = replaced(&headers);
+    let replaced = replaced(&headers, form.app);
     let token = match (form.password, form.passkey) {
         (Some(password), None) => {
             let known = check_credentials(&app, &form.name, password).await?;
@@ -744,19 +745,21 @@ async fn verify(app: &App, found: Option<Checked>, password: String) -> Result<C
     found.filter(|_| right).ok_or(Error::WrongPassword)
 }
 
+/// A page gets a cookie, and an application its token. One that keeps cookies too
+/// would lose there the first of its accounts when it signs in to the second.
 async fn signed_in(
     app: &App,
     headers: &HeaderMap,
     token: String,
-    reveal: bool,
+    is_app: bool,
 ) -> Result<Response> {
     let user = authenticate(app, &token).await?;
-    let cookie = set_cookie(headers, &token, SESSION_MS / 1000);
-    let mut body = serde_json::json!({ "user": user });
-    if reveal {
-        body["token"] = token.into();
+    if is_app {
+        return Ok(Json(serde_json::json!({ "user": user, "token": token })).into_response());
     }
-    Ok(([(header::SET_COOKIE, cookie)], Json(body)).into_response())
+    let cookie = set_cookie(headers, &token, SESSION_MS / 1000);
+    let body = Json(serde_json::json!({ "user": user }));
+    Ok(([(header::SET_COOKIE, cookie)], body).into_response())
 }
 
 fn set_cookie(headers: &HeaderMap, value: &str, seconds: i64) -> String {

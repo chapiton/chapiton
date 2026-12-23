@@ -127,8 +127,10 @@ async fn a_passkey_opens_its_account_and_no_other() {
     let form = json!({ "passkey": key.get(&challenge(&server).await) });
     let answer = call(&server, "", Method::POST, SESSION, form).await;
     assert_eq!(answer.json()["token"], Value::Null);
-    let cookie = answer.headers["set-cookie"].to_str().unwrap();
-    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax"), "{cookie}");
+    assert_eq!(
+        call(&server, answer.cookie(), Method::GET, "/api/v1/me", json!({})).await.status,
+        200
+    );
 }
 
 #[tokio::test]
@@ -710,21 +712,28 @@ async fn whoever_comes_in_ends_the_session_of_this_device() {
     let is_in = async |token: &str| {
         call(&server, token, Method::GET, "/api/v1/me", json!({})).await.status == StatusCode::OK
     };
-    let token = |answer: &Answer| answer.json()["token"].as_str().unwrap().to_owned();
-    let password = |password: &str| json!({ "name": "admin", "password": password, "app": true });
-    let passkey = async || json!({ "passkey": key.get(&challenge(&server).await), "app": true });
+    let password = |password: &str| json!({ "name": "admin", "password": password });
+    let passkey = async || json!({ "passkey": key.get(&challenge(&server).await) });
 
     let used = passkey().await;
-    let first = token(&come_in("", &used).await);
+    let first = come_in("", &used).await.cookie().to_owned();
     assert!(is_in(&server.admin).await && is_in(&server.listener).await, "nobody was there");
     for form in [password("wrong password"), used] {
         assert_eq!(come_in(&first, &form).await.status, StatusCode::UNAUTHORIZED);
         assert!(is_in(&first).await, "the new one is refused");
     }
-    let second = token(&come_in(&first, &password(PASSWORD)).await);
+    let second = come_in(&first, &password(PASSWORD)).await.cookie().to_owned();
     assert!(!is_in(&first).await && is_in(&second).await);
-    let third = token(&come_in(&second, &passkey().await).await);
+    let third = come_in(&second, &passkey().await).await.cookie().to_owned();
     assert!(!is_in(&second).await && is_in(&third).await);
+
+    // An application may hold two accounts, and also keep the cookies of its pages.
+    for mut form in [password(PASSWORD), passkey().await] {
+        form["app"] = json!(true);
+        let answer = come_in(&third, &form).await;
+        assert!(is_in(answer.json()["token"].as_str().unwrap()).await);
+        assert!(!answer.headers.contains_key("set-cookie") && is_in(&third).await);
+    }
     assert!(is_in(&server.admin).await && is_in(&server.listener).await, "the other devices stay");
 }
 

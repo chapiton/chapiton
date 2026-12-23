@@ -126,7 +126,7 @@ async fn an_invitation_makes_one_listener() {
     let user = json!({ "id": 3, "name": "Zoé M.", "role": "listener", "has_password": true });
     assert_eq!(answer.json()["user"], user);
     assert_eq!(me(&server, &answer.json()["token"]).await.json(), user);
-    assert!(answer.headers["set-cookie"].to_str().unwrap().contains("HttpOnly"));
+    assert!(!answer.headers.contains_key("set-cookie"), "it is an application");
     let form = json!({ "name": "zoe m", "password": PASSWORD });
     assert_eq!(call(&server, "", Method::POST, SESSION, form).await.status, StatusCode::OK);
     assert!(!works(&server, code).await, "once");
@@ -308,6 +308,7 @@ async fn an_invitation_ends_the_session_of_the_device_that_uses_it() {
     assert_eq!(accept_with(&server, &first, "Max", &known).await.status, StatusCode::OK);
     let admin = json!(server.admin);
 
+    let of_app = invite(&server, json!({ "name": "Nina" })).await;
     let code = invite(&server, json!({ "name": "Zoé" })).await;
     let uri = "/api/v1/passkeys/challenge";
     let given = call(&server, "", Method::POST, uri, json!({})).await.json();
@@ -317,9 +318,16 @@ async fn an_invitation_ends_the_session_of_the_device_that_uses_it() {
     assert_eq!(refused.json()["reason"], "known");
     assert_eq!(me(&server, &admin).await.status, StatusCode::OK, "nobody came in");
 
-    let form = json!({ "code": code, "name": "Zoé", "password": PASSWORD, "app": true });
+    // An application says who it is each time, and may hold two accounts.
+    let form = json!({ "code": of_app, "name": "Nina", "password": PASSWORD, "app": true });
     let answer = server.send(Method::POST, INVITATION, &headers, Some(form)).await;
-    assert_eq!(me(&server, &answer.json()["token"]).await.json()["name"], "Zoé");
+    assert_eq!(me(&server, &answer.json()["token"]).await.json()["name"], "Nina");
+    assert_eq!(me(&server, &admin).await.status, StatusCode::OK, "its cookie is still the same");
+
+    let form = json!({ "code": code, "name": "Zoé", "password": PASSWORD });
+    let answer = server.send(Method::POST, INVITATION, &headers, Some(form)).await;
+    assert_eq!(answer.json()["token"], Value::Null);
+    assert_eq!(me(&server, &json!(answer.cookie())).await.json()["name"], "Zoé");
     assert_eq!(me(&server, &admin).await.status, StatusCode::UNAUTHORIZED);
     assert_eq!(me(&server, &json!(server.listener)).await.status, StatusCode::OK);
 }
