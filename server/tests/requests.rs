@@ -1995,6 +1995,32 @@ async fn a_limit_does_not_hide_that_another_site_is_gone() {
     assert_eq!(world.programs(|programs| programs.count("prowlarr file 1")), 1);
 }
 
+/// The first site has the most seeders and always says "too many".
+#[tokio::test]
+async fn a_site_that_is_limited_hides_no_other_site() {
+    let on = |indexer, seeders| Known { indexer, seeders, ..as_file("Good one") };
+    for says_nothing in [0, 1, 10] {
+        let world = World::asleep(&["prowlarr", "qbittorrent"], vec![on(1, 90), on(3, 1)]).await;
+        world.programs(|programs| {
+            programs.sites = vec![(1, "Harbour"), (3, "Lighthouse")];
+            programs.says_hashes = true;
+            programs.fetch_limit = Some((429, ""));
+            programs.silent = vec![3];
+        });
+        world.wake_up();
+        if says_nothing == 0 {
+            world.programs(|programs| programs.silent.clear());
+        }
+        world.ask(SALT).await;
+        world.live(says_nothing * DAY).await;
+        world.programs(|programs| programs.silent.clear());
+        // The next search may be as far away as the one before.
+        world.live((1 + 2 * says_nothing) * DAY).await;
+        assert_eq!(world.programs(|programs| programs.count("prowlarr file 3")), 1);
+        assert_eq!(world.adds(), 1, "{says_nothing}");
+    }
+}
+
 /// Two sites that do not say the info hash have two releases. Only the file of the
 /// first one tells that it is the torrent of the second one.
 #[tokio::test]

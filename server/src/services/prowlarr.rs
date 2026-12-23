@@ -67,6 +67,8 @@ pub struct Found {
     pub silent: Vec<String>,
     /// Those that limit the account of the owner. Nobody asks them for now.
     pub limited: Vec<(Indexer, Pause)>,
+    /// The numbers of those that gave no torrent since their last limit.
+    pub failing: Vec<i64>,
     /// All of them, also those that nobody asked.
     pub listed: Vec<Indexer>,
 }
@@ -193,7 +195,8 @@ pub async fn search(app: &App, query: &str, patience: Duration) -> Result<Found>
     let (listed, known) = (read_indexers(app, &access).await?, limits::all(app).await?);
     let indexers = listed.clone();
     let (releases, silent, limited) = (Vec::new(), Vec::new(), Vec::new());
-    let mut found = Found { releases, silent, limited, listed };
+    let failing = known.keys().copied().collect();
+    let mut found = Found { releases, silent, limited, failing, listed };
     for indexer in indexers.into_iter().filter(|indexer| indexer.enabled) {
         let known = known.get(&indexer.id);
         if let Some(pause) = known.and_then(|known| known.pause(0)) {

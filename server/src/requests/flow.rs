@@ -745,12 +745,12 @@ async fn look(app: &App, request: &Request) -> Result<(Looked, Vec<Indexer>)> {
         }
         all.extend(found.releases);
         let (rank, book, releases) = (app.requests.rules().rank, request.book.clone(), all.clone());
-        let refused = Arc::clone(&refused);
+        let (refused, failing) = (Arc::clone(&refused), found.failing);
         let work = move || {
             // What is refused is not there: it must not hide the next choice.
             // An administrator still reads it, after the others.
             let is_refused = |one: &Release| refused.contains(&one.key);
-            let (old, new) = one_of_each(releases).into_iter().partition(is_refused);
+            let (old, new) = one_of_each(releases, &failing).into_iter().partition(is_refused);
             let mut ranked = rank(&book, new);
             let is_good = ranked.iter().any(|ranked| ranked.verdict == Verdict::Good);
             ranked.extend(rank(&book, old));
@@ -799,9 +799,10 @@ fn queries(book: &Metadata) -> Vec<String> {
 }
 
 /// The same torrent may be on several sites. If one of them is private, it is a
-/// private one, whatever the others say. `sites` knows all of them.
-fn one_of_each(releases: Vec<Release>) -> Vec<Release> {
-    let place = |one: &Release| (one.private, one.seeders);
+/// private one, whatever the others say: `sites` knows all of them. But one that only
+/// says "too many" must not hide one that gives it.
+fn one_of_each(releases: Vec<Release>, failing: &[i64]) -> Vec<Release> {
+    let place = |one: &Release| (!failing.contains(&one.indexer_id), one.private, one.seeders);
     let mut places = HashMap::<String, usize>::new();
     let mut all = Vec::<Release>::with_capacity(releases.len());
     for release in releases {
@@ -1944,10 +1945,10 @@ mod tests {
             vec![release(false, 90), release(true, 1), release(false, 100)],
             vec![release(true, 1), release(false, 90)],
         ] {
-            let all = one_of_each(releases);
+            let all = one_of_each(releases, &[]);
             assert_eq!((all.len(), all[0].private), (1, true));
         }
-        let all = one_of_each(vec![release(false, 1), release(false, 9)]);
+        let all = one_of_each(vec![release(false, 1), release(false, 9)], &[]);
         assert_eq!(all[0].seeders, Some(9));
     }
 
