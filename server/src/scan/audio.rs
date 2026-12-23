@@ -20,6 +20,7 @@ use lofty::{
 use mp4ameta::{DataIdent, ReadConfig};
 
 use super::{
+    comments::{self, MAX_COMMENTS},
     cover,
     flac::Flac,
     frames, id3, names,
@@ -268,24 +269,27 @@ fn read_other(
     let mut sound = Sound::default();
     match kind {
         FileType::Flac => {
-            let mut flac = FlacFile::read_from(&mut reader, options).map_err(|_| BROKEN)?;
-            sound.set("flac", (*flac.properties()).into());
             let start =
                 id3::after(0, stop, |at, head| read_at(file, at, 10)?.as_slice().read(head))?;
-            if let Some(start) = start
-                && let Some(flac) = Flac::read(file, start, stop)?
-            {
-                sound.duration_ms = flac.duration_ms();
-            }
+            let start = start.ok_or(BROKEN)?;
+            let held = Flac::read(file, start, stop)?.ok_or(BROKEN)?;
+            // The reader would look for an ID3 tag here and there, and compare all its frames.
+            let options = without_too_many(options, Some(held.comments)).max_junk_bytes(0);
+            reader.seek(SeekFrom::Start(start))?;
+            let mut flac = FlacFile::read_from(&mut reader, options).map_err(|_| BROKEN)?;
+            sound.set("flac", (*flac.properties()).into());
+            sound.duration_ms = held.duration_ms();
             sound.picture = first_picture(&mut flac);
             sound.add_comments(flac.vorbis_comments_mut());
         }
         FileType::Opus => {
+            let options = ogg_options(&mut reader, options, b"OpusTags")?;
             let mut opus = OpusFile::read_from(&mut reader, options).map_err(|_| BROKEN)?;
             sound.set("opus", (*opus.properties()).into());
             sound.add_comments(Some(opus.vorbis_comments_mut()));
         }
         FileType::Vorbis => {
+            let options = ogg_options(&mut reader, options, b"\x03vorbis")?;
             let mut vorbis = VorbisFile::read_from(&mut reader, options).map_err(|_| BROKEN)?;
             sound.set("vorbis", (*vorbis.properties()).into());
             sound.add_comments(Some(vorbis.vorbis_comments_mut()));
@@ -311,6 +315,21 @@ fn read_other(
         _ => return Err(BROKEN),
     }
     Ok(sound)
+}
+
+/// The sound stays when its tags are left out.
+fn without_too_many(options: ParseOptions, comments: Option<u32>) -> ParseOptions {
+    match comments {
+        Some(0..=MAX_COMMENTS) => options,
+        _ => { options }.read_tags(false),
+    }
+}
+
+/// The comments come after this name.
+fn ogg_options(reader: &mut Limited, options: ParseOptions, name: &[u8]) -> Result<ParseOptions> {
+    let start = read_at(&mut *reader, 0, comments::START)?;
+    reader.rewind()?;
+    Ok(without_too_many(options, comments::count_in_ogg(&start, name.len())))
 }
 
 fn first_picture(pictures: &mut impl OggPictureStorage) -> Option<Vec<u8>> {
@@ -408,5 +427,88 @@ mod tests {
             }
         }
         assert!(silent.is_empty(), "{silent:?}");
+    }
+
+    const SILENCE: &[u8] = include_bytes!("../../tests/fixtures/silence.flac");
+
+    /// "ALBUM=Vent", then as many small comments as it needs to have so many.
+    fn comments(count: u32) -> Vec<u8> {
+        let others = b"\x02\0\0\0A=".repeat(count as usize - 1);
+        [b"\0\0\0\0", &count.to_le_bytes()[..], b"\x0a\0\0\0ALBUM=Vent", &others].concat()
+    }
+
+    /// The blocks come after the head of the file, and before the others.
+    fn flac(blocks: &[(u8, &[u8])]) -> Vec<u8> {
+        let blocks = blocks.iter().flat_map(|(kind, content)| {
+            [&[*kind], &(content.len() as u32).to_be_bytes()[1..], content].concat()
+        });
+        // The comments that it has already leave their place.
+        let rest = [b"\x01", &SILENCE[43..]].concat();
+        [&SILENCE[..42], &blocks.collect::<Vec<_>>(), &rest].concat()
+    }
+
+    /// A packet alone on its pages, and the number of samples up to its end.
+    fn pages(packet: &[u8], samples: u64) -> Vec<u8> {
+        let pages = packet.chunks(255 * 255).map(|page| {
+            let mut lengths = vec![255; page.len() / 255];
+            if lengths.len() < 255 {
+                lengths.push((page.len() % 255) as u8);
+            }
+            let count = [lengths.len() as u8];
+            [&b"OggS\0\0"[..], &samples.to_le_bytes(), &[0; 12], &count, &lengths, page].concat()
+        });
+        pages.collect::<Vec<_>>().concat()
+    }
+
+    fn opus(comments: &[u8]) -> Vec<u8> {
+        let silence = include_bytes!("../../tests/fixtures/silence.opus");
+        let comments = pages(&[b"OpusTags", comments].concat(), 0);
+        [&silence[..47], &comments, &silence[121..]].concat()
+    }
+
+    fn vorbis(comments: &[u8]) -> Vec<u8> {
+        let rate = 8000_u32.to_le_bytes();
+        let head = [&b"\x01vorbis\0\0\0\0\x01"[..], &rate, &[0; 12], b"\xb8\x01"].concat();
+        let comments = [b"\x03vorbis", comments].concat();
+        [pages(&head, 0), pages(&comments, 0), pages(b"\x05vorbis", 0), pages(b"?", 8000)].concat()
+    }
+
+    #[test]
+    fn a_file_with_too_many_tags_is_read_without_them() {
+        let read = |name: &str, content: &[u8]| {
+            let sound = read_source(&open(content), name, true, &Stop::default()).unwrap();
+            (sound.duration_ms, sound.tags.album())
+        };
+        for (count, album) in [(1, "Vent"), (MAX_COMMENTS, "Vent"), (MAX_COMMENTS + 1, "")] {
+            let comments = comments(count);
+            let expected = (1000, album.to_owned());
+            assert_eq!(read("opus", &opus(&comments)), expected, "{count}");
+            assert_eq!(read("ogg", &vorbis(&comments)), expected, "{count}");
+            // The reader takes every block, and keeps the last one.
+            for blocks in [&[(4, &comments[..])][..], &[(4, &comments), (4, &self::comments(1))]] {
+                assert_eq!(read("flac", &flac(blocks)), expected, "{count}");
+            }
+        }
+    }
+
+    /// The reader compares each frame of an ID3 tag with all those before it, for hours.
+    #[test]
+    fn the_id3_tag_of_a_flac_file_is_not_read() {
+        let tag = |version| {
+            let frame = b"TALB\0\0\0\x04\0\0\x03Mer";
+            [b"ID3", &[version, 0, 0, 0, 0, 0, 14][..], frame].concat()
+        };
+        let comments = comments(1);
+        let plain = flac(&[(4, &comments)]);
+        for content in [
+            [&tag(4), &plain[..]].concat(),
+            // The reader would refuse this one.
+            [&tag(9), &plain[..]].concat(),
+            // It would look for one in the first blocks too.
+            flac(&[(2, &tag(4)), (4, &comments)]),
+        ] {
+            let sound = read_source(&open(&content), "flac", true, &Stop::default()).unwrap();
+            assert_eq!((sound.duration_ms, &*sound.tags.album()), (1000, "Vent"));
+        }
     }
 }

@@ -4,7 +4,10 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use super::source::{number, read_at};
+use super::{
+    comments,
+    source::{number, read_at},
+};
 use crate::{Result, jobs::Stop};
 
 /// A file has a few: pictures, tags, the places to jump to.
@@ -22,6 +25,8 @@ pub struct Flac {
     held: Option<(u64, u64)>,
     /// Whether nothing is missing from the last frame, and nothing but zeros follows it.
     is_ended: bool,
+    /// How many tags one block has, or the largest number if a block does not say it.
+    pub comments: u32,
     /// Whether the file is longer than these frames can be. Several sounds that were joined without
     /// being encoded again keep their own numbers, and the last frame only counts its own sound.
     is_joined: bool,
@@ -42,15 +47,24 @@ impl Flac {
         }
         let block = number(&info[2..4]);
         let announced = number(&info[10..18]) & 0xf_ffff_ffff;
-        let mut sound = start + 4;
+        let (mut sound, mut comments, mut is_last) = (start + 4, 0, false);
         for _ in 0..MAX_BLOCKS {
             stop.check()?;
             let head = read_at(file, sound, 4)?;
             let Some((kind, length)) = head.split_first() else { return Ok(None) };
-            sound += 4 + number(length);
-            if kind & 0x80 != 0 {
+            let length = number(length);
+            if kind & 0x7f == 4 {
+                let block = read_at(file, sound + 4, length.min(comments::START))?;
+                comments = comments.max(comments::count(&block).unwrap_or(u32::MAX));
+            }
+            sound += 4 + length;
+            is_last = kind & 0x80 != 0;
+            if is_last {
                 break;
             }
+        }
+        if !is_last {
+            comments = u32::MAX;
         }
         // Before that, everything is right as long as the end is.
         let first = frame(&read_at(file, sound, 32)?, block).map_or(0, |(start, _)| start);
@@ -86,6 +100,7 @@ impl Flac {
             announced,
             held,
             is_ended: last.is_some_and(|(_, is_ended)| is_ended),
+            comments,
             is_joined: announced > 0 && most > 0 && size.saturating_sub(sound) > most,
         }))
     }
@@ -245,8 +260,11 @@ mod tests {
 
     #[test]
     fn nobody_reads_a_crafted_file_for_hours() {
-        let blocks = [&SILENCE[..42], &[4, 0, 0, 0].repeat(2 * MAX_BLOCKS)].concat();
-        assert!(read(&blocks).unwrap().is_cut());
+        let blocks = [&SILENCE[..42], &[2, 0, 0, 0].repeat(2 * MAX_BLOCKS)].concat();
+        let flac = read(&blocks).unwrap();
+        // There may be tags in the blocks that nobody looked at.
+        assert!(flac.is_cut() && flac.comments == u32::MAX);
+        assert_eq!(read(SILENCE).unwrap().comments, 0);
         let (stop, mut file) = (Stop::default(), tempfile::tempfile().unwrap());
         file.write_all(SILENCE).unwrap();
         stop.now();
