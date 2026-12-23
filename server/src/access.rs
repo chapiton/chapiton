@@ -39,6 +39,23 @@ fn rights(path: &Path) -> String {
     advice
 }
 
+/// Asks the disk, and leaves nothing on it. A doubt is a yes: `shelve` says the rest.
+#[cfg(target_os = "linux")]
+pub fn can_write(folder: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // A file without a name. Some disks have none, but they look at the rights first.
+    let file = fs::File::options().write(true).custom_flags(libc::O_TMPFILE).open(folder);
+    let refusal = file.err().map(|error| error.kind());
+    !matches!(refusal, Some(io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem))
+}
+
+/// The other systems only say it when a book comes.
+#[cfg(not(target_os = "linux"))]
+pub fn can_write(_: &Path) -> bool {
+    true
+}
+
 struct Owner {
     user: u32,
     group: u32,
