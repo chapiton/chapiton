@@ -122,9 +122,11 @@ export const text = inLanguage({
 		// Before something that matters
 		proof: 'C’est bien vous ?',
 		proofIntro:
-			'Pour protéger votre compte, montrez-le encore une fois. La suite se fera toute seule.',
+			'Pour protéger votre compte, il faut le montrer encore une fois. La suite se fera toute seule.',
 		proofWrong: 'Ce n’est pas votre mot de passe.',
 		proofRefused: 'Cette clé d’accès n’est pas celle de votre compte. Essayez avec une autre.',
+		noProof:
+			'Il faut votre clé d’accès, et elle ne marche pas à cette adresse. Ouvrez Chapiton à l’adresse où vous l’avez créée, ou demandez un nouveau lien à la personne qui s’occupe de Chapiton chez vous.',
 		goOn: 'Continuer'
 	},
 	en: {
@@ -241,6 +243,8 @@ export const text = inLanguage({
 		proofIntro: 'To protect your account, show it once more. The rest will follow by itself.',
 		proofWrong: 'This is not your password.',
 		proofRefused: 'This passkey is not one of your account. Try another one.',
+		noProof:
+			'This needs your passkey, and it does not work at this address. Open Chapiton at the address where you made it, or ask the person who looks after Chapiton for a new link.',
 		goOn: 'Continue'
 	}
 });

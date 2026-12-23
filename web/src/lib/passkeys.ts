@@ -1,5 +1,9 @@
-import type { Challenge } from '#lib/api/account.ts';
+import { isRedirect } from '@sveltejs/kit';
+import { addPasskey, myChallenge, type Challenge, type User } from '#lib/api/account.ts';
+import { ApiError } from '#lib/api/client.ts';
 import { device } from '#lib/device.ts';
+import { remember } from '#lib/known.ts';
+import { proveFirst } from '#lib/proof.svelte.ts';
 
 // What travels is base64url without padding.
 
@@ -71,12 +75,12 @@ export async function create(
 	};
 }
 
-/** With `id`, only this passkey. */
-export async function use(challenge: string, id?: string): Promise<Assertion> {
+/** With `ids`, only one of these passkeys. */
+export async function use(challenge: string, ids: string[] = []): Promise<Assertion> {
 	const used = (await navigator.credentials.get({
 		publicKey: {
 			challenge: decode(challenge),
-			allowCredentials: id ? [known(id)] : [],
+			allowCredentials: ids.map(known),
 			userVerification: 'required'
 		}
 	})) as PublicKeyCredential;
@@ -87,4 +91,43 @@ export async function use(challenge: string, id?: string): Promise<Assertion> {
 		authenticator_data: encode(response.authenticatorData),
 		signature: encode(response.signature)
 	};
+}
+
+/** The device made it for nothing, and may keep it: see `failure`. */
+export class UnusedPasskey extends Error {}
+
+/** Whether the server answered no. After a silence, or an error of its own, it may
+ * know the passkey all the same: then nothing is taken off the device. */
+export const isRefused = (error: unknown) =>
+	!(error instanceof ApiError) || (error.status > 0 && error.status < 500);
+
+// Few browsers know these two. The others keep the passkey, with its first name.
+
+/** Takes off the device a passkey that the server refused for good. */
+export const forget = ({ credential_id }: NewPasskey) =>
+	PublicKeyCredential.signalUnknownCredential?.({
+		rpId: location.hostname,
+		credentialId: credential_id
+	}).catch(() => {});
+
+export const rename = (handle: string, name: string) =>
+	PublicKeyCredential.signalCurrentUserDetails?.({
+		rpId: location.hostname,
+		userId: handle,
+		name,
+		displayName: name
+	}).catch(() => {});
+
+/** A new passkey on this device, for whoever is signed in. */
+export async function addMine(user: User) {
+	await proveFirst();
+	const passkey = await create(user.name, await myChallenge());
+	try {
+		await addPasskey(passkey);
+	} catch (error) {
+		if (!isRefused(error)) throw error;
+		forget(passkey);
+		throw isRedirect(error) ? error : new UnusedPasskey();
+	}
+	remember(user, { passkey: passkey.credential_id });
 }

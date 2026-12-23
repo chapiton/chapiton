@@ -3,8 +3,19 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { challenge, type NewWayIn } from '#lib/api/account.ts';
-	import { create, possible } from '#lib/passkeys.ts';
+	import { ApiError } from '#lib/api/client.ts';
+	import { say } from '#lib/message.svelte.ts';
+	import {
+		create,
+		forget,
+		isRefused,
+		possible,
+		rename,
+		UnusedPasskey,
+		type NewPasskey
+	} from '#lib/passkeys.ts';
 	import { text } from '#lib/text/account.ts';
+	import { text as common } from '#lib/text/common.ts';
 	import Button from '#lib/ui/Button.svelte';
 	import Field from '#lib/ui/Field.svelte';
 	import Problem from '#lib/ui/Problem.svelte';
@@ -20,9 +31,18 @@
 		nameHint?: string;
 		/** The account exists: its name is not asked. */
 		known?: boolean;
-		/** Makes the account, and goes on. */
-		enter: (name: string, way: NewWayIn) => Promise<unknown>;
+		/** Makes the account, and goes on. Before it leaves for good without one, it
+		 * calls `giveUp`, which returns what to say about the passkey, or nothing. */
+		enter: (name: string, way: NewWayIn, giveUp: () => string) => Promise<unknown>;
 		children?: Snippet;
+	}
+
+	interface Made {
+		passkey: NewPasskey;
+		handle: string;
+		name: string;
+		/** Sent, but nobody answered: the server may know it. */
+		unsure: boolean;
 	}
 
 	/** A name, then a passkey or a password: for the first account and for an
@@ -41,6 +61,8 @@
 
 	let password = $state('');
 	const work = new Work();
+	/** On this device already, but the account is not made. */
+	let made: Made | undefined;
 
 	const choosesPassword = $derived(page.state.step === 'password' && Boolean(name.trim()));
 
@@ -51,10 +73,44 @@
 			await goto(page.url.pathname, { state: { step: 'password' } });
 			return;
 		}
-		await finish(async () => {
-			const passkey = await create(name.trim(), await challenge());
-			await enter(name.trim(), { passkey });
-		});
+		await finish(() => withPasskey(name.trim()));
+	}
+
+	async function make(name: string): Promise<Made> {
+		const given = await challenge();
+		return { passkey: await create(name, given), handle: given.handle, name, unsure: false };
+	}
+
+	/** After a name that is taken, the same passkey goes with the next name. */
+	async function withPasskey(name: string) {
+		const isFirst = !made;
+		made ??= await make(name);
+		try {
+			await enter(name, { passkey: made.passkey }, giveUp);
+		} catch (error) {
+			if (!isRefused(error)) made.unsure = true;
+			if (!(error instanceof ApiError) || error.status !== 400) throw error;
+			giveUp();
+			if (isFirst) throw new UnusedPasskey();
+			// It became too old while they looked for a name.
+			return withPasskey(name);
+		}
+		if (made && made.name !== name) rename(made.handle, name);
+	}
+
+	async function withPassword(name: string) {
+		await enter(name, { password }, giveUp);
+		const left = giveUp();
+		if (left) say(left);
+	}
+
+	function giveUp() {
+		if (!made) return '';
+		const { passkey, unsure } = made;
+		made = undefined;
+		if (unsure) return '';
+		forget(passkey);
+		return common.keyStays;
 	}
 
 	async function finish(action: () => Promise<unknown>) {
@@ -104,7 +160,7 @@
 		<form
 			onsubmit={(event) => {
 				event.preventDefault();
-				finish(() => enter(name.trim(), { password }));
+				finish(() => withPassword(name.trim()));
 			}}
 		>
 			{#if possible || known}

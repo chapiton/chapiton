@@ -14,8 +14,10 @@
 
 	const invitation = $derived(data.invitation);
 	let name = $derived(data.invitation?.name ?? '');
+	/** About a passkey that was made for a link that did not work any more. */
+	let left = $state('');
 
-	async function enter(name: string, way: NewWayIn) {
+	async function enter(name: string, way: NewWayIn, giveUp: () => string) {
 		try {
 			const { user } = await acceptInvitation(data.code, name, way);
 			remember(user, 'passkey' in way ? { passkey: way.passkey.credential_id } : {});
@@ -23,8 +25,9 @@
 			await goto('/');
 		} catch (error) {
 			// It was used, or became too old, while this page was open.
-			if (error instanceof ApiError && error.status === 404) await refreshAll();
-			else throw error;
+			if (!(error instanceof ApiError && error.status === 404)) throw error;
+			left = giveUp();
+			await refreshAll();
 		}
 	}
 </script>
@@ -34,6 +37,7 @@
 
 {#if !invitation}
 	<Screen title={text.deadLink} intro={text.deadLinkIntro} logo>
+		{#if left}<p>{left}</p>{/if}
 		<Button kind="other" href="/sign-in">{text.haveAccount}</Button>
 	</Screen>
 {:else if invitation.account}

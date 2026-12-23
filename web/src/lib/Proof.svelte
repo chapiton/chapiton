@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import { beforeNavigate } from '$app/navigation';
-	import { myChallenge, prove, type User } from '#lib/api/account.ts';
+	import { myChallenge, passkeys, prove, type User } from '#lib/api/account.ts';
 	import { possible, use } from '#lib/passkeys.ts';
 	import { proof } from '#lib/proof.svelte.ts';
 	import { text } from '#lib/text/account.ts';
@@ -24,8 +24,21 @@
 	beforeNavigate(() => answer(false));
 	onDestroy(() => answer(false));
 
+	/** Whether one of theirs opens this address. */
+	async function hasPasskey() {
+		if (!possible) return false;
+		try {
+			return (await passkeys()).some(({ origin }) => origin === location.origin);
+		} catch {
+			// The button will say what is wrong.
+			return true;
+		}
+	}
+
 	async function byPasskey() {
-		await prove({ passkey: await use((await myChallenge()).challenge) });
+		const { challenge, exclude } = await myChallenge();
+		// Only their own: the device may have those of other people.
+		await prove({ passkey: await use(challenge, exclude) });
 		answer(true);
 	}
 
@@ -35,39 +48,41 @@
 	}
 </script>
 
-<Dialog title={text.proof} onclose={() => answer(false)}>
-	<p>{text.proofIntro}</p>
-	{#if possible}
-		<Button
-			icon="key"
-			kind={user.has_password ? 'other' : 'main'}
-			busy={work.busy}
-			onclick={() =>
-				work.run(byPasskey, {
-					passkey: ({ reason }) => reason === 'passkey' && text.proofRefused
+{#await hasPasskey() then hasOne}
+	<Dialog title={text.proof} onclose={() => answer(false)}>
+		<p>{hasOne || user.has_password ? text.proofIntro : text.noProof}</p>
+		{#if hasOne}
+			<Button
+				icon="key"
+				kind={user.has_password ? 'other' : 'main'}
+				busy={work.busy}
+				onclick={() =>
+					work.run(byPasskey, {
+						passkey: ({ reason }) => reason === 'passkey' && text.proofRefused
+					})}
+			>
+				{text.usePasskey}
+			</Button>
+		{/if}
+		<Problem text={work.wrong.passkey ?? work.problem} />
+		{#if user.has_password}
+			<form
+				onsubmit={work.submit(byPassword, {
+					password: ({ status }) => status === 401 && text.proofWrong
 				})}
-		>
-			{text.usePasskey}
-		</Button>
-	{/if}
-	<Problem text={work.wrong.passkey ?? work.problem} />
-	{#if user.has_password}
-		<form
-			onsubmit={work.submit(byPassword, {
-				password: ({ status }) => status === 401 && text.proofWrong
-			})}
-		>
-			<input hidden autocomplete="username" value={user.name} readonly />
-			<Field
-				label={text.password}
-				error={work.wrong.password}
-				bind:value={password}
-				type="password"
-				required
-				autocomplete="current-password"
-			/>
-			<Button type="submit" busy={work.busy}>{text.goOn}</Button>
-		</form>
-	{/if}
-	<Button kind="other" onclick={() => answer(false)}>{common.cancel}</Button>
-</Dialog>
+			>
+				<input hidden autocomplete="username" value={user.name} readonly />
+				<Field
+					label={text.password}
+					error={work.wrong.password}
+					bind:value={password}
+					type="password"
+					required
+					autocomplete="current-password"
+				/>
+				<Button type="submit" busy={work.busy}>{text.goOn}</Button>
+			</form>
+		{/if}
+		<Button kind="other" onclick={() => answer(false)}>{common.cancel}</Button>
+	</Dialog>
+{/await}

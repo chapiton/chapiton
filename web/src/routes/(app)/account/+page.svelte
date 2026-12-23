@@ -1,16 +1,9 @@
 <script lang="ts">
 	import { refreshAll } from '$app/navigation';
-	import {
-		addPasskey,
-		endSession,
-		myChallenge,
-		removePasskey,
-		type Passkey
-	} from '#lib/api/account.ts';
-	import { remember } from '#lib/known.ts';
+	import { endSession, removePasskey, type Passkey } from '#lib/api/account.ts';
 	import { leave } from '#lib/leave.ts';
 	import { say } from '#lib/message.svelte.ts';
-	import { create, possible } from '#lib/passkeys.ts';
+	import { addMine, possible } from '#lib/passkeys.ts';
 	import { text } from '#lib/text/account.ts';
 	import { text as common } from '#lib/text/common.ts';
 	import { day } from '#lib/text/language.ts';
@@ -36,9 +29,7 @@
 	}
 
 	async function add() {
-		const passkey = await create(data.user.name, await myChallenge());
-		await addPasskey(passkey);
-		remember(data.user, { passkey: passkey.credential_id });
+		await addMine(data.user);
 		await done(text.passkeyAdded);
 	}
 

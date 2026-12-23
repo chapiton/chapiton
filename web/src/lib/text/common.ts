@@ -1,4 +1,5 @@
 import { ApiError } from '#lib/api/client.ts';
+import { UnusedPasskey } from '#lib/passkeys.ts';
 import { inLanguage } from './language.ts';
 
 export const app = 'Chapiton';
@@ -39,6 +40,8 @@ export const text = inLanguage({
 			'Le disque du serveur est plein. Prévenez la personne qui s’occupe de Chapiton chez vous.',
 		broken: 'Cela n’a pas marché. Réessayez dans un instant.',
 		hasPasskey: 'Cet appareil a déjà une clé d’accès pour vous. Il n’y a rien à faire.',
+		keyStays:
+			'La clé d’accès que vous venez de créer n’ouvre rien. Si elle est restée dans les mots de passe de cet appareil, vous pouvez l’y supprimer.',
 
 		notFoundTitle: 'Cette page n’existe pas',
 		notFound: 'Le lien est peut-être ancien, ou mal recopié.',
@@ -81,6 +84,8 @@ export const text = inLanguage({
 		diskFull: 'The disk of the server is full. Tell the person who looks after Chapiton.',
 		broken: 'This did not work. Try again in a moment.',
 		hasPasskey: 'This device already has a passkey for you. There is nothing to do.',
+		keyStays:
+			'The passkey that you just made opens nothing. If it is still in the passwords of this device, you can remove it there.',
 
 		notFoundTitle: 'This page does not exist',
 		notFound: 'The link may be old, or badly copied.',
@@ -95,6 +100,7 @@ export const text = inLanguage({
 /** The sentence for an error that the caller did not expect. */
 export function failure(error: unknown): string {
 	if (error instanceof DOMException && error.name === 'InvalidStateError') return text.hasPasskey;
+	if (error instanceof UnusedPasskey) return `${text.broken} ${text.keyStays}`;
 	if (!(error instanceof ApiError)) {
 		console.error(error);
 		return text.broken;

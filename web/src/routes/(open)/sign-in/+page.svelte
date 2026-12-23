@@ -30,7 +30,7 @@
 	const withPasskey = (id?: string) =>
 		byPasskey.run(
 			async () => {
-				const passkey = await use((await challenge()).challenge, id);
+				const passkey = await use((await challenge()).challenge, id ? [id] : []);
 				const { user } = await signIn({ passkey });
 				remember(user, { passkey: passkey.credential_id });
 				await enter(to);

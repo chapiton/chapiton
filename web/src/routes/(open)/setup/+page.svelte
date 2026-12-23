@@ -22,7 +22,7 @@
 		await goto('/setup', { state: { step: 'account' } });
 	}
 
-	async function enter(name: string, way: NewWayIn) {
+	async function enter(name: string, way: NewWayIn, giveUp: () => string) {
 		try {
 			const { user } = await setUp(code, name, way);
 			remember(user, 'passkey' in way ? { passkey: way.passkey.credential_id } : {});
@@ -32,11 +32,13 @@
 			if (error.reason === 'wrong_code') {
 				// The server was started again since the first step.
 				checking.wrong = { code: text.wrongCode };
+				checking.problem = giveUp();
 				await goto('/setup', { replace: true });
 			} else if (error.status === 409) {
 				// Somebody else was faster.
-				say(text.alreadySetUp);
+				const left = giveUp();
 				await goto('/sign-in');
+				say(`${text.alreadySetUp} ${left}`);
 			} else throw error;
 		}
 	}

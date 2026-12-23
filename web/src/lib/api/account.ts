@@ -1,6 +1,7 @@
 import { isRedirect } from '@sveltejs/kit';
 import { device } from '#lib/device.ts';
 import type { Assertion, NewPasskey } from '#lib/passkeys.ts';
+import { proved } from '#lib/proof.svelte.ts';
 import { ApiError, ask, get, send } from './client.ts';
 
 type Fetch = typeof fetch;
@@ -19,6 +20,7 @@ interface SignedIn {
 /** What the system needs to make a passkey, or to use one. */
 export interface Challenge {
 	challenge: string;
+	/** The number of the account for the device. It says nothing about the person. */
 	handle: string;
 	/** The passkeys that this account already has. */
 	exclude?: string[];
@@ -52,6 +54,13 @@ export interface Session {
 	current: boolean;
 }
 
+/** Notes when the person last showed who they are. */
+async function proving<T>(answer: Promise<T>) {
+	const received = await answer;
+	proved();
+	return received;
+}
+
 // Without an account
 
 export const setup = (fetcher?: Fetch) => get<{ needed: boolean }>('/setup', { fetcher });
@@ -67,16 +76,16 @@ export const checkCode = (code: string) =>
 export const challenge = () => ask<Challenge>('/passkeys/challenge', {});
 
 export const setUp = (code: string, name: string, way: NewWayIn) =>
-	send<SignedIn>('POST', '/setup', { code, name, device, ...way });
+	proving(send<SignedIn>('POST', '/setup', { code, name, device, ...way }));
 
 export const signIn = (way: { name: string; password: string } | { passkey: Assertion }) =>
-	ask<SignedIn>('/session', { device, ...way });
+	proving(ask<SignedIn>('/session', { device, ...way }));
 
 export const lookAtInvitation = (code: string, fetcher?: Fetch) =>
 	ask<Invitation>('/invitation/look', { code }, { fetcher });
 
 export const acceptInvitation = (code: string, name: string, way: NewWayIn) =>
-	send<SignedIn>('POST', '/invitation', { code, name, device, ...way });
+	proving(send<SignedIn>('POST', '/invitation', { code, name, device, ...way }));
 
 // Signed in
 
@@ -106,7 +115,7 @@ export const addPasskey = (passkey: NewPasskey) => send<Passkey>('POST', '/me/pa
 export const removePasskey = (id: number) => send('DELETE', `/me/passkeys/${id}`);
 
 export const prove = (way: { password: string } | { passkey: Assertion }) =>
-	ask('/me/proof', way);
+	proving(ask('/me/proof', way));
 
 /** `current` is left out by somebody who has no password yet. */
 export const changePassword = (change: { current?: string; new: string }) =>

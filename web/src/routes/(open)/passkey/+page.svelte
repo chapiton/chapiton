@@ -1,10 +1,9 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { addPasskey, myChallenge } from '#lib/api/account.ts';
 	import { destination } from '#lib/back.ts';
 	import { remember } from '#lib/known.ts';
-	import { create } from '#lib/passkeys.ts';
+	import { addMine } from '#lib/passkeys.ts';
 	import { text } from '#lib/text/account.ts';
 	import Button from '#lib/ui/Button.svelte';
 	import Problem from '#lib/ui/Problem.svelte';
@@ -20,9 +19,7 @@
 	const goOn = () => goto(destination(page.url), { replace: true });
 
 	async function makeOne() {
-		const passkey = await create(data.user.name, await myChallenge());
-		await addPasskey(passkey);
-		remember(data.user, { passkey: passkey.credential_id });
+		await addMine(data.user);
 		await goOn();
 	}
 
