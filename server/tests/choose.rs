@@ -370,6 +370,27 @@ fn a_title_that_starts_with_a_letter_is_not_a_volume() {
     assert_ne!(verdict(&second, "Hugo Marchal - Cendre I FRENCH"), Good);
 }
 
+/// "The Lantern Series" has no article of its own, but the title has one.
+#[test]
+fn a_title_with_an_article_in_a_series_that_has_its_name() {
+    for (language, title, series) in [
+        ("en", "The Lantern", "The Lantern Series#1"),
+        ("en", "The Lantern", "Lantern Saga#1"),
+        ("fr", "La Tour bleue", "Le Cycle de la Tour bleue#1"),
+        ("fr", "Les Nuits", "Le Cycle des Nuits#1"),
+        ("fr", "Le Phare", "Le Cycle du Phare#1"),
+    ] {
+        let mut book = book(language, title, "Zoé Durand", series);
+        for wanted in [title.to_owned(), format!("{title} (Unabridged)")] {
+            book.metadata.title = wanted;
+            let release = at(language, &format!("Zoé Durand - {title} [MP3]"));
+            let ranked = judge(&book, release);
+            assert_eq!(ranked.verdict, Good, "{title}: {:?}", ranked.reasons);
+        }
+        assert_ne!(verdict(&book, &format!("Zoé Durand - {title} noire")), Good, "{title}");
+    }
+}
+
 /// "à", "et" and the like are only there between two names.
 #[test]
 fn a_title_that_goes_on_after_the_name_of_its_series() {

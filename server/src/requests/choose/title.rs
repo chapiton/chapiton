@@ -732,6 +732,13 @@ impl Text {
         runs
     }
 
+    pub fn with_article(&self, name: Range<usize>) -> Range<usize> {
+        let has_article = name.start > 0
+            && !self.breaks(name.start)
+            && ARTICLES.contains(&self.text(name.start - 1));
+        name.start - usize::from(has_article)..name.end
+    }
+
     /// "MP3-TEAM": the name of who made it comes last.
     fn read_team(&mut self) {
         let Some(last) = self.words.len().checked_sub(1).filter(|last| *last > 0) else { return };

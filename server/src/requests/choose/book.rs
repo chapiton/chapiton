@@ -176,7 +176,10 @@ impl Book {
         };
         let mut names: Vec<_> = segments.into_iter().filter(is_name).collect();
         if names.is_empty() {
-            names.extend(text.runs(|role| matches!(role, Role::Series(_))).into_iter().next());
+            // The series explains all of the title. "Lantern Saga" has no article,
+            // but "The Lantern" keeps its own.
+            let series = text.runs(|role| matches!(role, Role::Series(_))).into_iter().next();
+            names.extend(series.map(|name| text.with_article(name)));
         }
         for range in &mut names {
             // "Les Nuits tome 2" and "Tome 2 Les Nuits", but not "Le Livre 2".
