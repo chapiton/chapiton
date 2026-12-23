@@ -209,12 +209,17 @@ What must stay true:
   cover and `metadata.json` are always files of their own.
 - **Whoever shares the folder may change it at any time.** A file is opened without following a link, and must be the
   one that was found: same disk, same number on it, same size, same date, and a real path below the download.
-- **Everything is checked before anything is written.** A refusal has a code, and is about this release. An error of
-  the disk, a file that is not complete or a stop is an error, and is tried again.
+- **Everything is checked before anything is written.** An error of the disk, a file that is not complete or a stop is
+  an error, and is tried again.
+- **A doubt is not the fault of the release.** Files that are broken, that no browser plays or that name another book are
+  refused, and the next release may be better. When the files are whole and may be the book, a person decides. What a
+  person accepts goes in as it is, all the files in their order, unless one of them is broken.
 - **A title is compared in one pass.** What is known of the book is taken out of the text once, the longest first. If
-  the title was there and nothing remains, it is this book. With one unknown word it is a doubt, and it is refused:
+  the title was there and nothing remains, it is this book. Other words are accepted if the duration is right too,
+  because the name of the release was accepted before. A number, a volume or a part that nobody knows is always a doubt:
   another volume is often as long. A rule with a search through the combinations was too clever, and could take years.
-- A folder with several books gives the right one only if everything that is left out is another book.
+- A folder with several books gives the right one only if everything that is left out is another book. There the title
+  must be alone: "Fondation et Empire" is not "Fondation".
 - **One rename shows the book.** It is made ready in a hidden folder beside its place, whose name is always the same
   for the same book. The next run removes what a crash left there. If the crash came after the rename, the next run
   finds the same book with the same files in its place, and only reads it.

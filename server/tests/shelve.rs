@@ -289,7 +289,7 @@ async fn a_download_becomes_a_book() {
     // The tags do not say all of the title: only the catalogue is right.
     let refused = Wanted { metadata: book.clone(), duration_ms: 0 };
     let refused = home.try_shelve("Le.Phare-GROUP", &refused).await.unwrap();
-    assert_eq!(refused, Refused("other_title"));
+    assert_eq!(refused, Doubtful("doubtful_title"));
 
     let book = Metadata { title: "Le Phare".to_owned(), ..book };
     let book = Wanted { metadata: book, duration_ms: 3 * HOUR as i64 * 1000 };
@@ -423,9 +423,10 @@ async fn what_is_not_the_book_stays_out() {
     };
     for (expected, title) in [
         (Doubtful("doubtful_title"), "Le Phare 2"),
-        (Doubtful("doubtful_title"), "Le Phare et la Mer"),
         (Doubtful("doubtful_title"), "Le Phare (1/2)"),
+        (Doubtful("doubtful_title"), "Le Phare, Book Two"),
         (Doubtful("doubtful_title"), "Les Marées, tome 1"),
+        (Doubtful("doubtful_title"), "Phare"),
         (Refused("other_title"), "Les Marées, tome 2"),
         (Refused("other_title"), "La Pluie"),
     ] {
@@ -471,6 +472,49 @@ async fn what_is_not_the_book_stays_out() {
 
     is(Doubtful("unknown_book"), &[("a.wav", wav(3 * HOUR, &[]))], &unknown).await;
     assert_eq!(home.count("select count(*) from item").await, 0);
+}
+
+/// The name of the release was accepted before it was downloaded.
+#[tokio::test]
+async fn other_words_beside_the_title_do_not_matter_if_the_duration_is_right() {
+    let home = Home::new().await;
+    for (index, title) in [
+        "Le Phare [French]",
+        "Le Phare (Audio, Luc Martin)",
+        "Le Phare et la Mer",
+        "Tome 1 - Le Phare [French]",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let saga = Volume { name: format!("Saga {index}"), number: "1".to_owned() };
+        let book = |hours| {
+            let mut book = wanted("Le Phare", hours);
+            book.metadata.series = vec![saga.clone()];
+            book
+        };
+        let source = index.to_string();
+        for (file, tag) in [("1.wav", "TALB"), ("2.wav", "TALB")] {
+            home.download(&format!("{source}/{file}"), wav(HOUR, &[(tag, title)]));
+        }
+        home.download(&format!("{source}.wav"), wav(2 * HOUR, &[("TIT2", title)]));
+        let doubt = Doubtful("doubtful_title");
+        for source in [&source, &format!("{source}.wav")] {
+            for hours in [0, 1, 3] {
+                let answer = home.try_shelve(source, &book(hours)).await.unwrap();
+                assert_eq!(answer, doubt, "{title}, {hours}");
+            }
+            home.shelve(source, &book(2)).await;
+        }
+
+        // Beside a book that has only the title, it is another one.
+        home.download(&format!("{source} and more/a.wav"), wav(HOUR, &album(title)));
+        home.download(&format!("{source} and more/b.wav"), wav(HOUR, &album("Le Phare")));
+        home.download(&format!("{source} and more/c.wav"), wav(HOUR / 2, &album("Le Phare")));
+        home.download(&format!("{source} and more/d.wav"), wav(HOUR / 2, &album(title)));
+        let several = home.try_shelve(&format!("{source} and more"), &book(3)).await.unwrap();
+        assert_eq!(several, doubt, "{title}");
+    }
 }
 
 #[tokio::test]

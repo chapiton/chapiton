@@ -131,7 +131,7 @@ impl Judge<'_> {
         let is_only_one = right.iter().all(|other| other.is_subset(&largest));
         // What is left out may be the end of a longer edition, unless it is another book.
         let mut others = all.difference(&largest).map(|index| self.own_name(&sounds[*index]));
-        let are_apart = others.all(|says| matches!(says, Says::Doubt | Says::AnotherBook));
+        let are_apart = others.all(|says| !matches!(says, Says::ThisBook | Says::Nothing));
         if !largest.is_empty() && is_only_one && are_apart {
             return Ok(largest);
         }
@@ -161,7 +161,7 @@ impl Judge<'_> {
 
     /// Whether this file names the book, and nobody else as its author.
     fn may_be_in(&self, sound: &Sound) -> bool {
-        matches!(self.own_name(sound), Says::ThisBook | Says::Doubt)
+        !matches!(self.own_name(sound), Says::AnotherBook | Says::Nothing)
             && !self.known.are_others(&sound.authors)
     }
 
@@ -183,15 +183,23 @@ impl Judge<'_> {
         }
         let has_asin = group.iter().all(|sound| self.known.is_asin(&sound.asin));
         let says = if has_asin { Says::ThisBook } else { self.title(&group) };
+        let wrong_duration = self.wrong_duration(&group);
+        let is_unknown = self.wanted_ms == 0;
+        // The name of the whole download was accepted before, and its duration is right.
+        let is_trusted = group.len() == all.len() && !is_unknown && wrong_duration.is_none();
+        let says = match says {
+            Says::TitleAndMore if is_trusted => Says::ThisBook,
+            Says::TitleAndMore => Says::Doubt,
+            says => says,
+        };
         let has_other_author =
             !has_asin && group.iter().any(|sound| self.known.are_others(&sound.authors));
         let formats: HashSet<_> = group.iter().map(|sound| &sound.track.codec).collect();
-        let is_unknown = self.wanted_ms == 0;
         let problems = [
             (says == Says::AnotherBook).then_some(Refused("other_title")),
             has_other_author.then_some(Refused("other_author")),
             (says == Says::Doubt).then_some(Doubtful("doubtful_title")),
-            self.wrong_duration(&group),
+            wrong_duration,
             (are_separate(&group) || is_unknown && formats.len() > 1)
                 .then_some(Doubtful("several_books")),
         ];
@@ -235,8 +243,12 @@ impl Judge<'_> {
             albums.insert(title.to_owned());
         }
         let says: Vec<_> = albums.iter().map(|album| self.known.says(album)).collect();
-        let answers = [Says::AnotherBook, Says::Doubt, Says::ThisBook];
-        answers.into_iter().find(|answer| says.contains(answer)).unwrap_or(Says::Nothing)
+        let answers = [Says::AnotherBook, Says::Doubt, Says::TitleAndMore, Says::ThisBook];
+        match answers.into_iter().find(|answer| says.contains(answer)) {
+            // One title may be the end of the other one.
+            Some(Says::TitleAndMore) if albums.len() > 1 => Says::Doubt,
+            answer => answer.unwrap_or(Says::Nothing),
+        }
     }
 
     /// Whether their only file has the name of the book, or the folder that holds these files and
