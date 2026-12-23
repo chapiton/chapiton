@@ -1131,6 +1131,27 @@ async fn another_folder_in_the_place_of_the_library_changes_nothing() {
     assert_eq!(fs::read(home.library.join(IDENTITY)).unwrap(), ours);
 }
 
+/// Somebody accepted the folder under a disk where Chapiton cannot write, and the disk left again.
+#[tokio::test]
+async fn a_number_without_books_is_not_learned() {
+    let home = two_books().await;
+    fs::remove_file(home.library.join(IDENTITY)).unwrap();
+    home.write("delete from setting where key like 'folder.%'").await;
+    home.scan().await;
+    assert_eq!(home.state().await, (vec![], 0));
+    let away = home.library.with_extension("away");
+    fs::rename(&home.library, &away).unwrap();
+    add(&home.library.join(IDENTITY), "8\n");
+    home.scan().await;
+    assert_eq!(home.state().await, (vec![UNKNOWN.to_owned()], 0));
+    let answer = home.try_shelve("c.wav", &wanted("La Pluie", 3)).await;
+    assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}");
+    fs::remove_dir_all(&home.library).unwrap();
+    fs::rename(&away, &home.library).unwrap();
+    home.scan().await;
+    assert_eq!((home.state().await, home.count(NUMBERS).await), ((vec![], 0), 0));
+}
+
 #[tokio::test]
 async fn an_administrator_accepts_a_folder_as_it_is() {
     let home = two_books().await;

@@ -118,7 +118,8 @@ library, and that a small home machine does not notice.
   the right one if it has the number, even with nothing else in it. If not, its disk is away or is another one: no book
   is missing, and nothing is written (`scan/identity.rs`).
 - The file goes with the folder to a new disk. A number that the database does not know is learned, for a backup from
-  before it. A folder without a number, because Chapiton only reads it, has one sign: empty, its disk may be away.
+  before it. A folder without a number, because Chapiton only reads it, has one sign: empty, its disk may be away. A
+  number alone is as good as nothing there: it may be under the disk.
 - The scan then says `folder_empty` or `folder_unknown`. After a copy without the hidden files, or when somebody emptied
   the folder, an administrator accepts it as it is with `POST /libraries/{id}/accept`. The database takes the number of
   the folder, or a new one is written. A mistake loses nothing: the books are missing until the right disk is back and

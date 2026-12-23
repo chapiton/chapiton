@@ -53,8 +53,9 @@ pub fn look(root: &Path, known: &Known) -> io::Result<std::result::Result<Option
     let is_right = match known.number {
         Some(known) => number == Some(known),
         // A number that is not known yet is learned: an old backup of the database came back, or
-        // the folder left its library and returned.
-        None => number.is_some() || !known.has_books || walk::has_files(root)?,
+        // the folder left its library and returned. Alone where books were, it may be under a disk
+        // that left.
+        None => !known.has_books || walk::has_files(root)?,
     };
     Ok(match is_right {
         true => Ok(number),
@@ -171,8 +172,10 @@ mod tests {
             for (root, number) in [(&plain, None), (&cut, None), (&other, Some(8))] {
                 assert_eq!(look(root, None, has_books), Ok(number), "{}", root.display());
             }
-            assert_eq!(look(&other_empty, None, has_books), Ok(Some(8)));
         }
+        // Alone, it does not say that the books left.
+        assert_eq!(look(&other_empty, None, false), Ok(Some(8)));
+        assert_eq!(look(&other_empty, None, true), Err(Reason::FolderUnknown));
         // Chapiton never wrote there: an empty folder is the only sign.
         assert_eq!(look(&empty, None, false), Ok(None));
         assert_eq!(look(&empty, None, true), Err(Reason::FolderEmpty));
