@@ -214,6 +214,7 @@ What must stay true:
 - **One sign alone never refuses.** There are three: the name of the release, which was accepted before, its tags and
   its duration. `check.rs` has one table for the last two. The tags may say less than the title, "The Salt Road" for
   "The Salt Road: A Novel", or more. Tags that name another book are a doubt if the duration is right, and a refusal if not.
+  The same start with another end is a doubt too: "Tides: High Wind" is not "Tides: Low Water", and may be as long.
 - **A doubt is not the fault of the release.** The files are whole and may be the book, so a person decides, and nothing
   is deleted. What a person accepts goes in as it is, all the files in their order, unless one of them is broken. After
   a refusal, the next release may be better.

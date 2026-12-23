@@ -163,7 +163,9 @@ impl Known {
         } else if has_title && is_known {
             Says::ThisBook
         } else if has_title || has_start {
-            if is_counted { Says::Doubt } else { Says::LessOrMore }
+            // "Saga: The Sea" is not "Saga: The Wind", which starts the same.
+            let has_other_end = !has_title && left.iter().any(|word| self.is_foreign(word));
+            if is_counted || has_other_end { Says::Doubt } else { Says::LessOrMore }
         } else if has_words {
             Says::AnotherTitle
         } else if is_known && !has_series && !has_number {
@@ -171,6 +173,13 @@ impl Known {
         } else {
             Says::Doubt
         }
+    }
+
+    /// Whether this word is not in the title.
+    fn is_foreign(&self, word: &String) -> bool {
+        let is_in_title =
+            |(kind, phrase): &(Kind, Phrase)| *kind == Kind::Title && phrase.contains(word);
+        !is_one_of(&NOTES, word) && !self.phrases.iter().any(is_in_title)
     }
 
     /// Whether these people are none of those of the book. The narrator is often where the author
@@ -362,6 +371,15 @@ mod tests {
             assert_eq!(known.says("Le Phare 3"), Says::Doubt);
             assert_eq!(known.says("Les Marées, tome 2: Le Phare"), Says::AnotherTitle);
             assert_eq!(known.says("Phare"), Says::AnotherTitle);
+        }
+        // The start may only be the name of a saga, and its volumes are as long as each other.
+        let known = Known::new(&book("Les Marées : Le Phare", "Les Marées", "1"));
+        for (text, says) in [
+            ("Les Marées - Tome 1 - Le Phare", Says::LessOrMore),
+            ("Les Marées : La Pluie", Says::Doubt),
+            ("Les Marées : Le Phare et la Mer", Says::LessOrMore),
+        ] {
+            assert_eq!(known.says(text), says, "{text}");
         }
         for title in ["(Le Phare)", ": Le Phare", ":"] {
             let known = Known::new(&book(title, "", ""));
