@@ -827,6 +827,8 @@ async fn one_account_cannot_keep_the_others_out() {
 async fn the_last_way_in_stays() {
     let server = Server::start().await;
     let token = &server.listener;
+    // The key of somebody else opens nothing here.
+    new_key(&server, &server.admin, ED25519).await;
     new_key(&server, token, ED25519).await;
     let key = new_key(&server, token, ED25519).await;
     let ids: Vec<i64> = server
