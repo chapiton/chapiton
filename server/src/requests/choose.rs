@@ -134,8 +134,9 @@ pub(super) fn says(name: &str, book: &Book) -> Says {
         matches!(*reason, "other_title" | "title_cut" | "maybe_incomplete" | "abridged")
     };
     let is_only_less = reading.parts.is_empty() && opinion.reasons.iter().all(is_less);
-    // "Autobiography" is a title when nothing else is.
-    let is_nothing = is_only_less && !reading.senses.contains(&Sense::Genre);
+    // "Autobiography" and "Roman" are titles when nothing else is.
+    let is_genre = |sense: &Sense| matches!(sense, Sense::Genre | Sense::Label);
+    let is_nothing = is_only_less && !reading.senses.iter().any(is_genre);
     let is_another_volume = opinion.reasons.contains(&"other_volume");
     match (reading.title, opinion.verdict) {
         (_, Verdict::Good) => Says::ThisBook,
