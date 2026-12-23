@@ -812,7 +812,20 @@ async fn a_disk_that_leaves_does_not_make_its_books_move() {
     // The disk is away, and a copy of its book appears.
     home.add("Copie/1.mp3", PLAIN);
     set_date(&home.root.join("Copie/1.mp3"), date(&other.join("Le Phare/1.mp3")));
-    fs::rename(&other, home.dir.path().join("away")).unwrap();
+    let away = home.dir.path().join("away");
+    fs::rename(&other, &away).unwrap();
+    let outcome = home.scan().await;
+    assert_eq!(outcome["added"], 1, "{outcome}");
+    assert_eq!(home.id("Le Phare").await, id);
+
+    // The same with another disk in its place, once the folder has a number.
+    fs::rename(&away, &other).unwrap();
+    fs::write(other.join(".chapiton-library"), "7\n").unwrap();
+    home.scan().await;
+    fs::rename(&other, &away).unwrap();
+    fs::create_dir_all(other.join("Le Vent")).unwrap();
+    home.add("Autre copie/1.mp3", PLAIN);
+    set_date(&home.root.join("Autre copie/1.mp3"), date(&away.join("Le Phare/1.mp3")));
     let outcome = home.scan().await;
     assert_eq!(outcome["added"], 1, "{outcome}");
     assert_eq!(home.id("Le Phare").await, id);

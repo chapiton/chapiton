@@ -2,13 +2,14 @@
 //! changes it. The row of a book is updated, never replaced: what people
 //! listened to goes with it.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, path::PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use super::{
     book::{Content, Track},
     cover::Cover,
+    identity,
     walk::Book,
 };
 use crate::{Error, Result, app::now_ms, catalog::mime, metadata};
@@ -87,15 +88,19 @@ pub fn at_other_name(c: &Connection, folder: i64, book: &Book) -> Result<Option<
 }
 
 /// A book with its files, and the folder of its library if it still has one.
-pub type Candidate = (Known, Vec<Track>, Option<String>);
+pub type Candidate = (Known, Vec<Track>, Option<(PathBuf, identity::Known)>);
 
 pub fn candidate(c: &Connection, id: i64) -> Result<Option<Candidate>> {
-    let sql = "select item.id, fingerprint, missing_at is not null, library_folder.path
+    let sql = "select item.id, fingerprint, missing_at is not null, library_folder.id, library_folder.path
          from item left join library_folder on library_folder.id = folder_id where item.id = ?1";
-    let read = |row: &Row| Ok((Known::read(row)?, row.get(3)?));
+    let read = |row: &Row| Ok((Known::read(row)?, row.get(3)?, row.get(4)?));
     let found = c.prepare_cached(sql)?.query_row([id], read).optional()?;
-    let Some((known, folder)) = found else { return Ok(None) };
+    let Some((known, folder, path)) = found else { return Ok(None) };
     let tracks = tracks(c, &known)?;
+    let folder = match (folder, path) {
+        (Some(id), Some::<String>(path)) => Some((path.into(), identity::known(c, id)?)),
+        _ => None,
+    };
     Ok(Some((known, tracks, folder)))
 }
 

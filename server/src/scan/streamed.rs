@@ -40,7 +40,9 @@ pub fn wav(mut file: impl Read + Seek + Copy, stop: &Stop) -> Result<Option<Wav>
                 let Some([_, _, c1, c2, r1, r2, r3, r4, b1, b2, b3, b4]) = format else { break };
                 // In bytes for each second.
                 let speed = u64::from(u32::from_le_bytes([b1, b2, b3, b4]));
-                let Some(duration) = ((size - at) * 1000).checked_div(speed) else { break };
+                // It may be growing.
+                let length = size.saturating_sub(at);
+                let Some(duration) = length.saturating_mul(1000).checked_div(speed) else { break };
                 return Ok(Some(Wav {
                     duration_ms: duration.cast_signed(),
                     channels: i64::from(u16::from_le_bytes([c1, c2])),
@@ -187,7 +189,10 @@ fn sum(numbers: impl Iterator<Item = u64>) -> u64 {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use std::{fs::File, io::Write};
+    use std::{
+        fs::File,
+        io::{self, Write},
+    };
 
     use super::*;
 
@@ -207,7 +212,7 @@ mod tests {
             let sound = [&b"RIFF\0\0\0\0WAVELIST\x03\0\0\0abc\0"[..], format, b"data"].concat();
             open(&[&sound, &length.to_le_bytes()[..], &[0; 800]].concat())
         };
-        for length in UNKNOWN {
+        for length in [0, 0x7fff_f000, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff] {
             let wav = wav(&file(length), &Stop::default()).unwrap().unwrap();
             assert_eq!((wav.duration_ms, wav.channels, wav.sample_rate), (2000, 2, 100));
         }
@@ -216,6 +221,106 @@ mod tests {
         for broken in [&b""[..], b"RIFF\0\0\0\0WAVE", b"RIFF\0\0\0\0WAVEdata\0\0\0\0abc"] {
             assert!(wav(&open(broken), &Stop::default()).unwrap().is_none());
         }
+    }
+
+    /// Its end was asked before more was written.
+    #[derive(Clone, Copy)]
+    struct Growing<'a>(&'a File, u64);
+
+    impl Read for Growing<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buffer)
+        }
+    }
+
+    impl Seek for Growing<'_> {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            if let SeekFrom::End(_) = to { Ok(self.1) } else { self.0.seek(to) }
+        }
+    }
+
+    #[test]
+    fn a_wav_file_may_grow_while_it_is_read() {
+        // One channel, and 100 bytes for each second.
+        let format = b"fmt \x10\0\0\0\x01\0\x01\0\x64\0\0\0\x64\0\0\0\x01\0\x08\0";
+        let sound = [&b"RIFF\0\0\0\0WAVE"[..], format, b"data\0\0\0\0", &[0; 800]].concat();
+        for (size, duration_ms) in [(0, 0), (40, 0), (44, 0), (244, 2000), (844, 8000)] {
+            let wav = wav(Growing(&open(&sound), size), &Stop::default()).unwrap().unwrap();
+            assert_eq!(wav.duration_ms, duration_ms, "{size}");
+        }
+    }
+
+    fn part_of(name: &[u8], content: &[u8]) -> Vec<u8> {
+        [&(content.len() as u32 + 8).to_be_bytes()[..], name, content].concat()
+    }
+
+    /// One of the parts of the file, or of its tables, made again.
+    fn change(table: &[u8], name: &[u8], change: impl Fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
+        let again = |(other, content): (&[u8], &[u8])| {
+            if other == name { change(content) } else { part_of(other, content) }
+        };
+        parts(table).flat_map(again).collect()
+    }
+
+    #[test]
+    fn a_length_may_have_64_bits() {
+        let long = |name: &[u8], content: &[u8]| {
+            let length = content.len() as u64 + 16;
+            [b"\0\0\0\x01", name, &length.to_be_bytes(), content].concat()
+        };
+        for name in [&b"ftyp"[..], b"moov", b"mdat", b"moof"] {
+            let file = change(FRAGMENTS, name, |content| long(name, content));
+            assert!(file.len() > FRAGMENTS.len());
+            assert_eq!(mp4(&open(&file), &Stop::default()).unwrap(), Some(3128));
+        }
+    }
+
+    /// They would fill the memory. Nothing is written in most of this file.
+    #[test]
+    fn tables_that_are_too_large_are_not_read() {
+        let tables = part(FRAGMENTS, b"moov").unwrap();
+        let rest = FRAGMENTS.len() - 786;
+        for (empty, duration) in [(1024, Some(3128)), (MAX_TABLES, None)] {
+            let length = empty + tables.len() as u64;
+            let mut file = open(&(length as u32 + 8).to_be_bytes());
+            file.write_all(b"moov").unwrap();
+            file.write_all(&(empty as u32).to_be_bytes()).unwrap();
+            file.write_all(b"free").unwrap();
+            file.seek(SeekFrom::Start(8 + empty)).unwrap();
+            file.write_all(tables).unwrap();
+            file.write_all(&FRAGMENTS[FRAGMENTS.len() - rest..]).unwrap();
+            assert_eq!(mp4(&file, &Stop::default()).unwrap(), duration, "{empty}");
+        }
+    }
+
+    #[test]
+    fn the_track_of_the_sound_is_the_right_one() {
+        let sound = part(FRAGMENTS, b"moov").unwrap();
+        // The text of the chapters comes first, with another number.
+        let text = change(part(sound, b"trak").unwrap(), b"mdia", |media| {
+            let hdlr = change(media, b"hdlr", |head| {
+                part_of(b"hdlr", &[&head[..8], b"text", &head[12..]].concat())
+            });
+            part_of(b"mdia", &hdlr)
+        });
+        let text = change(&text, b"tkhd", |head| {
+            part_of(b"tkhd", &[&head[..12], &[0, 0, 0, 9], &head[16..]].concat())
+        });
+        let file = change(FRAGMENTS, b"moov", |tables| {
+            part_of(b"moov", &[part_of(b"trak", &text), tables.to_vec()].concat())
+        });
+        assert_eq!(mp4(&open(&file), &Stop::default()).unwrap(), Some(3128));
+    }
+
+    #[test]
+    fn dates_are_longer_in_the_second_version() {
+        let head = |version, dates: usize| {
+            [&[version, 0, 0, 0][..], &vec![1; dates], &[0, 0, 0, 7]].concat()
+        };
+        assert_eq!(after_dates(&head(0, 8)), Some(7));
+        assert_eq!(after_dates(&head(1, 16)), Some(7));
+        assert_eq!(after_dates(&head(1, 8)), None);
+        assert_eq!(after_dates(&[]), None);
     }
 
     #[test]
