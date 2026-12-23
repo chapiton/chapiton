@@ -336,9 +336,9 @@ async fn a_password_that_was_replaced_meanwhile_opens_nothing() {
         assert_eq!((replaced.unwrap(), status), (1, StatusCode::UNAUTHORIZED), "{uri}");
         let left = "select password, (select count(*) from session where user_id = 2) from user
                         where id = 2";
-        let read = |row: &rusqlite::Row| Ok((row.get(0)?, row.get(1)?));
+        let read = |row: &rusqlite::Row| <(String, i64)>::try_from(row);
         let left = server.app.db.read(move |c| Ok(c.query_row(left, [], read)?)).await;
-        assert_eq!(<(String, i64)>::from(left.unwrap()), ("replaced".to_owned(), 1), "{uri}");
+        assert_eq!(left.unwrap(), ("replaced".to_owned(), 1), "{uri}");
     }
 }
 
@@ -360,9 +360,9 @@ async fn an_administrator_who_lost_their_rights_meanwhile_changes_nothing() {
             let server = Server::start().await;
             let users = async || {
                 let sql = "select count(*), sum(role = 'admin' and disabled = 0) from user";
-                let read = |row: &rusqlite::Row| Ok((row.get(0)?, row.get(1)?));
+                let read = |row: &rusqlite::Row| <(i64, i64)>::try_from(row);
                 let read = server.app.db.read(move |c| Ok(c.query_row(sql, [], read)?));
-                <(i64, i64)>::from(read.await.unwrap())
+                read.await.unwrap()
             };
             let (app, form) = (server.app.clone(), form.to_string());
             // The server only reads this once it let the request in.
