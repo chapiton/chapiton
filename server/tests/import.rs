@@ -1316,7 +1316,12 @@ async fn an_import_needs_a_recent_proof() {
     assert_eq!(looked.0, StatusCode::OK, "{}", looked.1);
     run(&server, recent).await;
     signs[1].notify_one();
+    let mut form = form;
+    form["people"][0]["new"]["role"] = json!("admin");
     assert_eq!(start_import(&server, form).await.0, StatusCode::CREATED);
+    let role = "select role from user where name = 'Zoé'";
+    let role = server.app.db.read(|c| Ok(c.query_row(role, [], |row| row.get::<_, String>(0))?));
+    assert_eq!(role.await.unwrap(), "admin");
 }
 
 /// The import has already found which book is which.

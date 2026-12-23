@@ -57,11 +57,15 @@ fn is_square(number: Number) -> bool {
             power = multiply_add(power, number, ZERO);
         }
     }
-    // One of the three ways to write 1 below 2^256.
-    let one = |low, middle, high| power == [low, middle, middle, high];
-    one(1, 0, 0)
-        || one(u64::MAX - 17, u64::MAX, u64::MAX >> 1)
-        || one(u64::MAX - 36, u64::MAX, u64::MAX)
+    is_one(power)
+}
+
+/// There are three ways to write 1 below 2^256.
+fn is_one(number: Number) -> bool {
+    let [low, middle @ .., high] = number;
+    number == ONE
+        || (low, middle, high) == (u64::MAX - 17, [u64::MAX; 2], u64::MAX >> 1)
+        || (low, middle, high) == (u64::MAX - 36, [u64::MAX; 2], u64::MAX)
 }
 
 /// The key is `y`, and the last bit says which of two `x`. They exist if their
@@ -130,6 +134,22 @@ mod tests {
         for i in 0..19 {
             let number = [MINUS_ONE[0] + 1 + i, MINUS_ONE[1], MINUS_ONE[2], MINUS_ONE[3]];
             assert!(!is_good(bytes(number)), "{i}");
+        }
+    }
+
+    #[test]
+    fn one_is_known_however_it_is_written() {
+        // Each is 2^255 - 19 more than the one before.
+        let forms = [
+            ONE,
+            [u64::MAX - 17, u64::MAX, u64::MAX, u64::MAX >> 1],
+            [u64::MAX - 36, u64::MAX, u64::MAX, u64::MAX],
+        ];
+        for form in forms {
+            assert!(is_one(form), "{form:x?}");
+            assert!(!is_one([form[0] - 1, form[1], form[2], form[3]]), "{form:x?}");
+            // The same number, whatever comes out of it.
+            assert!(is_one(multiply_add(form, form, ZERO)), "{form:x?}");
         }
     }
 
