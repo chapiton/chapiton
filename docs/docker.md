@@ -15,7 +15,8 @@ The [README](../README.md#install) says how to start it with one file and one fo
 
 `user:` is the one who owns the books on your machine: the command `id` gives the two numbers. The server is never root,
 not even for a moment, so it cannot correct the rights of a folder by itself. If a folder refuses, the log names it, its
-owner, and what to change: `docker compose logs chapiton`.
+owner, and what to change: `docker compose logs chapiton`. Never use `chown -R` on a whole disk or on a folder that
+other programs use: it takes their files from them.
 
 If you change `user:` after the first start, `/data` still belongs to the one before. Give it to the new one, here 1001:
 
@@ -26,7 +27,7 @@ docker compose up -d
 
 | In the container | |
 |---|---|
-| `/data` | The database, its backups, the covers. A Docker volume is right for it. So is a folder of a local disk, not a network share: SQLite needs locks that shares often do not have |
+| `/data` | The database, its backups, the covers. A Docker volume is right for it. So is a folder of a local disk that nothing else uses, not a network share: SQLite needs locks that shares often do not have |
 | `/books` | Your books. A network share is fine. Chapiton never changes a book, so it can be read-only |
 
 On a network share the system does not say when a book arrives. It then comes with the next scan, which is every few
@@ -86,11 +87,12 @@ volumes:
   prowlarr:
 ```
 
-1. Create the two folders and give them to the user of the three programs:
+1. Create the two folders and give them to the user of the three programs. If one is there already and holds the files
+   of other programs, use another name, here and in the file:
 
    ```bash
    sudo mkdir -p /srv/media/audiobooks /srv/media/torrents
-   sudo chown -R 1000:1000 /srv/media
+   sudo chown 1000:1000 /srv/media/audiobooks /srv/media/torrents
    ```
 
 2. `docker compose up -d`. The first password of qBittorrent is in `docker compose logs qbittorrent`: choose yours in
@@ -122,8 +124,9 @@ and the positions stay.
   docker compose up -d
   ```
 
-  On a new server, bring the copy there after the `stop`, with `docker compose cp COPY.db chapiton:/data/COPY.db`, then
-  `restore COPY.db`. The file has to belong to the user of the server.
+  On a new server, bring the copy there after the `stop`, with
+  `docker compose cp --archive COPY.db chapiton:/data/COPY.db`, then `restore COPY.db`. `--archive` gives the file to
+  the user of the server.
 - **Remove**: `docker compose down` keeps everything. **`docker compose down -v` deletes the accounts, the positions and
   the backups**, without a question. It never touches the books.
 
@@ -144,9 +147,9 @@ close it. On a rented server, or with an IPv6 address that everybody can reach, 
 With 10,000 books, the server itself holds 2 MiB at rest, and 5 after 16 people read the library at the same time. Its
 program and its database add 7, which Linux keeps in memory because nobody else needs the room.
 
-`docker stats` also counts what Linux keeps of the disk: it says 4 MiB if the same files were read before, and 50 after
-a first scan or a start of the computer. This is not a leak. Linux takes it back when somebody needs it: with a limit of
-64 MiB, the same scan runs and nothing is refused.
+`docker stats` also counts what Linux keeps of the disk: it says 4 MiB if the same files were read before, and up to
+50 after a first scan or a start of the computer. This is not a leak. Linux takes it back when somebody needs it: with a
+limit of 64 MiB, the same scan runs and nothing is refused.
 
 A large cover may take 24 MiB for a moment, so do not set `mem_limit` below 64 MB.
 
