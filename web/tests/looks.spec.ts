@@ -68,8 +68,13 @@ async function openInvitation(setting: Setting, whom: { name: string } | { user:
 	await page.goto(`/invitation#${code}`);
 }
 
+/** Zoé also listens on her phone. Without the cookie of the page: coming in with it
+ * would end the session that is there. */
 async function openAccount(setting: Setting) {
 	await setUpWithJeanne(setting);
+	const body = JSON.stringify({ name: 'Zoé', password, device: 'iPhone' });
+	const headers = { 'content-type': 'application/json' };
+	await fetch(`${setting.chapiton.origin}/api/v1/session`, { method: 'POST', headers, body });
 	await setting.page.goto('/account');
 }
 
