@@ -180,6 +180,21 @@ What must stay true:
   other call reads.
 - The tests never call the real programs: `app.outside.fix` says where theirs are.
 
+## The choice of a release
+
+`requests::choose::rank` only computes: no network, no database. What it answers is `Good`, `Doubtful` or `Wrong`, and
+only `Good` is taken without a person.
+
+- **Each word of a title needs a reason to be there.** The book explains some of them (title, series, author, reader),
+  the dictionary of `choose/words.rs` explains how releases are made, and one word that is left makes a doubt. Beside
+  the title, without a mark between them, it makes another title. So there is no list of what tells two books apart:
+  nobody could finish it. A new word in the dictionary must be one that no title depends on.
+- A number is a volume, a part, or a doubt. The catalogue writes it in the title, in the subtitle or in the series:
+  `Book` finds it in all three.
+- What does not name its language is in English, unless its title shows another one. The name of the site counts, and
+  so do its other releases.
+- A size is only judged against the duration of the catalogue, never by itself.
+
 ## Moving in from Audiobookshelf
 
 - `import/` reads a running server, with GET only. There is no API compatible with its apps.
