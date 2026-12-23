@@ -200,9 +200,10 @@ pub fn protect(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Replaces everything in one transaction: all or nothing. `source` has the
-/// same version. Those who read see the old content until the end, then the new
-/// one: SQLite prepares their statements again by itself.
+/// Replaces everything in one transaction: all or nothing, but an error does not
+/// tell which. See `backup::copy::half_done`. `source` has the same version. Those
+/// who read see the old content until the end, then the new one: SQLite prepares
+/// their statements again by itself.
 pub fn replace_content(connection: &mut Connection, source: &Path) -> Result<()> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let source = Connection::open_with_flags(source, flags)?;
@@ -212,7 +213,7 @@ pub fn replace_content(connection: &mut Connection, source: &Path) -> Result<()>
         return Err(Error::Conflict("another program uses the database"));
     }
     // The log now holds a whole copy of the database, or a part of it if the disk
-    // is full: give the place back. This changes nothing to what is done.
+    // is full: give the place back. If this fails, a later one does it.
     let _ = connection.query_row("pragma wal_checkpoint(truncate)", [], |_| Ok(()));
     step?;
     Ok(())

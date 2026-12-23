@@ -151,11 +151,11 @@ fn restore(file: Option<OsString>) -> Outcome {
     let file = file.ok_or("usage: chapiton restore FILE")?;
     let data_dir = Config::from_env()?.data_dir;
     let _lock = lock(&data_dir)?;
-    let before = backup::restore_file(&data_dir.join(DATABASE), Path::new(&file))
+    let places = backup::restore_file(&data_dir.join(DATABASE), Path::new(&file))
         .map_err(|error| format!("{}: {error}", file.display()))?;
     println!("Restored. Every device has to sign in again.");
-    if let Some(before) = before {
-        println!("What was there before is in {}", before.display());
+    for place in places {
+        println!("What was there before is in {}", place.display());
     }
     Ok(())
 }

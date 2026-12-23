@@ -1018,20 +1018,26 @@ async fn a_restore_that_breaks_half_way_changes_nothing() {
 }
 
 #[tokio::test]
-async fn a_full_disk_is_said_and_no_try_leaves_a_copy() {
+async fn a_full_disk_is_said_and_each_try_keeps_a_copy() {
     let server = library().await;
     let name = back_up(&server).await;
     let sql = "update item_detail set description = hex(randomblob(1000000))";
     fs::write(folder(&server).join(BROUGHT), forged(&server, &name, sql)).unwrap();
-    let (before, kept) = (content_of(&server).await, files(&server));
+    let before = content_of(&server).await;
     // SQLite gives the same error as for a disk without any place left.
     change(&server, "pragma max_page_count = 300").await;
     for _ in 0..2 {
+        let known = files(&server);
         let (status, answer) = restore(&server, BROUGHT).await;
-        let expected = (StatusCode::INSUFFICIENT_STORAGE, json!({ "error": "the disk is full" }));
+        let copy = files(&server).into_iter().find(|name| !known.contains(name)).unwrap();
+        let text = format!(
+            "the disk is full. The database may hold the old content or the new one. \
+             The old one is in the backup {copy}"
+        );
+        let expected = (StatusCode::INSUFFICIENT_STORAGE, json!({ "error": text }));
         assert_eq!((status, answer), expected);
-        assert_eq!(files(&server), kept);
-        // Nor does the log of what was tried.
+        assert_eq!(content(&open(&folder(&server).join(copy))), before);
+        // The log of what was tried gives its place back.
         let log = fs::metadata(server.dir.path().join("test.db-wal")).unwrap().len();
         assert_eq!(log, 0);
     }
@@ -1087,28 +1093,29 @@ async fn the_command_line_restores_a_server_that_lost_its_database() {
         assert_eq!(content(&live), expected);
         let sessions = "select count(*) from session";
         assert_eq!(live.query_row(sessions, [], |row| row.get::<_, i64>(0)).unwrap(), 0);
-        text.lines().nth(1).map(|line| line.rsplit(" is in ").next().unwrap().to_owned())
+        let places = text.lines().skip(1).map(|line| line.rsplit(" is in ").next().unwrap());
+        places.map(str::to_owned).collect::<Vec<_>>()
     };
     // A new machine, then one where only the log of the lost database remains.
-    assert_eq!(restored(&command(&data, &good)), None);
+    assert!(restored(&command(&data, &good)).is_empty());
     fs::remove_file(&database).unwrap();
     fs::copy(&good, data.join("chapiton.db-wal")).unwrap();
-    assert_eq!(restored(&command(&data, &good)), None);
+    assert!(restored(&command(&data, &good)).is_empty());
 
     // With a database that works, which is kept.
     let live = Db::connect(&database).unwrap();
     live.execute("delete from bookmark", []).unwrap();
     let before = content(&live);
     drop(live);
-    let kept = restored(&command(&data, &good)).unwrap();
-    assert_eq!(content(&open(Path::new(&kept))), before);
+    let kept = restored(&command(&data, &good));
+    assert_eq!(kept.len(), 1);
+    assert_eq!(content(&open(Path::new(&kept[0]))), before);
 
     // With one that is damaged, in a table or in the first bytes. SQLite has a
-    // different error for each, and reads the first one but never writes in it.
+    // different error for each, and reads the first one but never writes in it: a
+    // copy of that one is kept too.
     let bad = server.dir.path().join("bad.db");
-    let copies = || fs::read_dir(data.join("backups")).unwrap().count();
-    let count = copies();
-    for place in [Some(18), Some(47), None] {
+    for (place, count) in [(Some(18), 2), (Some(47), 1), (None, 1)] {
         match place {
             None => damage(&database, "bookmark"),
             Some(place) => {
@@ -1120,11 +1127,12 @@ async fn the_command_line_restores_a_server_that_lost_its_database() {
         let nonsense = fs::read(&database).unwrap();
         fs::write(&bad, &nonsense).unwrap();
         fs::set_permissions(&database, fs::Permissions::from_mode(0o644)).unwrap();
-        let kept = restored(&command(&data, &good)).unwrap();
-        assert!(kept.contains("chapiton.db.damaged-"), "{kept}");
-        assert_eq!(fs::read(&kept).unwrap(), nonsense);
-        assert_eq!(mode(Path::new(&kept)), 0o600);
-        assert_eq!(copies(), count, "{place:?}");
+        let kept = restored(&command(&data, &good));
+        assert_eq!(kept.len(), count, "{kept:?}");
+        let damaged = kept.last().unwrap();
+        assert!(damaged.contains("chapiton.db.damaged-"), "{damaged}");
+        assert_eq!(fs::read(damaged).unwrap(), nonsense);
+        assert_eq!(mode(Path::new(damaged)), 0o600);
     }
 
     // Refused, and nothing moves.
@@ -1144,7 +1152,7 @@ async fn the_command_line_restores_a_server_that_lost_its_database() {
 }
 
 #[tokio::test]
-async fn a_restore_by_the_command_line_that_fails_leaves_nothing() {
+async fn a_restore_by_the_command_line_that_fails_keeps_a_copy() {
     let server = library().await;
     change(&server, "update item_detail set description = hex(randomblob(1000000))").await;
     let good = folder(&server).join(back_up(&server).await);
@@ -1168,11 +1176,14 @@ async fn a_restore_by_the_command_line_that_fails_leaves_nothing() {
     // No file can be larger than the backup: there is room for the copy of the
     // database, but not for the log of the change.
     let blocks = fs::metadata(&good).unwrap().len() / block + 8;
-    for _ in 0..2 {
+    for tries in 1..=2 {
         let output = limited(blocks, "exec \"$0\" restore \"$1\"");
-        assert!(!output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        let copy = text.trim().rsplit(" is in the backup ").next().unwrap();
+        assert_eq!(content(&open(Path::new(copy))), before);
         assert_eq!(content(&open(&database)), before);
-        assert_eq!(fs::read_dir(data.join("backups")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(data.join("backups")).unwrap().count(), tries);
         assert_eq!(fs::metadata(data.join("chapiton.db-wal")).map_or(0, |log| log.len()), 0);
     }
 }

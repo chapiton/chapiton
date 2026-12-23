@@ -40,6 +40,10 @@ pub enum Error {
     /// Said in every case: only a person can do something about it.
     #[error("the disk is full")]
     DiskFull,
+    /// A restore failed after it began. The text says what is where: the client
+    /// reads it.
+    #[error("{0}. {1}")]
+    HalfDone(Box<Error>, String),
     #[error("database: {0}")]
     Database(rusqlite::Error),
     #[error("the database was written by a newer version ({found}, this one knows {known})")]
@@ -90,7 +94,11 @@ impl From<reqwest::Error> for Error {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let status = match self {
+        let (cause, places) = match &self {
+            Self::HalfDone(cause, places) => (&**cause, Some(places)),
+            cause => (cause, None),
+        };
+        let status = match cause {
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized | Self::WrongPassword => StatusCode::UNAUTHORIZED,
@@ -105,12 +113,15 @@ impl IntoResponse for Error {
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         // The cause of a server error goes to the log, never to the client.
-        let message = if status == StatusCode::INTERNAL_SERVER_ERROR {
+        let mut message = if status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(error = %self, "request failed");
             "internal error".to_owned()
         } else {
-            self.to_string()
+            cause.to_string()
         };
+        if let Some(places) = places {
+            message = format!("{message}. {places}");
+        }
         let mut body = json!({ "error": message });
         if let Self::Outside(service, problem) = self {
             body["service"] = json!(service);

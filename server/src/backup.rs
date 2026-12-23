@@ -470,11 +470,12 @@ async fn put_back(app: &App, path: PathBuf) -> Result<Restored> {
         return Err(Error::Conflict("a job does not stop: try again, or restart the server"));
     }
     let saved = save(app, None, Stop::default()).await?;
-    if let Err(error) = app.db.replace(ready.path().to_owned()).await {
-        // The database is as it was, and each try would add a copy of it.
-        let _ = tokio::fs::remove_file(folder.join(&saved.name)).await;
-        return Err(error);
-    }
+    app.db.replace(ready.path().to_owned()).await.map_err(|cause| {
+        let error = copy::half_done(cause, &saved.name);
+        // Whoever asked for it may have left.
+        tracing::error!(%error, "the restore failed");
+        error
+    })?;
     tracing::info!(saved_as = saved.name, "the database was restored: everybody signs in again");
     Ok(Restored { saved_as: saved.name, signed_out: true })
 }

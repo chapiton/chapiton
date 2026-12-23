@@ -105,9 +105,11 @@ library, and that a small home machine does not notice.
   left, and the jobs go back to the queue. So **only a request or a job may write in the database**: a task that a
   module starts by itself could write what it learnt from the old content in the new one. Adding a job from there is
   fine.
-- A restore that fails, for example on a full disk, changes nothing and adds no copy. One case differs: `chapiton
-  restore` moves a damaged database aside, and an error after that says where it is. `Error::DiskFull` says that the
-  disk is full in plain words everywhere, with the status 507.
+- Once a restore has begun to replace the content, **nothing deletes the copy of what was there before**, whatever the
+  error. SQLite can fail with the whole change already in its log, for example on a full disk, and apply it when the
+  database is opened again. So the error names the copy, and does not say which content there is.
+- `chapiton restore` moves a damaged database aside. An error after that says what has moved, and where.
+- `Error::DiskFull` says that the disk is full in plain words everywhere, with the status 507.
 
 ## Other programs
 

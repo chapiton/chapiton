@@ -2,6 +2,7 @@
 
 use std::{
     ffi::OsString,
+    fmt::Display,
     fs::{self, DirBuilder, File, Permissions},
     io::{self, Read},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
@@ -318,70 +319,82 @@ pub fn prepare(backup: &Path, folder: &Path) -> Result<Part> {
 }
 
 /// Restores a file while the server is stopped, even if there is no database
-/// any more. Returns where the content from before is, if there was some.
-///
-/// If it fails, the content from before is still in place, or the error says
-/// where it is.
-pub fn restore_file(database: &Path, file: &Path) -> Result<Option<PathBuf>> {
+/// any more. Returns where the content from before is, if there was some: a copy,
+/// the damaged database, or both. An error says what has changed, if anything has.
+pub fn restore_file(database: &Path, file: &Path) -> Result<Vec<PathBuf>> {
     let data_dir = database.parent().filter(|path| !path.as_os_str().is_empty());
     let data_dir = data_dir.unwrap_or(Path::new("."));
     let backups = super::folder(data_dir);
     let ready = prepare(file, &backups)?;
-    if database.exists() {
-        match save_and_replace(database, &backups, ready.path()) {
-            Err(error) if is_broken(&error) || is_unusable(&error) => {}
-            other => return other.map(Some),
-        }
+    let put = || Ok(put_in_place(database, data_dir, ready.path())?.into_iter().collect());
+    if !database.exists() {
+        return put();
     }
+    let copy = match save(database, &backups, false, &Stop::default()) {
+        Err(error) if is_broken(&error) || is_unusable(&error) => return put(),
+        copy => backups.join(copy?.to_string()),
+    };
+    let moved = match replace(database, ready.path()) {
+        Err(error) if is_broken(&error) || is_unusable(&error) => put(),
+        replaced => replaced.map(|()| Vec::new()),
+    };
+    let moved = moved.map_err(|cause| half_done(cause, copy.display()))?;
+    Ok([vec![copy], moved].concat())
+}
+
+fn replace(database: &Path, ready: &Path) -> Result<()> {
+    db::protect(database)?;
+    let mut live = Connection::open(database)?;
+    // As in the server. By default the log is synced once the whole change is in
+    // it: if that fails there is an error, and a change that comes back later.
+    live.pragma_update(None, "synchronous", "normal")?;
+    db::replace_content(&mut live, ready)
+}
+
+/// Once the replacement has begun, nothing deletes the copy of the content from
+/// before. SQLite may give an error although the whole change is in its log, and
+/// then whoever opens the database next applies it.
+pub fn half_done(cause: Error, copy: impl Display) -> Error {
+    let text = "The database may hold the old content or the new one. The old one is in the backup";
+    Error::HalfDone(Box::new(cause), format!("{text} {copy}"))
+}
+
+/// Puts the file where there is no database, or in place of a damaged one. That
+/// one moves with its logs: they belong together, and would damage the next one.
+/// There may be only a log. Returns where the damaged one is.
+fn put_in_place(database: &Path, data_dir: &Path, ready: &Path) -> Result<Option<PathBuf>> {
     // Written beside the database, because the backups may be on another disk.
     let new = Part::new(data_dir)?;
-    fs::copy(ready.path(), new.path())?;
+    fs::copy(ready, new.path())?;
     // The disk may be full, and says so now: nothing has moved yet.
     File::open(new.path())?.sync_all()?;
-    let before = name_aside(database);
-    let moved = set_aside(database, &before).and_then(|()| new.keep(database));
-    match (moved, before.exists()) {
-        (Ok(()), exists) => Ok(exists.then_some(before)),
-        (Err(error), false) => Err(error),
-        (Err(error), true) => {
-            let place = before.display();
-            let text = format!("there is no database now, the one from before is {place}: {error}");
-            Err(io::Error::other(text).into())
-        }
-    }
-}
-
-fn save_and_replace(database: &Path, backups: &Path, ready: &Path) -> Result<PathBuf> {
-    let saved = save(database, backups, false, &Stop::default())?;
-    let saved = backups.join(saved.to_string());
-    let replaced = db::protect(database).and_then(|()| {
-        let mut live = Connection::open(database)?;
-        // By default the log is synced once the whole change is in it. If that
-        // fails there is an error, but whoever opens the database next finds the
-        // change there and applies it, and the copy below would be gone.
-        live.pragma_update(None, "synchronous", "normal")?;
-        db::replace_content(&mut live, ready)
-    });
-    if replaced.is_err() {
-        // The database is as it was, and each try would add a copy of it.
-        let _ = fs::remove_file(&saved);
-    }
-    replaced.map(|()| saved)
-}
-
-fn name_aside(database: &Path) -> PathBuf {
-    let mut target = OsString::from(database);
-    target.push(format!(".damaged-{}", crate::app::now_ms()));
-    target.into()
-}
-
-/// Moves a damaged database, with its logs: they belong together, and would
-/// damage the next one. There may be only a log.
-fn set_aside(database: &Path, target: &Path) -> Result<()> {
-    for (from, to) in db::with_logs(database).iter().zip(db::with_logs(target)) {
-        if from.exists() {
+    let mut aside = OsString::from(database);
+    aside.push(format!(".damaged-{}", crate::app::now_ms()));
+    let aside = PathBuf::from(aside);
+    let mut files = Vec::from_iter(db::with_logs(database).into_iter().zip(db::with_logs(&aside)));
+    files.retain(|(from, _)| from.exists());
+    let put = || {
+        for (from, to) in &files {
             fs::rename(from, to)?;
         }
+        if aside.exists() {
+            db::protect(&aside)?;
+        }
+        new.keep(database)
+    };
+    put().map_err(|cause| what_moved(cause, database, &files))?;
+    Ok(aside.exists().then_some(aside))
+}
+
+fn what_moved(cause: Error, database: &Path, files: &[(PathBuf, PathBuf)]) -> Error {
+    if files.is_empty() {
+        return cause;
     }
-    if target.exists() { db::protect(target) } else { Ok(()) }
+    let places = files.iter().map(|(from, to)| match to.exists() {
+        true => format!("{} is now {}", from.display(), to.display()),
+        false => format!("{} did not move", from.display()),
+    });
+    let start = if database.exists() { "" } else { "There is no database now: " };
+    let places = places.collect::<Vec<_>>().join(", ");
+    Error::HalfDone(Box::new(cause), format!("{start}{places}"))
 }

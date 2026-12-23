@@ -1,18 +1,25 @@
-//! A restore by the command line on a disk that breaks. SQLite is given files
-//! whose sync fails: nothing else shows what it has already written by then.
+//! A restore by the command line on a disk that breaks or is full. SQLite is given
+//! files that fail when asked: nothing else shows what it has written by then.
 #![allow(clippy::unwrap_used, unsafe_code)]
 
-use std::{cell::Cell, ffi::c_int, fs, path::Path, ptr};
+use std::{
+    cell::Cell,
+    ffi::{c_int, c_void},
+    fs,
+    path::Path,
+    ptr,
+};
 
-use chapiton::{backup::restore_file, db::Db};
+use chapiton::{Error, backup::restore_file, db::Db};
 use rusqlite::{Connection, ffi};
 
 thread_local! {
     static SYNCS: Cell<usize> = const { Cell::new(0) };
     static BROKEN: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    static FULL: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The usual functions of a file, but for one.
+/// The usual functions of a file, but for two.
 #[repr(C)]
 struct Methods {
     ours: ffi::sqlite3_io_methods,
@@ -32,6 +39,26 @@ unsafe extern "C" fn sync(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
     }
 }
 
+/// The index of the log grows after the end of the change is in the log. On a
+/// full disk it cannot, and no sync works from there on.
+unsafe extern "C" fn map(
+    file: *mut ffi::sqlite3_file,
+    region: c_int,
+    size: c_int,
+    grow: c_int,
+    found: *mut *mut c_void,
+) -> c_int {
+    if FULL.get() && region > 0 && grow != 0 {
+        BROKEN.set((0, usize::MAX));
+        return ffi::SQLITE_IOERR_SHMSIZE;
+    }
+    // SAFETY: as in `sync`.
+    unsafe {
+        let usual = (*(*file).pMethods.cast::<Methods>()).usual;
+        (*usual).xShmMap.unwrap()(file, region, size, grow, found)
+    }
+}
+
 unsafe extern "C" fn open(
     disk: *mut ffi::sqlite3_vfs,
     name: ffi::sqlite3_filename,
@@ -46,7 +73,7 @@ unsafe extern "C" fn open(
         let code = (*usual).xOpen.unwrap()(disk, name, file, flags, found);
         if code == ffi::SQLITE_OK {
             let usual = (*file).pMethods;
-            let ours = ffi::sqlite3_io_methods { xSync: Some(sync), ..*usual };
+            let ours = ffi::sqlite3_io_methods { xSync: Some(sync), xShmMap: Some(map), ..*usual };
             (*file).pMethods = ptr::from_ref(Box::leak(Box::new(Methods { ours, usual }))).cast();
         }
         code
@@ -80,46 +107,64 @@ fn with_library(database: &Path, name: &str) -> Connection {
     database
 }
 
-/// Whichever sync fails, an error means that the content from before is still
-/// in place, and a success that there is a copy of it.
+/// Restores `good.db` over `killed.db`, whose server was killed: its last changes
+/// are in the log. Returns whether there was an error, and whether the new
+/// content came all the same.
+fn restore(dir: &Path, broken: (usize, usize), full: bool) -> (bool, bool) {
+    let data = dir.join("data");
+    let database = data.join("chapiton.db");
+    fs::create_dir(&data).unwrap();
+    fs::copy(dir.join("killed.db"), &database).unwrap();
+    fs::copy(dir.join("killed.db-wal"), data.join("chapiton.db-wal")).unwrap();
+    SYNCS.set(0);
+    BROKEN.set(broken);
+    FULL.set(full);
+    let outcome = restore_file(&database, &dir.join("good.db"));
+    BROKEN.set((0, 0));
+    FULL.set(false);
+
+    let copies = fs::read_dir(data.join("backups")).unwrap();
+    let copies = copies.map(|copy| copy.unwrap().path()).collect::<Vec<_>>();
+    let found = library(&database);
+    match &outcome {
+        Ok(places) => assert_eq!((places, found.as_str()), (&copies, "good ok")),
+        Err(Error::HalfDone(_, places)) => {
+            assert!(places.ends_with(copies[0].to_str().unwrap()), "{places}");
+            assert!(["killed ok", "good ok"].contains(&found.as_str()), "{found}");
+        }
+        // Before the database is touched.
+        Err(_) => assert_eq!((copies.len(), found.as_str()), (0, "killed ok")),
+    }
+    for copy in copies {
+        assert_eq!(library(&copy), "killed ok", "{broken:?} {full}");
+    }
+    fs::remove_dir_all(&data).unwrap();
+    (outcome.is_err(), found == "good ok")
+}
+
 #[test]
-fn a_restore_on_a_disk_that_breaks_loses_nothing() {
+fn a_restore_on_a_disk_that_breaks_keeps_what_was_there() {
     use_a_disk_that_breaks();
     let dir = tempfile::TempDir::new().unwrap();
-    let good = dir.path().join("good.db");
-    with_library(&good, "good ").close().unwrap();
-    // The server that used it was killed: its last changes are in the log.
-    let killed = dir.path().join("killed.db");
-    let _running = with_library(&killed, "killed ");
-    let data = dir.path().join("data");
-    let (database, log) = (data.join("chapiton.db"), data.join("chapiton.db-wal"));
-    let mut errors = 0;
-    // One sync fails, two, or all of them from there on.
+    let good = with_library(&dir.path().join("good.db"), "good ");
+    let _killed = with_library(&dir.path().join("killed.db"), "killed ");
+    // One sync fails, two, or all of them from there on. SQLite gives no error
+    // once the change is in the log: see `synchronous` in `copy.rs`.
     for count in [1, 2, 1000] {
         for first in 0.. {
-            fs::create_dir(&data).unwrap();
-            fs::copy(&killed, &database).unwrap();
-            fs::copy(dir.path().join("killed.db-wal"), &log).unwrap();
-            SYNCS.set(0);
-            BROKEN.set((first, first + count));
-            let outcome = restore_file(&database, &good);
-            BROKEN.set((0, 0));
-            match &outcome {
-                Ok(before) => {
-                    assert_eq!(library(&database), "good ok");
-                    assert_eq!(library(before.as_ref().unwrap()), "killed ok");
-                }
-                Err(error) => {
-                    errors += 1;
-                    assert_eq!(library(&database), "killed ok", "{first} {count}: {error}");
-                    assert_eq!(fs::read_dir(data.join("backups")).unwrap().count(), 0);
-                }
-            }
-            fs::remove_dir_all(&data).unwrap();
+            let outcome = restore(dir.path(), (first, first + count), false);
+            assert_ne!(outcome, (true, true), "{first} {count}");
             if SYNCS.get() <= first {
                 break;
             }
         }
     }
-    assert_ne!(errors, 0);
+
+    // The index of the log grows after 4062 pages. With a few more, the whole
+    // change is in the log by then: SQLite gives an error, and the change comes
+    // when the database is opened again.
+    let sql = "insert into setting values ('size', hex(randomblob(8400000)))";
+    good.execute(sql, []).unwrap();
+    good.close().unwrap();
+    assert_eq!(restore(dir.path(), (0, 0), true), (true, true));
 }
