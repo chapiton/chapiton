@@ -1400,6 +1400,19 @@ async fn the_torrent_of_what_is_given_up_does_not_stay() {
     }
 }
 
+#[tokio::test]
+async fn a_file_of_somebody_else_among_the_torrents_stays() {
+    let world = World::with(&["prowlarr", "torbox"], vec![as_file("Good one")]).await;
+    let id = world.ask(SALT).await;
+    world.until("(select searches = 1 from request)").await;
+    let theirs = world.torrents()[0].with_file_name("letter.torrent");
+    fs::write(&theirs, "dear").unwrap();
+    world.post(&format!("/requests/{id}/refuse"), json!({})).await;
+    let looks = format!("select 1 from job where kind = '{}'", WATCH.name);
+    world.until(&format!("not exists ({looks} and state in ('queued', 'running'))")).await;
+    assert_eq!(world.torrents(), [theirs]);
+}
+
 /// Prowlarr may take a minute to give a torrent. What an administrator takes back
 /// meanwhile does not count any more.
 #[tokio::test]
