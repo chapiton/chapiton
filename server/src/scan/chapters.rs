@@ -9,8 +9,12 @@ use crate::text::key;
 
 /// What the page writes before the number of a chapter without a name.
 const CHAPTERS: [&str; 2] = ["chapter", "chapitre"];
+/// With a number, these are the name of a chapter: "Partie 12".
+const SECTIONS: [&str; 6] = ["chapter", "chapitre", "kapitel", "part", "partie", "teil"];
 /// Between the number of a file and the rest of its name.
-const MARKS: [char; 6] = ['-', '–', '—', '.', '_', ')'];
+const MARKS: [char; 7] = ['-', '–', '—', '.', '_', ')', ']'];
+/// Before the number of a file.
+const TRACKS: [&str; 2] = ["track", "piste"];
 /// How far a duration in a title may be from the one of the chapter.
 const TOLERANCE_MS: u64 = 2000;
 
@@ -68,16 +72,32 @@ fn stem(path: &str) -> &str {
 /// What each of these names says alone, without the number of its place and what
 /// all of them repeat, such as the title of the book. Empty if it only counts.
 fn own<'a>(names: impl Iterator<Item = &'a str>, book: &str) -> Vec<String> {
-    // "02_la_lampe" has no other space.
-    let spaced =
-        |name: &str| if name.contains(' ') { name.to_owned() } else { name.replace('_', " ") };
+    let spaced = |name: &str| {
+        // "02_la_lampe" has no other space, and "Le Phare -  01" has one more.
+        let name = if name.contains(' ') { name.to_owned() } else { name.replace('_', " ") };
+        let words: Vec<_> = name.trim().split(' ').filter(|word| !word.is_empty()).collect();
+        words.join(" ")
+    };
     let names: Vec<_> = names.map(spaced).collect();
-    let names = names.iter().map(|name| name.trim()).collect();
+    let names = names.iter().map(String::as_str).collect();
     // The number is before the title or after it. It leaves only once: the chapter
     // in "02 - 13 jours" is "13 jours".
     let names = without_repeated(without_number(without_repeated(names, book)), book);
-    let own = |name: &str| if names::is_only_a_number(name) { "" } else { name }.to_owned();
-    names.into_iter().map(own).collect()
+    let only_count = only_count(&names);
+    let is_empty = |name| only_count || names::is_only_a_number(name);
+    names.into_iter().map(|name| if is_empty(name) { "" } else { name }.to_owned()).collect()
+}
+
+/// Whether only their digits tell them apart, as "PH-01" and "PH-02".
+fn only_count(names: &[&str]) -> bool {
+    let words = |name: &&str| -> Vec<String> {
+        let name = key(name);
+        let words = name.split(|c: char| c.is_ascii_digit() || c == ' ');
+        words.filter(|word| !word.is_empty()).map(str::to_owned).collect()
+    };
+    let same = names.first().map(words).unwrap_or_default();
+    !same.iter().any(|word| SECTIONS.contains(&word.trim_end_matches('s')))
+        && names.iter().all(|name| words(name) == same)
 }
 
 fn without_repeated<'a>(mut names: Vec<&'a str>, book: &str) -> Vec<&'a str> {
@@ -153,13 +173,21 @@ fn without_number(names: Vec<&str>) -> Vec<&str> {
         .unwrap_or_else(|| names.iter().map(|name| marked(name).unwrap_or(name)).collect())
 }
 
-/// The number at the start of a name, and the rest. A year is no number.
+/// The number at the start of a name, and the rest: "03", "(03)", "[03]", "#3" or
+/// "Track 03". A year is no number.
 fn number(name: &str) -> Option<(u32, &str)> {
+    let (before, name) = name.split_at(name.find(|c: char| c.is_ascii_digit())?);
     let end = name.find(|c: char| !c.is_ascii_digit()).unwrap_or(name.len());
     let (digits, rest) = name.split_at(end);
+    let is_alone = match before {
+        "(" => rest.starts_with(')'),
+        "[" => rest.starts_with(']'),
+        "" | "#" => !rest.starts_with(char::is_alphabetic),
+        word => TRACKS.contains(&key(word).as_str()) && !rest.starts_with(char::is_alphabetic),
+    };
     let number = digits.parse().ok()?;
     let is_year = digits.len() == 4 && (1800..=2099).contains(&number);
-    (!is_year && !rest.starts_with(char::is_alphabetic)).then_some((number, rest))
+    (is_alone && !is_year).then_some((number, rest))
 }
 
 /// "Chapter 001 - 00:06:44" is a number and the duration, written by a program. It
@@ -218,6 +246,12 @@ mod tests {
             (["01-13 jours", "02-12 hommes"], ["13 jours", "12 hommes"]),
             // One of them has no number.
             (["02 - La mer", "Bonus"], ["La mer", "Bonus"]),
+            (["(01) Le départ", "(02) La mer"], ["Le départ", "La mer"]),
+            (["[01] Le départ", "Bonus"], ["Le départ", "Bonus"]),
+            (["#1 Le départ", "#2 La mer"], ["Le départ", "La mer"]),
+            (["Track 01 - Le départ", "Piste 02 La mer"], ["Le départ", "La mer"]),
+            (["(1 sur 2) Un", "(2 sur 2) Un, fin"], ["(1 sur 2) Un", "(2 sur 2) Un, fin"]),
+            (["Partie 1 - Un", "Partie 2 - Deux"], ["Partie 1 - Un", "Partie 2 - Deux"]),
             // These are not the places of the files.
             (["12 hommes", "13 femmes"], ["12 hommes", "13 femmes"]),
             (["1er départ", "2e départ"], ["1er départ", "2e départ"]),
@@ -236,6 +270,8 @@ mod tests {
             (["Zoé Durand - Saga 2 - 01 - Un", "Zoe Durand - Saga 2 - 02 - Deux"], ["Un", "Deux"]),
             (["1 - Un - Le Phare - Zoé", "2 - Deux - Le Phare - Zoé"], ["Un", "Deux"]),
             (["Le Phare (Un)", "Le Phare (Deux)"], ["(Un)", "(Deux)"]),
+            // One of the spaces is there twice.
+            (["Le Phare -  01 - Un", "Le Phare -  02 - Deux"], ["Un", "Deux"]),
             // Only one of them has the title of the book, or it is a longer title.
             (["01 - Le Phare", "02 - La Mer"], ["Le Phare", "La Mer"]),
             (["Le Phare du nord", "Le Phare du sud"], ["Le Phare du nord", "Le Phare du sud"]),
@@ -256,9 +292,22 @@ mod tests {
             ["Le Phare--0001", "Le Phare--0002"],
             ["01 - Saga - 1", "02 - Saga - 2"],
             ["Le Phare (1 sur 2)", "Le Phare (2 sur 2)"],
+            ["LePhare 01", "LePhare 02"],
+            ["PH-01", "PH-02"],
+            ["livre01", "livre02"],
+            ["Le Phare T1 01", "Le Phare T1 02"],
         ] {
             assert_eq!(named_by_files(files), ["", ""], "{files:?}");
         }
+        // The page would write another number, or another word.
+        for files in [
+            ["Partie 12", "Partie 13"],
+            ["Chapitre12", "Chapitre13"],
+            ["Chapitres 1 à 5", "Chapitres 6 à 12"],
+        ] {
+            assert_eq!(named_by_files(files), files);
+        }
+        assert_eq!(named_by_files(["PH-01", "PH-02 fin"]), ["PH-01", "PH-02 fin"]);
         let book = "Le Phare: Les Marées 2";
         assert_eq!(named(book, &[(book, "Le Phare 01"), (book, "Le Phare 02")]), ["", ""]);
     }
@@ -270,6 +319,7 @@ mod tests {
         // The title of the book and a number is no name either.
         let files = [("Le Phare 1", "01 - a"), ("Le Phare 2", "02 - b")];
         assert_eq!(named("Le Phare", &files), ["a", "b"]);
+        assert_eq!(named("Le Phare", &[("PH-01", "01 - a"), ("PH-02", "02 - b")]), ["a", "b"]);
         // Nobody knows the title of this one, but all the files have it.
         assert_eq!(named("", &[("Le Phare", "01 - a"), ("Le Phare", "02 - b")]), ["a", "b"]);
         assert_eq!(named("", &[("", "01 - a"), ("", "02 - b")]), ["a", "b"]);
