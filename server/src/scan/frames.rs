@@ -4,7 +4,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 
-use super::source::Source;
+use super::{id3, source::Source};
 use crate::{Result, jobs::Stop};
 
 /// Enough for the header of any frame.
@@ -128,14 +128,9 @@ impl<'a> Stream<'a> {
     /// the start of a frame, so another one must follow it.
     fn next(&mut self, mut at: u64) -> Result<Option<(u64, Frame)>> {
         while at < self.end {
-            let mut head = [0; 10];
-            let read = self.read(at, &mut head)?;
-            if read == head.len() && head.starts_with(b"ID3") {
-                let size = head[6..].iter().fold(0, |size, &b| size << 7 | u64::from(b & 0x7f));
-                let footer = if head[5] & 0x10 == 0 { 0 } else { 10 };
-                at += 10 + size + footer;
-                continue;
-            }
+            let tags_end = id3::after(at, self.stop, |at, head| self.read(at, head))?;
+            let Some(tags_end) = tags_end else { return Ok(None) };
+            at = tags_end;
             if let Some(frame) = self.frame(at)? {
                 let after = at + frame.length;
                 let followed = match self.frame(after)? {
@@ -362,6 +357,17 @@ mod tests {
         let joined = file(&[sound(1000), voice.repeat(3000)].concat());
         let found = mp3(&joined, &Stop::default()).unwrap().unwrap().duration_ms;
         assert_eq!(found, 26_122 + 78_367);
+    }
+
+    #[test]
+    fn a_file_made_of_tags_is_left() {
+        let tagged =
+            |tags: usize| file(&[&b"ID3\x04\0\0\0\0\0\0".repeat(tags)[..], &sound(3)].concat());
+        let stop = Stop::default();
+        assert!(mp3(&tagged(2), &stop).unwrap().is_some());
+        assert!(mp3(&tagged(100_000), &stop).unwrap().is_none());
+        stop.now();
+        assert!(matches!(mp3(&tagged(2), &stop), Err(Error::Interrupted)));
     }
 
     #[test]
