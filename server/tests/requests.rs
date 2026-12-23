@@ -1660,6 +1660,28 @@ async fn a_date_from_a_clock_that_was_ahead_holds_nothing_back() {
     world.until_state("done").await;
 }
 
+/// The others are looked at as often as before, and it goes once it can.
+#[tokio::test]
+async fn a_folder_that_cannot_be_removed_holds_nobody_back() {
+    let world = World::with(&["prowlarr", "torbox"], vec![known("Good one", 'a')]).await;
+    let id = world.ask(SALT).await;
+    world.until_downloading('a').await;
+    let place = world.server.dir.path().join("downloads/50");
+    fs::create_dir_all(place.parent().unwrap()).unwrap();
+    fs::write(&place, "not a folder").unwrap();
+    world.post(&format!("/requests/{id}/refuse"), json!({})).await;
+    let later = "update download set doubt_at = doubt_at - 660000";
+    for _ in 0..5 {
+        world.until("exists (select 1 from download where doubt_at > 0)").await;
+        world.change(later).await;
+        world.next_job().await;
+    }
+    assert_eq!(world.one::<i64>("select count(*) from job where error <> ''").await, 0);
+    fs::remove_file(place).unwrap();
+    world.change(later).await;
+    world.until("not exists (select 1 from download)").await;
+}
+
 /// The owner gave their own torrent our category by mistake, before the request.
 #[tokio::test]
 async fn what_was_there_before_is_used_and_never_removed() {

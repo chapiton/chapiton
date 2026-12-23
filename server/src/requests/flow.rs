@@ -1071,7 +1071,12 @@ async fn watch(app: &App, task: &Task) -> Result<()> {
     // One at a time: each removal looks first whether the files serve others.
     for one in leaving {
         task.stop.check()?;
-        leave(app, one).await?;
+        let download = one.id;
+        if let Err(error) = leave(app, one).await {
+            // The others do not wait for a folder that cannot be removed.
+            task.stop.check()?;
+            tracing::warn!(%error, download, "a download that nobody wants stays for now");
+        }
     }
     let look = app.requests.rules().look * if moves { 1 } else { SLOWER };
     app.db
