@@ -64,6 +64,8 @@ const SALT_AGAIN: &str = "B0SALT0002";
 /// A French one, whose title says no language.
 const ATLAS: &str = "B0ATLAS001";
 const FRENCH_SITE: &str = "Vieux Quai";
+/// The first volume of a series.
+const TIDES: &str = "B0TIDES001";
 
 // ------------------------------------------------------- Other programs
 
@@ -227,6 +229,7 @@ fn catalogue(asin: &str) -> Response {
     let title = match asin {
         SALT | SALT_AGAIN => "The Salt Road: A Novel".to_owned(),
         ATLAS => "Atlas".to_owned(),
+        TIDES => "Low Lantern".to_owned(),
         _ => match asin.strip_prefix("B0BOOK0") {
             Some(number) => format!("Book {number}"),
             None => return failure(404, json!({})),
@@ -239,6 +242,7 @@ fn catalogue(asin: &str) -> Response {
         "content_delivery_type": "SinglePartBook", "release_date": "2023-04-05",
         "authors": [{ "asin": "B0AUTHOR00", "name": author }],
         "product_images": { "500": "https://img.example/1.jpg" },
+        "series": (asin == TIDES).then(|| json!([{ "title": "The Tides", "sequence": "1" }])),
     } }))
 }
 
@@ -447,6 +451,9 @@ async fn play(state: Arc<Mutex<Programs>>) -> String {
 
 /// The first word of the title is the verdict.
 fn rank(_: &Wanted, releases: Vec<Release>) -> Vec<Ranked> {
+    // The real one may take a second. This panics on a thread that also answers
+    // to people.
+    tokio::runtime::Handle::current().block_on(async {});
     let rank = |release: Release| {
         let (verdict, reasons) = match release.title.split(' ').next() {
             Some("Good") => (Verdict::Good, vec!["same_title"]),
@@ -877,6 +884,33 @@ async fn a_title_that_says_no_language_is_french_on_a_french_site() {
     let book = json!({ "asin": ATLAS, "title": "Atlas", "language": "fr" });
     is_in_the_library(&world, 'b', book).await;
     assert_eq!(world.adds(), 1);
+}
+
+/// All the volumes at once are a choice only when nothing better is there. What
+/// was refused is not there.
+#[tokio::test]
+async fn a_refused_release_does_not_hide_the_last_choice() {
+    let one = real("Ada Fields - Low Lantern [M4B 64kbps]", 'a', "Low Lantern", 90);
+    let all = real("Ada Fields - The Tides, books 1-5 [M4B 64kbps]", 'b', "The Tides", 90);
+    let world = with_real_parts(vec![one, all]).await;
+    let id = world.ask(TIDES).await;
+    world.until_downloading('a').await;
+    let verdicts = async || {
+        let path = format!("/requests/{id}/releases");
+        let (_, found) = world.admin(Method::GET, &path, Value::Null).await;
+        let one =
+            |one: &Value| (one["key"].clone(), one["verdict"].clone(), one["refused"].clone());
+        found["releases"].as_array().unwrap().iter().map(one).collect::<Vec<_>>()
+    };
+    let (a, b) = (json!(hash('a')), json!(hash('b')));
+    let (good, doubtful, wrong) = (json!("good"), json!("doubtful"), json!("wrong"));
+    let expected = [(a.clone(), good.clone(), Value::Null), (b.clone(), wrong, Value::Null)];
+    assert_eq!(verdicts().await, expected);
+    world.post(&format!("/requests/{id}/next"), world.seen().await).await;
+    world.until_reason("doubtful").await;
+    // The refused one is still in the list: a person may take it all the same.
+    let expected = [(b, doubtful, Value::Null), (a, good, json!("administrator"))];
+    assert_eq!(verdicts().await, expected);
 }
 
 #[tokio::test]

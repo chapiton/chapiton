@@ -5,7 +5,13 @@
 //! step that is cut runs again: it asks for the same release first, and the
 //! programs give back the same download.
 
-use std::{collections::HashMap, fs, io, path::PathBuf, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    fs, io,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde_json::{Value, json};
@@ -549,15 +555,26 @@ fn next(
 /// can be believed.
 async fn look(app: &App, request: &Request) -> Result<bool> {
     let queries = queries(&request.book.metadata);
+    let asin = request.asin.clone();
+    let refused = Arc::new(app.db.read(move |c| refused(c, &asin)).await?);
     let (mut all, mut is_sure) = (Vec::new(), true);
     for query in &queries {
         let found = prowlarr::search(app, query, prowlarr::PATIENCE).await?;
         is_sure &= found.silent.is_empty();
         all.extend(found.releases);
         let (rank, book, releases) = (app.requests.rules().rank, request.book.clone(), all.clone());
-        let work = move || rank(&book, one_of_each(releases));
-        let mut ranked = tokio::task::spawn_blocking(work).await.map_err(|_| Error::Interrupted)?;
-        let is_good = ranked.iter().any(|ranked| ranked.verdict == Verdict::Good);
+        let refused = Arc::clone(&refused);
+        let work = move || {
+            // What is refused is not there: it must not hide the next choice.
+            // An administrator still reads it, after the others.
+            let is_refused = |one: &Release| refused.contains(&one.key);
+            let (old, new) = one_of_each(releases).into_iter().partition(is_refused);
+            let mut ranked = rank(&book, new);
+            let is_good = ranked.iter().any(|ranked| ranked.verdict == Verdict::Good);
+            ranked.extend(rank(&book, old));
+            Ok((ranked, is_good))
+        };
+        let (mut ranked, is_good) = blocking(work).await?;
         if is_good || query == &queries[queries.len() - 1] {
             ranked.truncate(MAX_FOUND);
             is_sure &= !ranked.is_empty();
@@ -567,6 +584,16 @@ async fn look(app: &App, request: &Request) -> Result<bool> {
         }
     }
     Ok(is_sure)
+}
+
+/// The releases that are not tried now for this book.
+fn refused(connection: &Connection, asin: &str) -> Result<HashSet<String>> {
+    let mut statement = connection.prepare_cached(
+        "select release_key from refused_release
+         where asin = ?1 and (reason <> 'failed' or created_at > ?2)",
+    )?;
+    let keys = statement.query_map(params![asin, now_ms() - FAILED_FOR_MS], |row| row.get(0))?;
+    Ok(keys.collect::<rusqlite::Result<_>>()?)
 }
 
 /// What to look for, the most precise first. Sites want the words that are in a
