@@ -200,6 +200,35 @@ pub fn split_cursor(cursor: &str) -> Result<(i64, &str)> {
 
 pub const BAD_CURSOR: Error = Error::BadRequest("invalid cursor");
 
+/// Of a book, or of all those of a library.
+#[derive(Deserialize)]
+pub struct Removal {
+    /// The person who asks knows that others lose their place in the books,
+    /// what they listened to, their bookmarks, and these books in their lists.
+    #[serde(default)]
+    lose_positions: bool,
+}
+
+impl Removal {
+    /// Refuses if somebody would lose something with the books whose `column`
+    /// is `id`, and nobody said that it is known.
+    pub fn check(&self, connection: &Connection, column: &'static str, id: i64) -> Result<()> {
+        let sql = format!(
+            "select 1 from item where {column} = ?1 and
+                 (exists (select 1 from progress where item_id = item.id)
+                     or exists (select 1 from listening where item_id = item.id)
+                     or exists (select 1 from bookmark where item_id = item.id)
+                     or exists (select 1 from list_item where item_id = item.id))"
+        );
+        if !self.lose_positions && connection.prepare(&sql)?.exists([id])? {
+            return Err(Error::Conflict(
+                "people would lose positions, listening history, bookmarks or books of their lists",
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub fn libraries(connection: &Connection) -> Result<Vec<Library>> {
     let mut statement = connection.prepare_cached(
         "select id, name, (select count(*) from item where library_id = library.id)
