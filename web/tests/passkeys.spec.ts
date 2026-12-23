@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import { addAuthenticator, call, expect, password, setUp, test } from './chapiton.ts';
+import { addAuthenticator, call, expect, goBack, password, setUp, test } from './chapiton.ts';
 
 test.beforeEach(({ chapiton }) => {
 	test.skip(!chapiton.knowsPasskeys, 'this server does not know the passkeys');
@@ -89,6 +89,37 @@ test('the offer makes a passkey', async ({ page, chapiton, visitor }) => {
 	expect(await device.count()).toBe(1);
 });
 
+test('the offer, long after the sign-in', async ({ page, chapiton }) => {
+	await addAuthenticator(page);
+	await setUp(page, chapiton);
+	await page.goto('/passkey');
+	await refuseOnce(page, '/me/passkeys');
+	await page.getByRole('button', { name: 'Créer une clé d’accès' }).click();
+	const proof = page.getByRole('dialog', { name: 'C’est bien vous ?' });
+	await proof.getByLabel('Mot de passe').fill(password);
+	await proof.getByRole('button', { name: 'Continuer' }).click();
+	await expect(page.getByRole('heading', { name: 'Accueil' })).toBeVisible();
+	expect(await call(page, 'GET', '/me/passkeys')).toHaveLength(1);
+});
+
+test('each name opens its own account', async ({ page, chapiton }) => {
+	await addAuthenticator(page);
+	await setUp(page, chapiton);
+	const { code } = await call<{ code: string }>(page, 'POST', '/invitations', { name: 'Jeanne' });
+	await page.goto('/account');
+	await page.getByRole('button', { name: 'Ajouter une clé d’accès' }).click();
+	await expect(page.getByRole('button', { name: /^Retirer/ })).toBeVisible();
+	await page.goto(`/invitation#${code}`);
+	await page.getByRole('button', { name: 'Créer une clé d’accès' }).click();
+	await expect(page.getByRole('button', { name: 'Jeanne' })).toBeVisible();
+	await signOut(page, 'Jeanne');
+	for (const name of ['Zoé', 'Jeanne']) {
+		await page.getByRole('button', { name }).click();
+		await expect(page).toHaveURL('/');
+		await signOut(page, name);
+	}
+});
+
 test('a passkey that was removed leads to the password', async ({ page, chapiton }) => {
 	await addAuthenticator(page);
 	await setUp(page, chapiton);
@@ -128,6 +159,31 @@ test('a proof that is too old, then what was asked', async ({ page, chapiton }) 
 	await expect(page.getByRole('button', { name: /^Retirer/ })).toHaveCount(1);
 	// The same passkey, not a second one.
 	expect(await device.count()).toBe(1);
+});
+
+test('nothing goes on for whoever leaves without a proof', async ({ page, chapiton, visitor }) => {
+	await setUp(page, chapiton);
+	const { code } = await call<{ code: string }>(page, 'POST', '/invitations', { name: '' });
+	await call(visitor, 'POST', '/invitation', { code, name: 'Jeanne', password });
+	await page.goto('/settings/people');
+	await page.getByRole('link', { name: /Jeanne/ }).click();
+	await refuseOnce(page, '/invitations');
+	const ask = page.getByRole('button', { name: 'Créer un nouveau lien' });
+	await ask.click();
+	const proof = page.getByRole('dialog', { name: 'C’est bien vous ?' });
+	await expect(proof).toBeVisible();
+	await goBack(page);
+	await expect(page.getByRole('heading', { name: 'Personnes' })).toBeVisible();
+	await expect(proof).toBeHidden();
+
+	// Without a keyboard nor a way back, there is a button.
+	await page.getByRole('link', { name: /Jeanne/ }).click();
+	await refuseOnce(page, '/invitations');
+	await ask.click();
+	await proof.getByRole('button', { name: 'Annuler' }).click();
+	await expect(proof).toBeHidden();
+	await expect(ask).toBeFocused();
+	expect(await call(page, 'GET', '/invitations')).toEqual([]);
 });
 
 test('giving no proof keeps what was typed', async ({ page, chapiton }) => {

@@ -4,9 +4,11 @@
 	import { onMount } from 'svelte';
 	import { isRedirect } from '@sveltejs/kit';
 	import { afterNavigate, goto } from '$app/navigation';
-	import { navigating } from '$app/state';
+	import { navigating, page } from '$app/state';
 	import '#lib/display.svelte.ts';
 	import { message } from '#lib/message.svelte.ts';
+	import Proof from '#lib/Proof.svelte';
+	import { proof } from '#lib/proof.svelte.ts';
 	import { start, wait } from '#lib/splash.ts';
 	import { language } from '#lib/text/language.ts';
 	import type { LayoutProps } from './$types';
@@ -36,6 +38,7 @@
 <svelte:window onunhandledrejection={signInFirst} />
 
 {@render children()}
+{#if proof.answer && page.data.user}<Proof user={page.data.user} />{/if}
 
 <p role="status">{message.text}</p>
 

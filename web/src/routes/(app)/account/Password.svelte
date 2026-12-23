@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { changePassword, type User } from '#lib/api/account.ts';
 	import { text } from '#lib/text/account.ts';
+	import { text as common } from '#lib/text/common.ts';
 	import Button from '#lib/ui/Button.svelte';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import Field from '#lib/ui/Field.svelte';
@@ -60,5 +61,6 @@
 		/>
 		<Problem text={work.problem} />
 		<Button type="submit" busy={work.busy}>{text.savePassword}</Button>
+		<Button kind="other" onclick={onclose}>{common.cancel}</Button>
 	</form>
 </Dialog>

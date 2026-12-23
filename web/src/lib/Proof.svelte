@@ -1,9 +1,11 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
+	import { beforeNavigate } from '$app/navigation';
 	import { myChallenge, prove, type User } from '#lib/api/account.ts';
 	import { possible, use } from '#lib/passkeys.ts';
 	import { proof } from '#lib/proof.svelte.ts';
 	import { text } from '#lib/text/account.ts';
+	import { text as common } from '#lib/text/common.ts';
 	import Button from '#lib/ui/Button.svelte';
 	import Dialog from '#lib/ui/Dialog.svelte';
 	import Field from '#lib/ui/Field.svelte';
@@ -18,6 +20,8 @@
 	const work = new Work();
 
 	const answer = (given: boolean) => proof.answer?.(given);
+	// Whoever goes elsewhere does not want it any more.
+	beforeNavigate(() => answer(false));
 	onDestroy(() => answer(false));
 
 	async function byPasskey() {
@@ -65,4 +69,5 @@
 			<Button type="submit" busy={work.busy}>{text.goOn}</Button>
 		</form>
 	{/if}
+	<Button kind="other" onclick={() => answer(false)}>{common.cancel}</Button>
 </Dialog>

@@ -4,8 +4,6 @@
 	import { page } from '$app/state';
 	import { display, textScale } from '#lib/display.svelte.ts';
 	import { leave } from '#lib/leave.ts';
-	import Proof from '#lib/Proof.svelte';
-	import { proof } from '#lib/proof.svelte.ts';
 	import { app, text } from '#lib/text/common.ts';
 	import Icon, { type IconName } from '#lib/ui/Icon.svelte';
 	import Logo from '#lib/ui/Logo.svelte';
@@ -95,7 +93,6 @@
 	</main>
 	{#if !wide.current}{@render navigation()}{/if}
 </div>
-{#if proof.answer}<Proof user={data.user} />{/if}
 
 <style>
 	.shell {

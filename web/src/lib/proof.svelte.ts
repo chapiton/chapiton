@@ -1,4 +1,4 @@
-/** Set while the server asks who is there. The layout of the app then draws
+/** Set while the server asks who is there. The first layout then draws
  * `Proof.svelte`, above whatever is open. */
 export const proof: { answer?: (given: boolean) => void } = $state({});
 

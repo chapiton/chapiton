@@ -8,7 +8,8 @@
 		children: Snippet;
 	}
 
-	/** Open as long as it is in the page: `{#if removing}<Dialog …>{/if}`. */
+	/** Open as long as it is in the page: `{#if removing}<Dialog …>{/if}`. It needs
+	 * a button that closes it: a phone may have no key and no way back for this. */
 	let { title, onclose, children }: Props = $props();
 
 	const id = $props.id();
