@@ -17,6 +17,13 @@ The [README](../README.md#install) says how to start it with one file and one fo
 not even for a moment, so it cannot correct the rights of a folder by itself. If a folder refuses, the log names it, its
 owner, and what to change: `docker compose logs chapiton`.
 
+If you change `user:` after the first start, `/data` still belongs to the one before. Give it to the new one, here 1001:
+
+```bash
+docker run --rm --volumes-from $(docker compose ps -aq chapiton) alpine:3.24 chown -R 1001:1001 /data
+docker compose up -d
+```
+
 | In the container | |
 |---|---|
 | `/data` | The database, its backups, the covers. A Docker volume is right for it. So is a folder of a local disk, not a network share: SQLite needs locks that shares often do not have |
@@ -25,12 +32,16 @@ owner, and what to change: `docker compose logs chapiton`.
 On a network share the system does not say when a book arrives. It then comes with the next scan, which is every few
 hours, or at once with a scan from the page.
 
+If the books are on a disk or a share that comes after Docker when the computer starts, Chapiton finds an empty folder,
+or does not start. No book and no position is lost: `docker compose restart` once the disk is there.
+
 ## With qBittorrent and Prowlarr
 
 People can then ask for books. Here the books and the downloads are two folders of **one** folder of your machine,
 `/srv/media`, with `audiobooks` and `torrents` in it.
 
 ```yaml
+name: chapiton
 services:
   chapiton:
     image: ghcr.io/chapiton/chapiton:0.1.0
@@ -75,7 +86,13 @@ volumes:
   prowlarr:
 ```
 
-1. Create the two folders with the same user: `mkdir -p /srv/media/audiobooks /srv/media/torrents`.
+1. Create the two folders and give them to the user of the three programs:
+
+   ```bash
+   sudo mkdir -p /srv/media/audiobooks /srv/media/torrents
+   sudo chown -R 1000:1000 /srv/media
+   ```
+
 2. `docker compose up -d`. The first password of qBittorrent is in `docker compose logs qbittorrent`: choose yours in
    its page, at `http://127.0.0.1:8080`. Prowlarr asks for one in its own page, at `http://127.0.0.1:9696`, where you
    also add your sites and find its API key.
@@ -85,20 +102,30 @@ volumes:
 Nothing else has to be said about folders: Chapiton finds what qBittorrent downloaded, even if the two containers name
 the same folder in another way. What comes from TorBox is first written in `/data`, so the volume needs room for it.
 
+If Chapiton already ran with the file of the README, its library stays at `/books`, because `CHAPITON_BOOKS` only counts
+at the first start. Change the folder of this library to `/media/audiobooks` (`PATCH /api/v1/libraries/1`): its books
+and the positions stay.
+
 ## Update, back up, restore
 
 - **Update**: write the new version in the compose file, then `docker compose up -d`. The database follows by itself.
   Each version has its number, and there is no `latest`: an older server refuses the database of a newer one, so nobody
   should change version without knowing it.
 - **Back up**: a copy of the database is made each day in `/data/backups`, and the page can make one and download it.
-  Keep one on another disk, and keep it like a password: it holds those of your other programs.
-- **Restore**: the page does it. If the page does not start any more, with the name of the copy:
+  `docker compose cp chapiton:/data/backups .` brings them all here, even if Chapiton does not start. Keep one on
+  another disk, and keep it like a password: it holds those of your other programs.
+- **Restore**: the page does it. If the page does not start any more, with the name of one of these copies:
 
   ```bash
   docker compose stop chapiton
   docker compose run --rm chapiton restore backups/chapiton-20260131-030000.db
   docker compose up -d
   ```
+
+  On a new server, bring the copy there after the `stop`, with `docker compose cp COPY.db chapiton:/data/COPY.db`, then
+  `restore COPY.db`. The file has to belong to the user of the server.
+- **Remove**: `docker compose down` keeps everything. **`docker compose down -v` deletes the accounts, the positions and
+  the backups**, without a question. It never touches the books.
 
 - **A lost password**: `docker compose exec chapiton /chapiton reset-password NAME`.
 
@@ -109,14 +136,17 @@ and write the name that you type in the browser in `CHAPITON_HOSTS`. Other names
 cannot use your browser to read your library. An address such as `192.168.1.10` always works.
 
 `"7733:7733"` is open to your whole network. Docker opens it in the firewall by itself, so a rule of `ufw` does not
-close it. `"127.0.0.1:7733:7733"` is only for this machine, and is what a proxy on the same machine needs.
+close it. On a rented server, or with an IPv6 address that everybody can reach, this is the whole Internet.
+`"127.0.0.1:7733:7733"` is only for this machine, and is what a proxy on the same machine needs.
 
 ## How much memory it takes
 
-With 10,000 books, `docker stats` says about 13 MiB at rest and 15 MiB after 16 people read the library at the same
-time. The server itself holds 2 MiB of this at rest and 5 after them. The rest is its program and its database, which
-Linux keeps in memory because nobody else needs the room, and takes back when somebody does. The figure can be as low as
-4 MiB, if another container had read the same program before.
+With 10,000 books, the server itself holds 2 MiB at rest, and 5 after 16 people read the library at the same time. Its
+program and its database add 7, which Linux keeps in memory because nobody else needs the room.
+
+`docker stats` also counts what Linux keeps of the disk: it says 4 MiB if the same files were read before, and 50 after
+a first scan or a start of the computer. This is not a leak. Linux takes it back when somebody needs it: with a limit of
+64 MiB, the same scan runs and nothing is refused.
 
 A large cover may take 24 MiB for a moment, so do not set `mem_limit` below 64 MB.
 

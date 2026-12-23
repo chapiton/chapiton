@@ -21,7 +21,8 @@ You need Docker with Compose, on arm64 or x86-64. The image is 6.5 MB to downloa
 
 1. Copy [`compose.yaml`](compose.yaml) into an empty folder, and write the folder of your books in it.
 2. `docker compose up -d`
-3. Open `http://ADDRESS-OF-THE-MACHINE:7733` with the code that `docker compose logs chapiton` shows.
+3. Open `http://ADDRESS-OF-THE-MACHINE:7733` with the code that `docker compose logs chapiton` shows. Each start makes a
+   new one: the last one counts.
 
 No version is published yet. Until then, this makes the image that the file asks for, in a copy of this project:
 

@@ -21,7 +21,8 @@ Il faut Docker avec Compose, sur arm64 ou x86-64. L'image pèse 6,5 Mo à télé
 
 1. Copiez [`compose.yaml`](compose.yaml) dans un dossier vide, et écrivez-y le dossier de vos livres.
 2. `docker compose up -d`
-3. Ouvrez `http://ADRESSE-DE-LA-MACHINE:7733` avec le code que montre `docker compose logs chapiton`.
+3. Ouvrez `http://ADRESSE-DE-LA-MACHINE:7733` avec le code que montre `docker compose logs chapiton`. Chaque démarrage
+   en fait un nouveau : c'est le dernier qui compte.
 
 Aucune version n'est encore publiée. D'ici là, cette commande fabrique l'image que le fichier demande, dans une copie du
 projet :
