@@ -21,8 +21,9 @@ use crate::text::fold;
 /// The number of a volume in hundredths: there are volumes 2.5.
 pub type Number = u32;
 
-/// A name has no more words than this after "read by".
-const READER: usize = 3;
+/// A name that the catalogue does not know has no more words than this after
+/// "read by". "Jean-Paul" is one. A third word may be "sample" or "résumé".
+const READER: usize = 2;
 /// Years that a book or its recording may have.
 const YEARS: Range<u32> = 1500..2040;
 
@@ -120,19 +121,21 @@ pub fn split(text: &str) -> Vec<Word> {
 
 fn word(raw: &str, gap: String, is_sign: bool) -> Word {
     let folded = fold(raw);
+    let is_foreign = NOT_ENGLISH.contains(&folded.as_str());
+    let text = match folded.as_str() {
+        "and" | "et" | "und" => "&".to_owned(),
+        "st" => "saint".to_owned(),
+        "ste" => "sainte".to_owned(),
+        _ => folded,
+    };
     Word {
-        is_foreign: NOT_ENGLISH.contains(&folded.as_str()),
-        text: match folded.as_str() {
-            "and" | "et" | "und" => "&".to_owned(),
-            "st" => "saint".to_owned(),
-            "ste" => "sainte".to_owned(),
-            _ => folded,
-        },
+        is_foreign,
+        is_sign: is_sign || text == "&",
+        text,
         gap,
         role: Role::Unknown,
         in_capitals: !raw.chars().any(char::is_lowercase),
         has_inner_capital: raw.chars().skip(1).any(char::is_uppercase),
-        is_sign,
     }
 }
 
@@ -311,7 +314,10 @@ impl Text {
         }
         let (number, glued) = text.split_at(length);
         let number = digits(number)?;
-        if glued.is_empty() && length == 4 && YEARS.contains(&number) {
+        if self.is_year(at) {
+            if self.is_of_book || self.follows_year(at + 1) {
+                return None;
+            }
             self.set(at..at + 1, Role::Technical);
             return Some(at + 1);
         }
@@ -346,16 +352,30 @@ impl Text {
         })
     }
 
+    fn is_year(&self, at: usize) -> bool {
+        let text = self.text(at);
+        text.len() == 4 && digits(text).is_some_and(|year| YEARS.contains(&year))
+    }
+
+    /// Whether it ends "1939-1949". A release is made in one year, so these are
+    /// the years that the book tells.
+    fn follows_year(&self, at: usize) -> bool {
+        let is_dash = |word: &Word| matches!(word.gap.trim(), "-" | "–" | "—");
+        let is_beside = !self.breaks(at) || self.words.get(at).is_some_and(is_dash);
+        at > 0 && is_beside && self.is_year(at - 1) && self.is_year(at)
+    }
+
     /// What is after a number that ends before this word: "MB" in "350 MB", and
-    /// in "1.2 GB".
+    /// in "1.2 GB". But "Cendre 2 [chapitres]" does not have two chapters.
     fn unit(&self, at: usize) -> (&str, usize) {
+        let beside = |at: usize| if self.breaks(at) { "" } else { self.text(at) };
         let next = self.text(at);
         let decimals = next.bytes().take_while(u8::is_ascii_digit).count();
         let is_decimal = decimals > 0 && self.has_decimals(at);
         match (is_decimal, &next[decimals..]) {
-            (true, "") => (self.text(at + 1), at + 2),
+            (true, "") => (beside(at + 1), at + 2),
             (true, unit) => (unit, at + 1),
-            (false, _) => (next, at + 1),
+            (false, _) => (beside(at), at + 1),
         }
     }
 
@@ -546,9 +566,12 @@ impl Text {
                 end += 1;
             }
             let ends = self.breaks(end) || !self.role(end).is_some_and(Role::is_name);
-            if ends && (1..=READER).contains(&(end - start)) {
+            let length = (start..end).filter(|at| self.words[*at].gap != "-").count();
+            if ends && length <= READER && (1..=READER + 1).contains(&(end - start)) {
+                let words = &self.words[start..end];
                 let is_wanted = narrators.iter().any(|name| {
-                    self.words[start..end].iter().any(|word| Some(&word.text) == name.last())
+                    words.iter().any(|word| Some(&word.text) == name.last())
+                        && words.iter().all(|word| name.has(&word.text))
                 });
                 let role = if is_wanted { Role::Narrator } else { Role::OtherNarrator };
                 self.set(start..end, role);
@@ -557,10 +580,9 @@ impl Text {
     }
 
     /// Looks for the last names, with what is known of the first names around.
-    /// Gives what was found of the authors.
-    fn read_authors(&mut self, authors: &[Name]) -> Author {
+    /// Gives whether one of the authors is there.
+    fn read_authors(&mut self, authors: &[Name]) -> bool {
         let mut is_found = self.words.iter().any(|word| word.role == Role::Author);
-        let mut is_another = false;
         for name in authors {
             for at in 0..self.words.len() {
                 if !self.is_unknown(at) || Some(&self.words[at].text) != name.last() {
@@ -584,7 +606,6 @@ impl Text {
                 let is_alone = end - start == 1 && name.0.len() > 1;
                 // "Paul Durand" is not Anne Durand.
                 if is_alone && has_other_name {
-                    is_another = true;
                     continue;
                 }
                 // "Le Vent noir" is not by Anne Noir.
@@ -603,11 +624,7 @@ impl Text {
                 self.speaks.extend(Some(*language).filter(|language| !language.is_empty()));
             }
         }
-        match (is_found, is_another) {
-            (true, _) => Author::Named,
-            (false, true) => Author::Another,
-            (false, false) => Author::Missing,
-        }
+        is_found
     }
 
     /// "Le cycle de" before the name of a series, "series" after it. Gives
@@ -761,19 +778,11 @@ pub enum Title {
     Longer,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Author {
-    Missing,
-    /// Somebody else who has the same last name.
-    Another,
-    Named,
-}
-
 /// What the title of a release says about one book.
 #[derive(Debug)]
 pub struct Reading {
     pub title: Title,
-    pub author: Author,
+    pub has_author: bool,
     pub has_series: bool,
     /// The number, and the one that the book has in the series beside it.
     pub volumes: Vec<(Number, Option<Number>)>,
@@ -800,7 +809,7 @@ impl Reading {
         text.read_words();
         text.read_numbers(book.title_series);
         text.read_readers(&book.narrators);
-        let author = text.read_authors(&book.authors);
+        let has_author = text.read_authors(&book.authors);
         let is_series = text.read_series_words(book.title_series);
         text.read_team();
 
@@ -817,7 +826,7 @@ impl Reading {
                 Title::Whole | Title::Cut if text.has_longer_title() => Title::Longer,
                 title => title,
             },
-            author,
+            has_author,
             has_series,
             volumes: volumes.map(|mark| (mark.number, number(mark.series))).collect(),
             parts: parts.map(|mark| mark.number).collect(),
