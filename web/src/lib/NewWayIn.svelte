@@ -48,7 +48,7 @@
 	async function send(event: SubmitEvent) {
 		event.preventDefault();
 		if ((event.submitter as HTMLButtonElement | null)?.value === 'password') {
-			await goto(page.url.pathname, { shallow: true, state: { step: 'password' } });
+			await goto(page.url.pathname, { state: { step: 'password' } });
 			return;
 		}
 		await finish(async () => {

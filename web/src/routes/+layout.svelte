@@ -3,9 +3,10 @@
 	import '../app.css';
 	import { onMount } from 'svelte';
 	import { isRedirect } from '@sveltejs/kit';
-	import { afterNavigate, goto } from '$app/navigation';
+	import { afterNavigate, goto, refreshAll } from '$app/navigation';
 	import { navigating, page } from '$app/state';
 	import '#lib/display.svelte.ts';
+	import { focusTitle } from '#lib/focus.ts';
 	import { message } from '#lib/message.svelte.ts';
 	import Proof from '#lib/Proof.svelte';
 	import { proof } from '#lib/proof.svelte.ts';
@@ -22,9 +23,11 @@
 		if (navigating.to) return wait();
 	});
 
-	// Whoever does not see the page hears its title, and starts from there.
-	afterNavigate(({ type }) => {
-		if (type !== 'enter') document.querySelector('h1')?.focus({ preventScroll: true });
+	afterNavigate(({ type, to }) => {
+		if (type !== 'enter') focusTitle();
+		// The way back to a page that sends elsewhere, such as the sign-in, leaves the
+		// old address in the browser.
+		if (type === 'popstate') history.replaceState(history.state, '', to?.url);
 	});
 
 	/** An action of somebody who is not signed in any more. */
@@ -35,12 +38,16 @@
 	}
 </script>
 
-<svelte:window onunhandledrejection={signInFirst} />
+<!-- A page that the browser kept whole may belong to somebody who has left since. -->
+<svelte:window
+	onunhandledrejection={signInFirst}
+	onpageshow={({ persisted }) => persisted && refreshAll()}
+/>
 
 {@render children()}
 {#if proof.answer && page.data.user}<Proof user={page.data.user} />{/if}
 
-<p role="status">{message.text}</p>
+<p role="status">{#key message.count}{message.text}{/key}</p>
 
 <style>
 	p {

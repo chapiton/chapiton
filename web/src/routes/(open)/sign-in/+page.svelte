@@ -53,7 +53,7 @@
 				people = known();
 			}
 		}
-		await goto(page.url.href, { shallow: true, state: { step: 'form' } });
+		await goto(page.url.href, { state: { step: 'form' } });
 	}
 
 	async function withPassword() {

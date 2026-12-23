@@ -19,7 +19,7 @@
 
 	async function next() {
 		await checkCode(code);
-		await goto('/setup', { shallow: true, state: { step: 'account' } });
+		await goto('/setup', { state: { step: 'account' } });
 	}
 
 	async function enter(name: string, way: NewWayIn) {

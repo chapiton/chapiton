@@ -1,8 +1,11 @@
-/** Long enough to read a few words twice. */
-const SHOWN_MS = 8000;
+import { focusTitle } from '#lib/focus.ts';
 
-/** Drawn by the first layout. */
-export const message = $state({ text: '' });
+/** Drawn by the first layout. `count` makes the same words new: a screen reader
+ * would not read them again. */
+export const message = $state({ text: '', count: 0 });
+
+/** Long enough to read it twice, slowly. */
+const shownFor = (text: string) => Math.max(8000, 100 * text.length);
 
 let timer: ReturnType<typeof setTimeout>;
 
@@ -10,10 +13,9 @@ let timer: ReturnType<typeof setTimeout>;
  * this: somebody who looks away does not see the message. */
 export function say(text: string) {
 	message.text = text;
+	message.count++;
 	clearTimeout(timer);
-	timer = setTimeout(() => (message.text = ''), SHOWN_MS);
-	// The button that was pressed may be gone: the keyboard goes on from the title.
-	if (document.activeElement === document.body) {
-		document.querySelector('h1')?.focus({ preventScroll: true });
-	}
+	timer = setTimeout(() => (message.text = ''), shownFor(text));
+	// The button that was pressed may be gone.
+	focusTitle();
 }

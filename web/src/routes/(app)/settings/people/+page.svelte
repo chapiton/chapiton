@@ -45,7 +45,7 @@
 		({ code } = await invite({ name }));
 		asking = false;
 		await refreshAll();
-		await goto('/settings/people', { shallow: true, state: { step: 'link' } });
+		await goto('/settings/people', { state: { step: 'link' } });
 	}
 
 	const cancel = (id: number) =>

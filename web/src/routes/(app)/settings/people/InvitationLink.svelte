@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import { say } from '#lib/message.svelte.ts';
 	import { text } from '#lib/text/people.ts';
 	import Button from '#lib/ui/Button.svelte';
@@ -17,6 +18,8 @@
 
 	async function copy() {
 		problem = '';
+		// Gone first: the same sentence is only read again when it comes back.
+		await tick();
 		getSelection()?.selectAllChildren(block);
 		try {
 			// Browsers only have it through https. The other way is old, and works.

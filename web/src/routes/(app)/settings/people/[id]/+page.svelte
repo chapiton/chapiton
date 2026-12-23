@@ -23,7 +23,7 @@
 	const makeLink = () =>
 		work.run(async () => {
 			({ code } = await invite({ user: person.id }));
-			await goto(page.url.href, { shallow: true, state: { step: 'link' } });
+			await goto(page.url.href, { state: { step: 'link' } });
 		});
 
 	const setClosed = (closed: boolean) =>
