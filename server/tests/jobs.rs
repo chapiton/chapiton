@@ -511,6 +511,22 @@ async fn the_next_backup_is_always_planned() {
     until(&server, planned).await;
 }
 
+/// The runner looks at the queue each time that something ends or is asked.
+#[tokio::test]
+async fn a_plan_that_is_there_already_writes_nothing() {
+    let server = Server::start().await;
+    change(&server, "insert into library (name, created_at) values ('Livres', 0)").await;
+    let other = Connection::open(server.dir.path().join("test.db")).unwrap();
+    let version =
+        || -> i64 { other.pragma_query_value(None, "data_version", |row| row.get(0)).unwrap() };
+    let empty = version();
+    server.app.db.write(jobs::plan).await.unwrap();
+    let planned = version();
+    assert_ne!(planned, empty);
+    server.app.db.write(jobs::plan).await.unwrap();
+    assert_eq!(version(), planned);
+}
+
 #[tokio::test]
 async fn lists_of_jobs_have_pages_and_walk_an_index() {
     let server = Server::start().await;

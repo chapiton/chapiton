@@ -1,6 +1,6 @@
 -- Work that goes on without a client. It survives a restart.
 create table job (
-    id          integer primary key,
+    id          integer primary key autoincrement,
     kind        text    not null,
     -- What it works on. See the index below.
     key         text    not null default '',

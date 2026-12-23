@@ -33,7 +33,7 @@ use crate::{
     settings, text,
 };
 use matching::{Books, Library};
-use people::{Found, Owner, Written};
+use people::{Found, Written};
 use source::Source;
 
 /// People in one import.
@@ -304,15 +304,15 @@ async fn start(
     Ok((StatusCode::CREATED, last(State(app)).await?))
 }
 
-fn account_of(t: &rusqlite::Transaction, goal: Goal) -> Result<Owner> {
-    let id = match goal {
-        Goal::New { name, hash, role } => accounts::create_user(t, &name, &hash, role)?,
-        Goal::Account(id) => id,
-    };
-    let sql = "select id, created_at from user where id = ?1";
-    t.query_row(sql, [id], |row| Ok(Owner { id: row.get(0)?, created_at: row.get(1)? }))
-        .optional()?
-        .ok_or(Error::BadRequest("there is no such account"))
+fn account_of(t: &rusqlite::Transaction, goal: Goal) -> Result<i64> {
+    match goal {
+        Goal::New { name, hash, role } => accounts::create_user(t, &name, &hash, role),
+        Goal::Account(id) => {
+            let sql = "select id from user where id = ?1";
+            let known = t.query_row(sql, [id], |row| row.get(0)).optional()?;
+            known.ok_or(Error::BadRequest("there is no such account"))
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -404,17 +404,17 @@ async fn save(app: &App, import: &Import) -> Result<()> {
 }
 
 async fn bring(app: &App, task: &Task, source: &Source, import: &mut Import) -> Result<()> {
-    let people: Vec<(String, Owner)> = serde_json::from_value(task.payload.clone())?;
+    let people: Vec<(String, i64)> = serde_json::from_value(task.payload.clone())?;
     let mut books = Books::read(app, source, Some(task)).await?;
     import.libraries = std::mem::take(&mut books.libraries);
     import.left_out = std::mem::take(&mut books.left_out);
     let mut first_error = None;
     let all = people.len();
-    for (done, (id, owner)) in people.into_iter().enumerate() {
+    for (done, (id, account)) in people.into_iter().enumerate() {
         task.stop.check()?;
         let mut imported = Imported {
             id,
-            account: owner.id,
+            account,
             name: String::new(),
             written: Written::default(),
             left_out: people::LeftOut::default(),
@@ -425,7 +425,7 @@ async fn bring(app: &App, task: &Task, source: &Source, import: &mut Import) -> 
                 imported.name.clone_from(&person.name.text);
                 let mut found = Found::new(person, &books);
                 imported.left_out = std::mem::take(&mut found.left_out);
-                people::write(app, task, owner, found, &mut imported.written).await
+                people::write(app, task, account, found, &mut imported.written).await
             }
             Err(error) => Err(error),
         };

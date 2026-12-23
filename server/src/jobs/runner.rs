@@ -142,9 +142,9 @@ impl Jobs {
         self.rules().kinds.iter().copied().filter(free).collect()
     }
 
-    fn busy(&self) -> Vec<(i64, &'static str, String)> {
+    fn busy(&self) -> Vec<(&'static str, String)> {
         let active = self.0.active.borrow();
-        active.iter().map(|(id, job)| (*id, job.kind.name, job.key.clone())).collect()
+        active.values().map(|job| (job.kind.name, job.key.clone())).collect()
     }
 }
 
@@ -276,7 +276,7 @@ fn oldest(
     t: &Transaction,
     now: i64,
     mut free: Vec<&'static Kind>,
-    busy: &[(i64, &str, String)],
+    busy: &[(&str, String)],
 ) -> Result<Option<(i64, &'static Kind)>> {
     // Without this, looking for a light job would walk over all the heavy ones
     // that wait, each time.
@@ -300,8 +300,7 @@ fn oldest(
     let mut rows = statement.query([now])?;
     while let Some(row) = rows.next()? {
         let (id, name, key): (i64, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
-        // SQLite may give the number of a removed job to a new one.
-        let taken = busy.iter().any(|busy| busy.0 == id || (busy.1 == name && busy.2 == key));
+        let taken = busy.iter().any(|busy| busy.0 == name && busy.1 == key);
         if let Some(kind) = waiting.iter().find(|kind| kind.name == name && !taken) {
             return Ok(Some((id, kind)));
         }
