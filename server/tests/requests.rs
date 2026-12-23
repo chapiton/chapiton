@@ -2055,6 +2055,38 @@ async fn a_permission_is_for_the_site_of_today() {
     }
 }
 
+/// It was added again and got number 7, where an administrator says no. Then Prowlarr is
+/// installed again, and it has number 2 again, as on the day when they said yes.
+#[tokio::test]
+async fn a_permission_that_is_withdrawn_does_not_come_back_with_an_old_number() {
+    for is_forgotten in [false, true] {
+        let sites = [(1, "Harbour"), (2, "Quiet Pier")];
+        let world = World::without_a_program(on_sites(&[2]), &sites).await;
+        world.allow_private(2).await;
+        world.programs(|programs| programs.sites[1].0 = 7);
+        world.allow_private(7).await;
+        if is_forgotten {
+            world.forbid_private(7).await;
+        } else {
+            let rule = json!({ "programs": ["torbox"], "private_to_torbox": false });
+            let (status, _) = world.admin(Method::PUT, "/requests/trackers/7", rule).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+        world.programs(|programs| {
+            programs.sites[1].0 = 2;
+            programs.allowed.clear();
+        });
+        world.set("torbox").await;
+        world.search_again(&[1]).await;
+        world.next_job().await;
+        world.live(DAY).await;
+        assert_eq!(world.adds(), 0, "{is_forgotten}");
+        let (_, trackers) = world.admin(Method::GET, "/requests/trackers", Value::Null).await;
+        assert_eq!(trackers[1]["private_to_torbox"], false, "{is_forgotten}");
+        world.stop().await;
+    }
+}
+
 /// Only the content that the restore replaces knew that a private site has it too.
 #[tokio::test]
 async fn a_restore_forgets_no_private_torrent() {
