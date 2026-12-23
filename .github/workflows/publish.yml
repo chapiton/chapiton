@@ -1,0 +1,64 @@
+name: Publish
+
+# By hand, from the page of the actions, on the branch that holds the version of Cargo.toml.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency: publish
+
+jobs:
+  image:
+    name: Container image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      # To sign where the image comes from.
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A version never changes once somebody may have it, and there is no "latest": an older server refuses the
+      # database of a newer one, so nobody may change version without knowing it.
+      - name: Version
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          grep -q "$IMAGE:$version" compose.yaml || { echo "compose.yaml has another version than $version"; exit 1; }
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+          if docker manifest inspect "$IMAGE:$version" > /dev/null; then
+            echo "$IMAGE:$version is already published"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Build
+        run: docker buildx create --use
+      - name: Try
+        run: |
+          docker buildx build --load --tag chapiton:test .
+          .github/try-image.sh chapiton:test
+      - name: Publish
+        id: publish
+        run: |
+          set -euo pipefail
+          docker buildx build --push --tag "$IMAGE:$VERSION" --platform linux/amd64,linux/arm64 \
+            --provenance mode=max --sbom true --metadata-file metadata.json \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.licenses=MIT" .
+          echo "digest=$(jq -r '."containerimage.digest"' metadata.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          push-to-registry: true
