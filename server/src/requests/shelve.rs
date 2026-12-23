@@ -37,6 +37,8 @@ pub enum Shelved {
     /// - `too_short`: a part of the book is missing, or it is another recording.
     /// - `too_long`: there is more than this book, or it is another recording.
     /// - `other_title`: its tags name another book.
+    /// - `doubtful_title`: its tags say the title with other words, or only the series. It may be
+    ///   another volume, that is as long as this one.
     /// - `other_author`: its tags name another author.
     /// - `several_books`: nobody can tell for sure which files are the book.
     /// - `unknown_book`: neither the files nor the catalogue say enough to recognise the book.

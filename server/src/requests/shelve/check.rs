@@ -138,8 +138,10 @@ impl Judge<'_> {
         }
         let has_asin = group.iter().all(|sound| self.known.is_asin(&sound.asin));
         let says = if has_asin { Says::ThisBook } else { self.title(group) };
-        if says == Says::AnotherBook {
-            return Err("other_title");
+        match says {
+            Says::AnotherBook => return Err("other_title"),
+            Says::Doubt => return Err("doubtful_title"),
+            Says::ThisBook | Says::Nothing => {}
         }
         if !has_asin && group.iter().any(|sound| self.known.are_others(&sound.authors)) {
             return Err("other_author");
@@ -187,7 +189,7 @@ impl Judge<'_> {
             albums.insert(title.to_owned());
         }
         let says: Vec<_> = albums.iter().map(|album| self.known.says(album)).collect();
-        let answers = [Says::AnotherBook, Says::ThisBook];
+        let answers = [Says::AnotherBook, Says::Doubt, Says::ThisBook];
         answers.into_iter().find(|answer| says.contains(answer)).unwrap_or(Says::Nothing)
     }
 
