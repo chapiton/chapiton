@@ -270,6 +270,37 @@ pub fn let_go(t: &Transaction, request: i64, remove_files: bool) -> Result<()> {
     Ok(())
 }
 
+/// The same, because an administrator says so. If the server died while the book
+/// was put in the library, something hidden is still there, and no other run of
+/// this request may come. The job gets the book: the request may be gone first.
+pub fn abandon(t: &Transaction, request: i64, remove_files: bool) -> Result<()> {
+    let sql = "select metadata from request where id = ?1
+         and exists (select 1 from download where request_id = ?1 and state = 'done')";
+    let book: Option<String> =
+        t.prepare_cached(sql)?.query_row([request], |row| row.get(0)).optional()?;
+    if let Some(book) = book {
+        let book = serde_json::from_str(&book)?;
+        jobs::enqueue(t, &SHELVE, &request.to_string(), &book, Duration::ZERO)?;
+    }
+    let_go(t, request, remove_files)
+}
+
+pub const OTHER_RELEASE: Error = Error::Conflict("another release was fetched meanwhile");
+
+/// A person looked at this download, and says that it is the book.
+pub fn trust(t: &Transaction, request: i64, release: &str) -> Result<()> {
+    let is_doubtful = "select 1 from request where id = ?1 and reason = 'to_check'";
+    if !t.prepare_cached(is_doubtful)?.exists([request])? {
+        return Err(Error::Conflict("nobody has to look at this request"));
+    }
+    let sql = "update download set trusted = 1
+         where request_id = ?1 and release_key = ?2 and state = 'done'";
+    match t.prepare_cached(sql)?.execute(params![request, release])? {
+        0 => Err(OTHER_RELEASE),
+        _ => go(t, request, State::Shelving),
+    }
+}
+
 /// For the administrator: nothing here will ever look at these files again.
 fn keep_files(t: &Transaction, title: &str, folder: &str, reason: &str) -> Result<()> {
     t.prepare_cached(
@@ -1201,6 +1232,7 @@ struct Fetched {
     release: String,
     folder: String,
     library_folder: i64,
+    trust: Trust,
 }
 
 enum Put {
@@ -1213,7 +1245,7 @@ async fn shelve(app: &App, task: &Task) -> Result<()> {
     let id = number(task);
     let opened = app.db.write(move |t| open_shelving(t, id)).await?;
     app.jobs.wake();
-    let Some((request, fetched)) = opened else { return Ok(()) };
+    let Some((request, fetched)) = opened else { return clean(app, task).await };
     let put = put_away(app, task, &request, &fetched).await;
     if put.is_err() {
         // An error that comes from being stopped says nothing.
@@ -1225,13 +1257,49 @@ async fn shelve(app: &App, task: &Task) -> Result<()> {
     };
     app.db.write(move |t| settle_shelving(t, &request, &fetched, put, is_strange)).await?;
     app.jobs.wake();
-    Ok(())
+    clean(app, task).await
+}
+
+/// Takes away what a run left in a library when the server died, once no other
+/// run of the request does it. The administrator may have changed the folder
+/// since, so it looks in each one.
+async fn clean(app: &App, task: &Task) -> Result<()> {
+    let (id, payload) = (number(task), task.payload.clone());
+    let Some((book, folders)) = app.db.read(move |c| left_over(c, id, payload)).await? else {
+        return Ok(());
+    };
+    let mut result = Ok(());
+    for folder in folders {
+        // The disk of one library may be away.
+        result = result.and((app.requests.rules().clean)(app, &book, folder).await);
+    }
+    result
+}
+
+/// The book, and the folders where a run may have left something of it.
+fn left_over(
+    connection: &Connection,
+    id: i64,
+    payload: Value,
+) -> Result<Option<(Wanted, Vec<i64>)>> {
+    let metadata: Option<Metadata> = if payload.is_null() {
+        let sql = "select metadata from request where id = ?1 and state <> 'shelving'";
+        let book: Option<String> =
+            connection.prepare_cached(sql)?.query_row([id], |row| row.get(0)).optional()?;
+        book.map(|book| serde_json::from_str(&book)).transpose()?
+    } else {
+        Some(serde_json::from_value(payload)?)
+    };
+    let Some(metadata) = metadata else { return Ok(None) };
+    let mut statement = connection.prepare_cached("select id from library_folder order by id")?;
+    let folders = statement.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(Some((Wanted { metadata, duration_ms: 0 }, folders)))
 }
 
 fn open_shelving(t: &Transaction, id: i64) -> Result<Option<(Request, Fetched)>> {
     let Some(request) = open(t, id, State::Shelving)? else { return Ok(None) };
     let mut statement = t.prepare_cached(
-        "select id, program, remote_id, release_key, folder from download
+        "select id, program, remote_id, release_key, folder, trusted from download
          where request_id = ?1 and state = 'done' order by id desc limit 1",
     )?;
     let mut rows = statement.query([id])?;
@@ -1246,6 +1314,7 @@ fn open_shelving(t: &Transaction, id: i64) -> Result<Option<(Request, Fetched)>>
         release: row.get(3)?,
         folder: row.get(4)?,
         library_folder: 0,
+        trust: if row.get(5)? { Trust::Person } else { Trust::Nobody },
     };
     // Somebody added it by hand, or the server stopped just after it was there.
     if let Some(item) = editions::in_library(t, &request.book)? {
@@ -1287,9 +1356,8 @@ async fn put_away(app: &App, task: &Task, request: &Request, fetched: &Fetched) 
         }
     };
     let shelve = app.requests.rules().shelve;
-    let shelved =
-        shelve(app, task, &source, &request.book, fetched.library_folder, Trust::Nobody).await?;
-    Ok(Put::Shelved(shelved))
+    let (book, folder) = (&request.book, fetched.library_folder);
+    Ok(Put::Shelved(shelve(app, task, &source, book, folder, fetched.trust).await?))
 }
 
 fn library_folders(connection: &Connection) -> Result<Vec<PathBuf>> {
@@ -1318,6 +1386,7 @@ fn settle_shelving(
         Ok(Put::Shelved(Shelved::Refused(reason))) => {
             return next_release(t, request, &fetched.release, reason);
         }
+        // It stays where it is. The person who asked does not read the reason.
         Ok(Put::Shelved(Shelved::Doubtful(reason))) => {
             return stop(t, request.id, "to_check", &json!({ "reason": reason }));
         }

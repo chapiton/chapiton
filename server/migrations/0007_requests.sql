@@ -113,6 +113,8 @@ create table download (
                      'done',
                      -- Nobody wants it any more, and the program does not know.
                      'leaving')),
+    -- An administrator looked at it and said that it is the book.
+    trusted      integer not null default 0,
     -- How many times the program was asked before it said yes.
     tries        integer not null default 0,
     -- Of a whole one that leaves: an administrator does not want its files.

@@ -102,11 +102,13 @@ impl FromSql for State {
 }
 
 pub type Shelving<'a> = Pin<Box<dyn Future<Output = Result<Shelved>> + Send + 'a>>;
+pub type Cleaning<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
-/// The two decisions about a book, and the pace. The tests change them.
+/// What the tests change: the decisions about a book, and the pace.
 pub struct Rules {
     pub rank: fn(&Wanted, Vec<Release>) -> Vec<Ranked>,
     pub shelve: for<'a> fn(&'a App, &'a Task, &'a Path, &'a Wanted, i64, Trust) -> Shelving<'a>,
+    pub clean: for<'a> fn(&'a App, &'a Wanted, i64) -> Cleaning<'a>,
     /// Between two looks at the downloads while one of them moves.
     pub look: Duration,
 }
@@ -118,6 +120,7 @@ impl Default for Rules {
             shelve: |app, task, source, book, folder, trust| {
                 Box::pin(shelve::shelve(app, task, source, book, folder, trust))
             },
+            clean: |app, book, folder| Box::pin(shelve::clean(app, book, folder)),
             look: Duration::from_secs(30),
         }
     }
@@ -159,6 +162,7 @@ pub fn admin_routes() -> Router<App> {
         .route("/requests/{id}/accept", post(admin::accept))
         .route("/requests/{id}/refuse", post(admin::refuse))
         .route("/requests/{id}/retry", post(admin::retry))
+        .route("/requests/{id}/confirm", post(admin::confirm))
         .route("/requests/{id}/next", post(admin::next))
         .route("/requests/{id}/releases", get(admin::releases).post(admin::take))
         .route("/requests/settings", get(settings::show).put(settings::change))

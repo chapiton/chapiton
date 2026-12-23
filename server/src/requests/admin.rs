@@ -24,7 +24,12 @@ const MAX_WORD: usize = 500;
 
 macro_rules! list_sql {
     ($rest:literal) => {
-        concat!("select ", request_columns!(), ", detail, searches from request ", $rest)
+        concat!(
+            "select ",
+            request_columns!(),
+            ", detail, searches, release_key from request ",
+            $rest
+        )
     };
 }
 
@@ -53,6 +58,8 @@ pub struct Full {
     detail: Value,
     /// How many found nothing good.
     searches: i64,
+    /// The one that was fetched last, or empty. Names it to say what it is.
+    release_key: String,
     people: Vec<Person>,
     download: Option<Fetched>,
 }
@@ -107,6 +114,7 @@ fn read_full(connection: &Connection, row: &Row) -> rusqlite::Result<Full> {
         request: Shown::read(row)?,
         detail: serde_json::from_str(detail).unwrap_or_default(),
         searches: row.get(Shown::COLUMNS + 1)?,
+        release_key: row.get(Shown::COLUMNS + 2)?,
         people: people.collect::<rusqlite::Result<_>>()?,
         download,
     })
@@ -212,7 +220,7 @@ pub async fn refuse(
         State::Refused,
     ];
     let work = move |t: &Transaction| {
-        flow::let_go(t, id, false)?;
+        flow::abandon(t, id, false)?;
         t.execute("delete from found_release where request_id = ?1", [id])?;
         t.execute(
             "update request set state = 'refused', reason = '', detail = 'null', word = ?2,
@@ -316,7 +324,7 @@ pub async fn take(
         if t.prepare(is_current)?.exists(params![id, key])? {
             return Err(Error::Conflict("this release is the one that was fetched"));
         }
-        flow::let_go(t, id, false)?;
+        flow::abandon(t, id, false)?;
         t.execute(
             "update found_release set chosen = release_key = ?2, failures = 0 where request_id = ?1",
             params![id, key],
@@ -331,9 +339,21 @@ pub async fn take(
     change(&app, id, states, "this request does not look for a release", work).await
 }
 
+/// It is the right book, whatever its tags say. For one that waits for this.
+pub async fn confirm(
+    AppState(app): AppState<App>,
+    Path(id): Path<i64>,
+    Json(Choice { key }): Json<Choice>,
+) -> Result<StatusCode> {
+    let work = move |t: &Transaction| flow::trust(t, id, &key);
+    change(&app, id, &[State::Stopped], "nobody has to look at this request", work).await
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Wrong {
+    /// The one that the administrator saw. Another one may have come since.
+    key: String,
     /// Also those that qBittorrent has whole, and gives to others.
     #[serde(default)]
     remove_files: bool,
@@ -357,11 +377,14 @@ pub async fn next(
         if release.is_empty() {
             return Err(Error::Conflict("nothing was downloaded for this request"));
         }
+        if release != wrong.key {
+            return Err(flow::OTHER_RELEASE);
+        }
         if is_there {
             return Err(Error::Conflict("remove the book from the library first"));
         }
         flow::refuse_release(t, &asin, &release, "administrator")?;
-        flow::let_go(t, id, wrong.remove_files)?;
+        flow::abandon(t, id, wrong.remove_files)?;
         t.execute("update request set release_key = '', item_id = null where id = ?1", [id])?;
         flow::go(t, id, State::Searching)
     };
