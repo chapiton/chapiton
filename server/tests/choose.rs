@@ -569,6 +569,15 @@ fn a_subtitle_that_all_the_volumes_share() {
             ],
         );
     }
+    let part = book("en", "The Lantern, Part 2: A Story of Salt", "Ada Fields", "The Lantern#2");
+    check(
+        &part,
+        &[
+            ("Ada Fields - The Lantern, Part 2: A Story of Salt", Good, ""),
+            ("Ada Fields - The Lantern, Part 1: A Story of Salt", Wrong, "other_volume"),
+            ("Ada Fields - The Lantern: A Story of Salt", Doubtful, "volume_missing"),
+        ],
+    );
 }
 
 /// "The Lantern: A Thriller" is called "The Lantern" by everybody.

@@ -272,7 +272,11 @@ impl Book {
                     // The number of a series that has another name is not needed.
                     (None, None) => !self.volumes.contains(&mark.number),
                 };
-                self.may_be_shared |= mark.number != 100 && !is_needed && is_behind_series;
+                // A release always needs the part.
+                self.may_be_shared |= mark.kind == Kind::Volume
+                    && mark.number != 100
+                    && !is_needed
+                    && is_behind_series;
                 self.add_number(mark, is_needed);
             }
             self.is_pack |= (0..text.words.len())
