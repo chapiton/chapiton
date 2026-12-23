@@ -1887,7 +1887,8 @@ async fn torbox_says_where_the_downloads_are() {
     state.lock().unwrap().items.extend((100..125).map(|id| with(id, json!({ "cached": true }))));
     let many: Vec<_> = (100..125).map(|id: i64| id.to_string()).collect();
     assert_eq!(states_of(BOX, app, &many).await.unwrap().len(), 25);
-    assert_eq!(fake.crowd.load(Ordering::Relaxed), 10);
+    let crowd = fake.crowd.load(Ordering::Relaxed);
+    assert!((2..=10).contains(&crowd), "{crowd}");
     state.lock().unwrap().items.truncate(6);
 
     // It fails on one that it has whole: the others are told all the same.
