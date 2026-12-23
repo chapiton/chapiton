@@ -11,6 +11,7 @@
 	import Proof from '#lib/Proof.svelte';
 	import { proof } from '#lib/proof.svelte.ts';
 	import { start, wait } from '#lib/splash.ts';
+	import { isWritten, read } from '#lib/store.ts';
 	import { language } from '#lib/text/language.ts';
 	import type { LayoutProps } from './$types';
 
@@ -30,6 +31,19 @@
 		if (type === 'popstate') history.replaceState(history.state, '', to?.url);
 	});
 
+	/** A page that the browser kept whole may belong to somebody who has left since. */
+	function comeBack({ persisted }: PageTransitionEvent) {
+		if (persisted && page.data.user) refreshAll();
+	}
+
+	/** Another tab let somebody else in. What is done here would be done in their account. */
+	function follow(event: StorageEvent) {
+		const { user } = page.data;
+		if (user && isWritten(event, 'person') && read('person', user.id) !== user.id) {
+			location.reload();
+		}
+	}
+
 	/** An action of somebody who is not signed in any more. */
 	function signInFirst(event: PromiseRejectionEvent) {
 		if (!isRedirect(event.reason)) return;
@@ -38,11 +52,7 @@
 	}
 </script>
 
-<!-- A page that the browser kept whole may belong to somebody who has left since. -->
-<svelte:window
-	onunhandledrejection={signInFirst}
-	onpageshow={({ persisted }) => persisted && refreshAll()}
-/>
+<svelte:window onunhandledrejection={signInFirst} onpageshow={comeBack} onstorage={follow} />
 
 {@render children()}
 {#if proof.answer && page.data.user}<Proof user={page.data.user} />{/if}

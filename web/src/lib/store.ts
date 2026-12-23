@@ -11,6 +11,9 @@ export function read<T>(key: string, otherwise: T): T {
 	}
 }
 
+/** Whether another tab wrote this. */
+export const isWritten = (event: StorageEvent, key: string) => event.key === place(key);
+
 export function write(key: string, value: unknown) {
 	try {
 		localStorage.setItem(place(key), JSON.stringify(value));

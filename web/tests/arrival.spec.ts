@@ -307,6 +307,28 @@ test('a page that the browser kept asks again who is there', async ({ page, chap
 	await expect(page).toHaveURL('/sign-in?to=%2Frequests');
 });
 
+test('another tab lets somebody else in', async ({ page, chapiton }) => {
+	await setUp(page, chapiton);
+	await page.goto('/display');
+	const zoe = page.getByRole('button', { name: 'Zoé' });
+	const jeanne = page.getByRole('button', { name: 'Jeanne' });
+	await page.goto('/requests');
+	await expect(zoe).toBeVisible();
+	// The same person in two tabs changes nothing.
+	await page.evaluate(() => (document.body.dataset.same = 'yes'));
+	const other = await page.context().newPage();
+	await other.goto('/');
+	await expect(other.getByRole('button', { name: 'Zoé' })).toBeVisible();
+
+	await addJeanne(page, other);
+	await expect(page.locator('body')).toHaveAttribute('data-same', 'yes');
+	// The first page after a password.
+	await other.goto('/passkey');
+	await expect(jeanne).toBeVisible();
+	await expect(zoe).toBeHidden();
+	await expect(page).toHaveURL('/requests');
+});
+
 test('without a name, not a word about passkeys', async ({ page, chapiton }) => {
 	await page.goto(`${chapiton.bareOrigin}/setup`);
 	await page.getByLabel('Code du journal').fill(chapiton.code);

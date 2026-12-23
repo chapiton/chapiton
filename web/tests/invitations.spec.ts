@@ -206,6 +206,24 @@ test('a link that is opened while somebody is signed in', async ({ page, chapito
 	await expect(page.getByRole('button', { name: 'Jeanne' })).toBeVisible();
 });
 
+test('what was typed is still there in a page that the browser kept', async ({
+	page,
+	chapiton,
+	visitor
+}) => {
+	await setUp(page, chapiton);
+	await visitor.goto(linkOf(await invite(page, { name: 'Jeanne' })));
+	const name = visitor.getByLabel('Votre nom');
+	await name.fill('Jeanne Martin');
+	await visitor.evaluate(async () => {
+		dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+		// Longer than what the page would ask.
+		await fetch('/api/v1/setup').then((answer) => answer.text());
+		await new Promise((done) => setTimeout(done, 300));
+	});
+	await expect(name).toHaveValue('Jeanne Martin');
+});
+
 test('a new way in for the account that is open here', async ({ page, chapiton, visitor }) => {
 	await setUp(page, chapiton);
 	await addJeanne(page, visitor);
