@@ -5,7 +5,7 @@ use axum::{
     extract::{Path, State as AppState},
     http::StatusCode,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction};
 use serde::{Deserialize, Serialize};
 
 use super::{State, flow};
@@ -18,6 +18,7 @@ use crate::{
 
 const KEY: &str = "requests";
 const TRACKERS: &str = "requests.trackers";
+const TAKEN_BACK: &str = "requests.permissions_taken_back";
 const MAX_WAITING: i64 = 1000;
 /// A month.
 const MAX_STALLED_HOURS: i64 = 720;
@@ -110,6 +111,19 @@ fn chosen(connection: &Connection) -> Result<Vec<Chosen>> {
     Ok(settings::get(connection, TRACKERS)?.unwrap_or_default())
 }
 
+/// For a backup that takes the place of the database. An administrator may have
+/// withdrawn a permission since, and a private torrent on TorBox can cost its
+/// owner their account for ever. So they give each one again.
+pub fn take_permissions_back(t: &Transaction) -> Result<()> {
+    let mut all = chosen(t)?;
+    if all.iter().any(|one| one.private_to_torbox) {
+        all.iter_mut().for_each(|one| one.private_to_torbox = false);
+        settings::set(t, TRACKERS, &all)?;
+        settings::set(t, TAKEN_BACK, &true)?;
+    }
+    Ok(())
+}
+
 impl From<Chosen> for Rule {
     fn from(chosen: Chosen) -> Self {
         Self { programs: chosen.programs, private_to_torbox: chosen.private_to_torbox }
@@ -122,6 +136,9 @@ pub struct Shown {
     settings: Settings,
     /// Those that can be chosen.
     folders: Vec<Folder>,
+    /// A restore took back every permission to send private torrents to TorBox,
+    /// and nobody saved these settings since.
+    permissions_taken_back: bool,
 }
 
 #[derive(Serialize)]
@@ -139,7 +156,11 @@ fn shown(connection: &Connection) -> Result<Shown> {
     let folders = statement.query_map([], |row| {
         Ok(Folder { id: row.get(0)?, library: row.get(1)?, path: row.get(2)? })
     })?;
-    Ok(Shown { settings: read(connection)?, folders: folders.collect::<rusqlite::Result<_>>()? })
+    Ok(Shown {
+        settings: read(connection)?,
+        folders: folders.collect::<rusqlite::Result<_>>()?,
+        permissions_taken_back: settings::get(connection, TAKEN_BACK)?.unwrap_or_default(),
+    })
 }
 
 pub async fn show(AppState(app): AppState<App>) -> Result<Json<Shown>> {
@@ -161,6 +182,7 @@ pub async fn change(
         .db
         .write(move |t| {
             settings::set(t, KEY, &new)?;
+            settings::set(t, TAKEN_BACK, &false)?;
             let has_folder = folder(t)?.is_some();
             if new.folder.is_some() && !has_folder {
                 return Err(Error::BadRequest("this folder is not in a library"));

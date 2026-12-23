@@ -532,6 +532,16 @@ const ADD_BOOK: &str = "insert into item (library_id, title, sort_title, author,
 
 // --------------------------------------------------------------- World
 
+/// Never a real service.
+fn only_ask(server: &Server, address: &str) {
+    server.app.outside.fix(Fixed {
+        audible: Some(address.to_owned()),
+        torbox: address.to_owned(),
+        strangers: vec![address.trim_start_matches("http://").parse().unwrap()],
+        patience: Duration::from_secs(3),
+    });
+}
+
 struct World {
     server: Server,
     /// The disk of the books and of the downloads.
@@ -548,6 +558,37 @@ impl World {
     /// With Prowlarr and qBittorrent, and these releases on a public site.
     async fn start(releases: Vec<Known>) -> Self {
         Self::with(&["prowlarr", "qbittorrent"], releases).await
+    }
+
+    async fn back_up(&self) -> String {
+        let (status, backup) = self.admin(Method::POST, "/backups", Value::Null).await;
+        assert_eq!(status, StatusCode::CREATED);
+        backup["name"].as_str().unwrap().to_owned()
+    }
+
+    async fn restore(&mut self, name: &str) {
+        let path = format!("/backups/{name}/restore");
+        assert_eq!(self.admin(Method::POST, &path, Value::Null).await.0, StatusCode::OK);
+        self.sign_in().await;
+    }
+
+    /// With the server stopped: the data of another one, made of this backup.
+    fn restore_by_command(&self, name: &str) -> TempDir {
+        let data = TempDir::new().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_chapiton"))
+            .arg("restore")
+            .arg(self.server.dir.path().join("backups").join(name))
+            .env("CHAPITON_DATA", data.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        data
+    }
+
+    /// Nobody has a session after a restore.
+    async fn sign_in(&mut self) {
+        let session = self.server.app.db.write(|t| accounts::create_session(t, ADMIN, "test"));
+        self.server.admin = session.await.unwrap();
     }
 
     async fn with(services: &[&'static str], releases: Vec<Known>) -> Self {
@@ -568,12 +609,7 @@ impl World {
         let programs = Programs { releases, sites, disk, ..Default::default() };
         let programs = Arc::new(Mutex::new(programs));
         let address = play(Arc::clone(&programs)).await;
-        server.app.outside.fix(Fixed {
-            audible: Some(address.clone()),
-            torbox: address.clone(),
-            strangers: vec![address.trim_start_matches("http://").parse().unwrap()],
-            patience: Duration::from_secs(3),
-        });
+        only_ask(&server, &address);
         let path = books.to_str().unwrap().to_owned();
         server
             .app
@@ -1850,14 +1886,8 @@ async fn a_restore_never_removes_what_was_leaving_in_the_backup() {
             world.post(&format!("/requests/{id}/refuse"), json!({})).await;
         }
         world.change("update download set doubt_at = 5").await;
-        let (status, backup) = world.admin(Method::POST, "/backups", Value::Null).await;
-        assert_eq!(status, StatusCode::CREATED);
-        let name = backup["name"].as_str().unwrap();
-
-        let path = format!("/backups/{name}/restore");
-        assert_eq!(world.admin(Method::POST, &path, Value::Null).await.0, StatusCode::OK);
-        let session = world.server.app.db.write(|t| accounts::create_session(t, ADMIN, "test"));
-        world.server.admin = session.await.unwrap();
+        let name = world.back_up().await;
+        world.restore(&name).await;
         world.programs(|programs| programs.down.clear());
         world.until("not exists (select 1 from download)").await;
 
@@ -1866,6 +1896,8 @@ async fn a_restore_never_removes_what_was_leaving_in_the_backup() {
         assert_eq!(removals, 0, "{program}");
         let (_, kept) = world.admin(Method::GET, "/requests/files", Value::Null).await;
         let (line, own) = (&kept["items"][0], format!("/downloads/chapiton/{}", hash('a')));
+        let (_, settings) = world.admin(Method::GET, "/requests/settings", Value::Null).await;
+        assert_eq!(settings["permissions_taken_back"], false, "there was none");
         let place = if program == "torbox" { folder.to_str().unwrap() } else { &own };
         assert_eq!((&line["folder"], &line["reason"]), (&json!(place), &json!("shared")));
         assert_eq!(
@@ -1874,18 +1906,83 @@ async fn a_restore_never_removes_what_was_leaving_in_the_backup() {
         );
 
         // The same with the server stopped.
-        let data = world.media.path().join("another server");
-        let output = Command::new(env!("CARGO_BIN_EXE_chapiton"))
-            .arg("restore")
-            .arg(world.server.dir.path().join("backups").join(name))
-            .env("CHAPITON_DATA", &data)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let restored = Db::connect(&data.join("chapiton.db")).unwrap();
+        let data = world.restore_by_command(&name);
+        let restored = Db::connect(&data.path().join("chapiton.db")).unwrap();
         let sql = "select stays and doubt_at is null from download where state = 'leaving'";
         assert!(restored.query_row(sql, [], |row| row.get::<_, bool>(0)).unwrap());
     }
+}
+
+/// Its owner can lose their account for ever. Only the content that the restore
+/// replaces knew whether the permission still stood.
+#[tokio::test]
+async fn a_restore_gives_no_permission_to_send_a_private_torrent_to_torbox() {
+    let orders = [&["torbox"][..], &["torbox", "qbittorrent"], &["qbittorrent", "torbox"]];
+    for (programs, by_command) in orders.iter().flat_map(|one| [(*one, false), (*one, true)]) {
+        let mut private = known("Good one", 'a');
+        private.indexer = 2;
+        let mut world = World::with(&ALL_PROGRAMS, vec![private]).await;
+        let rule = |programs: &[&str], private| json!({ "programs": programs, "private_to_torbox": private });
+        let path = "/requests/trackers/2";
+        world.admin(Method::PUT, path, rule(&["torbox"], true)).await;
+        world.admin(Method::PUT, "/requests/settings", json!({ "max_waiting": 7 })).await;
+        world.programs(|programs| programs.down = vec!["torbox add"]);
+        world.ask(SALT).await;
+        world.until_reason("service").await;
+        world.admin(Method::PUT, path, rule(programs, true)).await;
+        let name = world.back_up().await;
+
+        world.admin(Method::PUT, path, rule(programs, false)).await;
+        world.change("delete from download; delete from request; delete from job").await;
+        let asked = world.programs(|programs| programs.count("torbox add"));
+        if by_command {
+            world.server = Server::on(world.restore_by_command(&name), "chapiton.db");
+            only_ask(&world.server, &world.address);
+            world.wake_up();
+            world.sign_in().await;
+        } else {
+            world.restore(&name).await;
+        }
+        world.programs(|programs| programs.down.clear());
+        world.next_job().await;
+        if programs.contains(&"qbittorrent") {
+            world.until_downloading('a').await;
+            assert_eq!(world.first().await["download"]["program"], "qbittorrent");
+        } else {
+            world.until("(select detail like '%private_torrent%' from request)").await;
+        }
+        assert_eq!(world.programs(|programs| programs.count("torbox add")), asked);
+
+        // The rest of what was chosen is still there, and the page says it.
+        let (_, trackers) = world.admin(Method::GET, "/requests/trackers", Value::Null).await;
+        let chosen = &trackers[1];
+        assert_eq!((&chosen["programs"], &chosen["chosen"]), (&json!(programs), &json!(true)));
+        assert_eq!(chosen["private_to_torbox"], false);
+        let shown = async || world.admin(Method::GET, "/requests/settings", Value::Null).await.1;
+        let settings = shown().await;
+        let is_said = |settings: &Value| settings["permissions_taken_back"].clone();
+        assert_eq!((&settings["max_waiting"], is_said(&settings)), (&json!(7), json!(true)));
+        // Until they are saved once.
+        let new = json!({ "max_waiting": 7 });
+        let (_, saved) = world.admin(Method::PUT, "/requests/settings", new).await;
+        assert_eq!((is_said(&saved), is_said(&shown().await)), (json!(false), json!(false)));
+    }
+}
+
+#[tokio::test]
+async fn what_torbox_has_is_only_followed_after_a_restore() {
+    let mut private = known("Good one", 'a');
+    private.indexer = 2;
+    let mut world = World::with(&ALL_PROGRAMS, vec![private]).await;
+    let rule = json!({ "programs": ["torbox", "qbittorrent"], "private_to_torbox": true });
+    world.admin(Method::PUT, "/requests/trackers/2", rule).await;
+    world.ask(SALT).await;
+    world.until_downloading('a').await;
+    let name = world.back_up().await;
+    world.restore(&name).await;
+    world.programs(|programs| programs.finish_item(50));
+    world.until_state("done").await;
+    assert_eq!((world.programs(|programs| programs.count("torbox add")), world.adds()), (1, 1));
 }
 
 // --------------------------------------------------------------- People

@@ -689,14 +689,10 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
             programs.push(program);
         }
     }
-    // Those before the one that was asked said no.
-    if let Some(at) = programs.iter().position(|program| Some(*program) == found.asked) {
-        programs.drain(..at);
-    }
-    let Some(last) = programs.last().copied() else {
+    if programs.is_empty() {
         let service = rule.programs.last().map_or(Service::Qbittorrent, |one| one.service());
         return Ok(Step::Unusable((service, Problem::NotSet)));
-    };
+    }
     let torrent = match prowlarr::torrent(app, &found.link).await {
         Ok(torrent) => torrent,
         Err(Error::Outside(service, problem)) => {
@@ -704,14 +700,20 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
         }
         Err(error) => return Err(error),
     };
-    let (mut refusal, mut is_too_private) = (None, false);
+    let private = private_to_torbox(&rule);
+    if (torrent.is_private() || found.private) && private == PrivateToTorbox::Refused {
+        programs.retain(|program| *program != Program::Torbox);
+    }
+    // Those before the one that was asked said no. If TorBox was asked and may
+    // not have it any more, all the others are asked again.
+    if let Some(at) = programs.iter().position(|program| Some(*program) == found.asked) {
+        programs.drain(..at);
+    }
+    let Some(last) = programs.last().copied() else {
+        return Ok(Step::Unusable((Service::Torbox, Problem::PrivateTorrent)));
+    };
+    let mut refusal = None;
     for program in programs {
-        let private = private_to_torbox(&rule);
-        let is_private = torrent.is_private() || found.private;
-        if program == Program::Torbox && is_private && private == PrivateToTorbox::Refused {
-            is_too_private = true;
-            continue;
-        }
         match add(app, request, &found, program, &torrent, private).await? {
             Added::Ended => return Ok(Step::Ended),
             Added::No { service, problem, tries } => {
@@ -726,7 +728,6 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
     }
     match refusal {
         Some((service, problem)) => blame(app, request, &found, service, problem).await,
-        None if is_too_private => Ok(Step::Unusable((Service::Torbox, Problem::PrivateTorrent))),
         None => Ok(Step::Ended),
     }
 }

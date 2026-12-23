@@ -108,8 +108,12 @@ impl Server {
 
     /// As it is when it first starts: without any account.
     pub fn empty() -> Self {
-        let dir = TempDir::new().unwrap();
-        let app = App::new(Db::open(&dir.path().join("test.db")).unwrap().0, dir.path());
+        Self::on(TempDir::new().unwrap(), "test.db")
+    }
+
+    /// On a database of this folder, which may be there already.
+    pub fn on(dir: TempDir, database: &str) -> Self {
+        let app = App::new(Db::open(&dir.path().join(database)).unwrap().0, dir.path());
         let router = http::router(app.clone(), vec!["books.example.org".to_owned()]);
         Self { app, admin: String::new(), listener: String::new(), router, dir }
     }

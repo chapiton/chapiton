@@ -366,6 +366,7 @@ pub fn prepare(backup: &Path, folder: &Path) -> Result<Part> {
     let t = copy.transaction()?;
     skip_given_numbers(&t)?;
     requests::keep_what_was_leaving(&t)?;
+    requests::take_permissions_back(&t)?;
     // The disk went on without this database, and its covers are not in it.
     scan::queue(&t, None, Duration::ZERO)?;
     t.commit()?;

@@ -147,7 +147,8 @@ library, and that a small home machine does not notice.
   it finds lose the end `-daily` of their name: the server never deletes them.
 - The database and its copies hold password hashes: only their owner can read them (0600).
 - **A file of a backup is kept like a password**, also one that was downloaded. It holds the keys and the password of
-  Prowlarr, qBittorrent and TorBox in clear text, so that a restore brings everything back.
+  Prowlarr, qBittorrent and TorBox in clear text, so that a restore brings everything back, except the permissions to
+  send private torrents to TorBox: an administrator gives them again.
 - A file that comes from elsewhere is never used as it is: only its rows are written in new tables. This also brings it
   to the version of the server.
 - A restore is one transaction of the writer. Before it, the requests that run are dropped, as if their clients had
@@ -271,6 +272,8 @@ into the library. `people.rs` and `admin.rs` are the addresses.
 - **A restore removes nothing.** What was leaving in the backup may have been asked for again since, and only the
   content that was replaced knew it. So `prepare` marks it (`flow::keep_what_was_leaving`): it stays in its program,
   whole or not, and in `kept_files`. The rest goes on from the backup. At worst a book is fetched twice.
+- **A restore takes back every permission to send private torrents to TorBox** (`settings::take_permissions_back`): it
+  may have been withdrawn since, and the owner can lose their account for ever. What TorBox has is only followed.
 - **The folder of qBittorrent is found by its end**, because another container names it in another way (`folders.rs`).
   The own folder of a torrent needs both of its names. If somebody moved a torrent, only its own files are taken. A
   folder that others share, or two that match, need a person.

@@ -38,6 +38,7 @@ pub use admin::{ALL, BY_STATE, KEPT, TO_DO};
 pub use editions::{IN_LIBRARY, IN_REQUESTS};
 pub use flow::{SEARCH, SHELVE, WATCH, keep_what_was_leaving, plan};
 pub use people::MINE;
+pub use settings::take_permissions_back;
 
 use crate::{Result, app::App, jobs::Task, metadata::Metadata, services::prowlarr::Release};
 use choose::Ranked;
