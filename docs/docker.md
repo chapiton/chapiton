@@ -114,7 +114,7 @@ close it. `"127.0.0.1:7733:7733"` is only for this machine, and is what a proxy 
 ## How much memory it takes
 
 With 10,000 books, `docker stats` says about 13 MiB at rest and 15 MiB after 16 people read the library at the same
-time. The server itself holds 2 MiB of this at rest and 4 after them. The rest is its program and its database, which
+time. The server itself holds 2 MiB of this at rest and 5 after them. The rest is its program and its database, which
 Linux keeps in memory because nobody else needs the room, and takes back when somebody does. The figure can be as low as
 4 MiB, if another container had read the same program before.
 
