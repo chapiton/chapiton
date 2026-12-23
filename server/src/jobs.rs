@@ -107,22 +107,24 @@ pub fn enqueue(
     delay: Duration,
 ) -> Result<bool> {
     let now = now_ms();
+    let (run_at, payload) = (now + delay.as_millis() as i64, payload.to_string());
     let waits = t
         .prepare_cached("select 1 from job where kind = ?1 and key = ?2 and state = 'queued'")?
         .exists([kind.name, key])?;
-    t.prepare_cached(
-        "insert into job (kind, key, payload, run_at, created_at) values (?1, ?2, ?3, ?4, ?5)
-         on conflict (kind, key) where state = 'queued'
-         do update set run_at = min(run_at, excluded.run_at), payload = excluded.payload
-             where excluded.run_at < run_at or excluded.payload <> payload",
-    )?
-    .execute(params![
-        kind.name,
-        key,
-        payload.to_string(),
-        now + delay.as_millis() as i64,
-        now
-    ])?;
+    if waits {
+        // Not an insert with "on conflict": it would take a number, and write,
+        // each time that the runner looks at the queue.
+        t.prepare_cached(
+            "update job set run_at = min(run_at, ?3), payload = ?4
+             where kind = ?1 and key = ?2 and state = 'queued' and (?3 < run_at or ?4 <> payload)",
+        )?
+        .execute(params![kind.name, key, run_at, payload])?;
+    } else {
+        t.prepare_cached(
+            "insert into job (kind, key, payload, run_at, created_at) values (?1, ?2, ?3, ?4, ?5)",
+        )?
+        .execute(params![kind.name, key, payload, run_at, now])?;
+    }
     Ok(!waits)
 }
 

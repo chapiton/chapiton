@@ -1858,6 +1858,38 @@ async fn only_an_administrator_touches_the_libraries() {
     assert_eq!(cover.status, StatusCode::OK);
 }
 
+/// The library gets another folder while a scan reads a book of the first one.
+#[tokio::test]
+async fn a_scan_writes_nothing_in_a_folder_that_it_did_not_read() {
+    let home = Home::new().await;
+    home.add("Le Phare/1.mp3", PLAIN);
+    home.add("Le Phare/cover.jpg", picture(9, 9));
+    settle(&home.root);
+    let covers = home.server.dir.path().join("covers");
+    let (sender, first) = tokio::sync::oneshot::channel();
+    let app = home.server.app.clone();
+    let change = tokio::spawn(async move {
+        let work = app.db.write(move |t| {
+            sender.send(()).unwrap();
+            let end = SystemTime::now() + Duration::from_secs(10);
+            while !covers.exists() {
+                assert!(SystemTime::now() < end, "the scan does not read the book");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            t.execute("delete from library_folder", [])?;
+            let new = "insert into library_folder (library_id, path) values (1, '/elsewhere')";
+            Ok(t.execute(new, [])?)
+        });
+        work.await.unwrap()
+    });
+    first.await.unwrap();
+    let (key, stop) = (home.library.to_string(), Stop::default());
+    let task = Task { id: 0, key, payload: Value::Null, stop };
+    (scan::LIBRARY.run)(home.server.app.clone(), task).await.unwrap();
+    assert_eq!(change.await.unwrap(), 1);
+    assert_eq!(home.books().await, []);
+}
+
 #[tokio::test]
 async fn a_library_is_made_of_folders() {
     let home = Home::new().await;

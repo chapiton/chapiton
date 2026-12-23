@@ -16,7 +16,7 @@ use crate::{
     Error, Result,
     accounts::{Role, User},
     app::{App, now_ms},
-    catalog::{Item, item_columns},
+    catalog::{Item, Removal, item_columns},
     db::Db,
     metadata::{self, Metadata},
 };
@@ -342,35 +342,18 @@ fn remember(
     Ok(())
 }
 
-#[derive(Deserialize)]
-pub struct Removal {
-    /// The person who asks knows that others lose their place in the book.
-    #[serde(default)]
-    lose_positions: bool,
-}
-
 pub async fn remove(
     State(db): State<Db>,
     Path(id): Path<i64>,
     Query(removal): Query<Removal>,
 ) -> Result<StatusCode> {
     db.write(move |t| {
-        let (missing, listened): (bool, bool) = t
-            .query_row(
-                "select missing_at is not null,
-                     exists (select 1 from progress where item_id = item.id)
-                 from item where id = ?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
-            .ok_or(Error::NotFound)?;
-        if !missing {
+        let sql = "select missing_at is not null from item where id = ?1";
+        let missing: Option<bool> = t.query_row(sql, [id], |row| row.get(0)).optional()?;
+        if !missing.ok_or(Error::NotFound)? {
             return Err(Error::Conflict("the files of this book are still there"));
         }
-        if listened && !removal.lose_positions {
-            return Err(Error::Conflict("people have a position in this book"));
-        }
+        removal.check(t, "id", id)?;
         t.execute("delete from item where id = ?1", [id])?;
         metadata::clean(t)
     })
