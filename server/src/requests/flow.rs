@@ -101,16 +101,17 @@ const BLIND_MS: i64 = 15 * MINUTE;
 
 /// Makes sure that nothing is forgotten: every state that goes on by itself has
 /// its job. That is so already, unless somebody removed the job or it was given
-/// up, for example because it crashed the server three times.
+/// up, for example because it crashed the server three times. Or the clock was
+/// ahead when its date was written: none is further away than the longest pause.
 pub fn plan(t: &Transaction) -> Result<()> {
     let is_followed: bool = t
         .prepare_cached(
             "select not exists
                  (select 1 from download where state in ('active', 'leaving'))
-             or exists (select 1 from job where state = 'queued' and kind = ?1)
+             or exists (select 1 from job where state = 'queued' and kind = ?1 and run_at <= ?2)
              or exists (select 1 from job where state = 'running' and kind = ?1)",
         )?
-        .query_row([WATCH.name], |row| row.get(0))?;
+        .query_row(params![WATCH.name, now_ms() + HOUR], |row| row.get(0))?;
     if !is_followed {
         // One that failed again and again may take the server down each time.
         let has_failed = t
@@ -121,16 +122,21 @@ pub fn plan(t: &Transaction) -> Result<()> {
         let delay = Duration::from_secs(if has_failed { 60 * 60 } else { 0 });
         jobs::enqueue(t, &WATCH, "", &Value::Null, delay)?;
     }
-    for (state, kind) in [(State::Searching, &SEARCH), (State::Shelving, &SHELVE)] {
+    for (state, kind, longest) in [
+        (State::Searching, &SEARCH, LONGEST_SEARCH_PAUSE),
+        (State::Shelving, &SHELVE, LONGEST_PAUSE),
+    ] {
         let mut statement = t.prepare_cached(
             "select id, updated_at from request where state = ?1
                  and not exists (select 1 from job
-                     where state = 'queued' and kind = ?2 and key = cast(request.id as text))
+                     where state = 'queued' and kind = ?2 and key = cast(request.id as text)
+                         and run_at <= ?3)
                  and not exists (select 1 from job
                      where state = 'running' and kind = ?2 and key = cast(request.id as text))",
         )?;
-        let rows =
-            statement.query_map(params![state, kind.name], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let rows = statement.query_map(params![state, kind.name, now_ms() + longest], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
         for (id, since) in rows.collect::<rusqlite::Result<Vec<(i64, i64)>>>()? {
             let given_up: Option<String> = t
                 .prepare_cached(
@@ -1108,7 +1114,8 @@ fn settle(t: &Transaction, one: &Followed, answer: &Download, stalled: i64) -> R
     let has_moved = answer.progress > one.progress || answer.state == Progress::Waiting;
     let moved_at = if has_moved { now } else { (one.moved_at + unseen).min(now) };
     let doubt_at = match answer.state {
-        Progress::Gone | Progress::Failed => Some(one.doubt_at.unwrap_or(now)),
+        // The clock may have been ahead.
+        Progress::Gone | Progress::Failed => Some(one.doubt_at.unwrap_or(now).min(now)),
         _ => None,
     };
     let is_there = answer.state != Progress::Gone;

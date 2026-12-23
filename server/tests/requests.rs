@@ -9,7 +9,7 @@ mod common;
 
 use std::{
     collections::HashMap,
-    fs, io,
+    fs, io, mem,
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex, Once},
@@ -1622,6 +1622,42 @@ async fn a_download_that_is_cut_at_its_start_is_made_once() {
     world.until_state("downloading").await;
     assert_eq!(world.one::<i64>("select count(*) from download").await, 1);
     assert_eq!(world.programs(|programs| programs.torrents.len()), 1);
+}
+
+/// A small machine may start with a wrong clock, and correct it later.
+#[tokio::test]
+async fn a_date_from_a_clock_that_was_ahead_holds_nothing_back() {
+    let world = World::start(vec![]).await;
+    // The job may run at this moment: then its next run gets the wrong date.
+    let ahead = async |kind: &'static Kind| {
+        let sql =
+            "update job set run_at = run_at + 315360000000 where state = 'queued' and kind = ?1";
+        let start = Instant::now();
+        while world.server.app.db.write(|t| Ok(t.execute(sql, [kind.name])?)).await.unwrap() == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "{} never waits", kind.name);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    world.ask(SALT).await;
+    world.until_reason("nothing").await;
+    ahead(&SEARCH).await;
+    world.programs(|programs| programs.releases.push(known("Good one", 'a')));
+    world.server.app.jobs.wake();
+    world.until_downloading('a').await;
+
+    let torrents = world.programs(|programs| mem::take(&mut programs.torrents));
+    world.until("(select doubt_at is not null from download)").await;
+    world.change("update download set doubt_at = doubt_at + 315360000000").await;
+    world.until("(select doubt_at <= seen_at from download)").await;
+
+    // It is still looked at as long as it is not back.
+    ahead(&WATCH).await;
+    world.programs(|programs| {
+        programs.torrents = torrents;
+        programs.finish('a');
+    });
+    world.server.app.jobs.wake();
+    world.until_state("done").await;
 }
 
 /// The owner gave their own torrent our category by mistake, before the request.
