@@ -1,5 +1,5 @@
 import { ApiError } from '#lib/api/client.ts';
-import { UnusedPasskey } from '#lib/passkeys.ts';
+import { PasskeyElsewhere, UnusedPasskey } from '#lib/passkeys.ts';
 import { inLanguage } from './language.ts';
 
 export const app = 'Chapiton';
@@ -40,6 +40,8 @@ export const text = inLanguage({
 			'Le disque du serveur est plein. Prévenez la personne qui s’occupe de Chapiton chez vous.',
 		broken: 'Cela n’a pas marché. Réessayez dans un instant.',
 		hasPasskey: 'Cet appareil a déjà une clé d’accès pour vous. Il n’y a rien à faire.',
+		keyIsElsewhere: (addresses: string) =>
+			`La clé d’accès de cet appareil a été faite pour une autre adresse : ${addresses}. Entrez à cette adresse, ou ici avec un mot de passe.`,
 		tooManyKeys: 'Vous avez déjà 20 clés d’accès. Retirez-en une, puis réessayez.',
 		keyIsKnown: 'Cette clé d’accès ouvre déjà un compte. Vous pouvez entrer avec elle.',
 		keyStays:
@@ -86,6 +88,8 @@ export const text = inLanguage({
 		diskFull: 'The disk of the server is full. Tell the person who looks after Chapiton.',
 		broken: 'This did not work. Try again in a moment.',
 		hasPasskey: 'This device already has a passkey for you. There is nothing to do.',
+		keyIsElsewhere: (addresses) =>
+			`The passkey of this device was made for another address: ${addresses}. Sign in at this address, or here with a password.`,
 		tooManyKeys: 'You already have 20 passkeys. Remove one, then try again.',
 		keyIsKnown: 'This passkey already opens an account. You can sign in with it.',
 		keyStays:
@@ -104,6 +108,7 @@ export const text = inLanguage({
 /** The sentence for an error that the caller did not expect. */
 export function failure(error: unknown): string {
 	if (error instanceof DOMException && error.name === 'InvalidStateError') return text.hasPasskey;
+	if (error instanceof PasskeyElsewhere) return text.keyIsElsewhere(error.addresses);
 	if (error instanceof UnusedPasskey) {
 		const why = error.reason === 'too_many' ? text.tooManyKeys : text.broken;
 		return `${why} ${text.keyStays}`;

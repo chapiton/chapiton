@@ -389,6 +389,29 @@ test('a proof without a passkey for this address', async ({ page, chapiton }) =>
 	await expect(byPasskey).toBeHidden();
 });
 
+test('a passkey of this device for another port of the same host', async ({ page, chapiton }) => {
+	const device = await addAuthenticator(page);
+	await setUp(page, chapiton);
+	await page.goto('/account');
+	await addPasskey(page);
+	const add = page.getByRole('button', { name: 'Ajouter une clé d’accès' });
+	await add.click();
+	await expect(page.getByText('Cet appareil a déjà une clé d’accès pour vous')).toBeVisible();
+
+	// The same one, made at two other addresses as far as the server knows.
+	const [here] = await call<{ origin: string }[]>(page, 'GET', '/me/passkeys');
+	const made = ['http://localhost:1', 'https://livres.example.org'];
+	await page.route('**/api/v1/me/passkeys', (route) =>
+		route.fulfill({ json: made.map((origin, id) => ({ ...here, id, origin })) })
+	);
+	await add.click();
+	const sentence = page.getByRole('alert').filter({ hasText: 'pour une autre adresse' });
+	// Only the one that the device could have taken for this one.
+	await expect(sentence).toContainText('http://localhost:1. Entrez à cette adresse');
+	await expect(page.getByText('Il n’y a rien à faire')).toBeHidden();
+	expect(await device.names()).toEqual(['Zoé']);
+});
+
 test('a name that is taken leaves no passkey behind', async ({ page, chapiton, visitor }) => {
 	await setUp(page, chapiton);
 	const device = await addAuthenticator(visitor);

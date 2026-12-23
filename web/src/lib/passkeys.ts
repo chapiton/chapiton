@@ -1,5 +1,12 @@
 import { isRedirect } from '@sveltejs/kit';
-import { addPasskey, myChallenge, proofEnds, type Challenge, type User } from '#lib/api/account.ts';
+import {
+	addPasskey,
+	myChallenge,
+	passkeys,
+	proofEnds,
+	type Challenge,
+	type User
+} from '#lib/api/account.ts';
 import { ApiError } from '#lib/api/client.ts';
 import { device } from '#lib/device.ts';
 import { remember } from '#lib/known.ts';
@@ -127,6 +134,29 @@ export const rename = (handle: string, name: string) =>
 		displayName: name
 	}).catch(() => {});
 
+/** The passkey that this device has for them opens this server at another address. */
+export class PasskeyElsewhere extends Error {
+	readonly addresses: string;
+
+	constructor(addresses: string) {
+		super('the passkey of this device is for another address');
+		this.addresses = addresses;
+	}
+}
+
+/** To the device, two ports of one host are the same place: it refuses a second passkey
+ * there. To the server they are two addresses. */
+async function lookElsewhere(refusal: unknown): Promise<never> {
+	if (refusal instanceof DOMException && refusal.name === 'InvalidStateError') {
+		const origins = new Set((await passkeys()).map(({ origin }) => origin));
+		const sameHost = [...origins].filter((one) => new URL(one).hostname === location.hostname);
+		if (sameHost.length > 0 && !origins.has(location.origin)) {
+			throw new PasskeyElsewhere(sameHost.join(', '));
+		}
+	}
+	throw refusal;
+}
+
 /** The server gives five minutes to make a passkey, and may want a proof after them. */
 const TO_MAKE_ONE_MS = 5 * 60_000;
 
@@ -134,7 +164,7 @@ const TO_MAKE_ONE_MS = 5 * 60_000;
  * device keeps the passkey even when the server refuses it. */
 export async function addMine(user: User) {
 	if ((await proofEnds()) < Date.now() + TO_MAKE_ONE_MS) await askForProof();
-	const passkey = await create(user.name, await myChallenge());
+	const passkey = await create(user.name, await myChallenge()).catch(lookElsewhere);
 	try {
 		await addPasskey(passkey);
 	} catch (error) {
