@@ -249,12 +249,13 @@ fn open_other(file: &Source, picture: bool, stop: &Stop) -> Result<Sound> {
     let kind = probe.file_type().ok_or(BROKEN)?;
     // Sound that can be played stays, even if its tags are damaged or huge.
     let options = ParseOptions::new;
-    for options in [options().read_cover_art(picture), options().read_cover_art(false)] {
-        if let Ok(sound) = read_other(file, kind, options, picture, stop) {
+    for picture in [picture, false] {
+        if let Ok(sound) = read_other(file, kind, options().read_cover_art(picture), picture, stop)
+        {
             return Ok(sound);
         }
     }
-    read_other(file, kind, options().read_tags(false), picture, stop)
+    read_other(file, kind, options().read_tags(false), false, stop)
 }
 
 fn read_other(
@@ -265,6 +266,14 @@ fn read_other(
     stop: &Stop,
 ) -> Result<Sound> {
     let mut reader = Limited::new(file)?;
+    if picture {
+        // The library keeps a picture twice, and four times when it is text.
+        reader.bytes = match kind {
+            FileType::Flac => cover::MAX_MEMORY / 2,
+            FileType::Opus | FileType::Vorbis => cover::MAX_MEMORY / 4,
+            _ => MAX_READ,
+        };
+    }
     let mut sound = Sound::default();
     match kind {
         FileType::Flac => {
