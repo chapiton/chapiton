@@ -1,10 +1,42 @@
 //! Which release is the right one for a book. Nothing here reads the network or
 //! the database.
+//!
+//! A wrong book is worse than no book. So a release is `Good` only when nothing
+//! speaks against it: its title says the book, the author and nothing that
+//! nobody can explain, and its size may be the one of this recording.
 
+mod book;
+mod title;
+mod words;
+
+use std::{cmp::Reverse, collections::HashMap, ops::RangeInclusive};
+
+use self::{
+    book::{Book, language},
+    title::{Author, Number, Reading, Title},
+    words::Sense,
+};
 use super::Wanted;
 use crate::services::prowlarr::Release;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// In kbit/s. Nobody can listen to less, so it is not the whole book.
+const LEAST: i64 = 20;
+/// No spoken book needs more: something else is with it.
+const MOST: i64 = 400;
+/// Where a voice sounds good and the files stay small.
+const GOOD: RangeInclusive<i64> = 48..=160;
+/// The bitrate that a title says may be this many times the one of the files,
+/// or the opposite: some readers are slow, and files also hold pictures.
+const DIFFERENCE: i64 = 2;
+/// How long a book lasts at least, when the catalogue does not say it.
+const SHORTEST_MS: i64 = 30 * 60 * 1000;
+/// With as many people who share it, a release comes fast.
+const MANY_SEEDERS: i64 = 5;
+
+/// The reason that `rank` looks at again, once it knows the other releases.
+const PACK: &str = "pack";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Verdict {
     /// The only one that is taken without a person.
     Good,
@@ -16,11 +48,276 @@ pub enum Verdict {
 pub struct Ranked {
     pub release: Release,
     pub verdict: Verdict,
-    /// Words that the page turns into sentences.
+    /// Words that the page turns into sentences. First those that speak against
+    /// the release, then those that only describe it.
     pub reasons: Vec<&'static str>,
 }
 
 /// From the best to the worst.
-pub fn rank(_book: &Wanted, _releases: Vec<Release>) -> Vec<Ranked> {
-    todo!("agent/choose")
+pub fn rank(book: &Wanted, releases: Vec<Release>) -> Vec<Ranked> {
+    let wanted = Book::new(book);
+    let read = |release: Release| (Reading::new(&release.title, &wanted), release);
+    let releases: Vec<_> = releases.into_iter().map(read).collect();
+
+    // What each site speaks when it does not name the language.
+    let mut habits: HashMap<i64, Vec<&str>> = HashMap::new();
+    for (reading, release) in releases.iter().filter(|(reading, _)| reading.languages.is_empty()) {
+        habits.entry(release.indexer_id).or_default().extend(&reading.speaks);
+    }
+    let judge = |(reading, release): (Reading, Release)| {
+        let habits = habits.get(&release.indexer_id).map_or(&[][..], Vec::as_slice);
+        let mut opinion = Opinion::default();
+        opinion.read_kind(&reading);
+        opinion.read_name(&wanted, &reading);
+        opinion.read_volume(&wanted, &reading);
+        opinion.read_language(&wanted, &reading, &language(&release.site_language), habits);
+        opinion.read_size(book.duration_ms, &reading, &release);
+        opinion.describe(book.duration_ms, &reading, &release);
+        (opinion, release)
+    };
+    let mut judged: Vec<_> = releases.into_iter().map(judge).collect();
+    // All the volumes at once are a choice only when there is no other one.
+    if judged.iter().any(|(opinion, _)| opinion.verdict == Verdict::Good) {
+        for (opinion, _) in &mut judged {
+            if opinion.reasons.contains(&PACK) {
+                opinion.verdict = Verdict::Wrong;
+            }
+        }
+    }
+    judged.sort_by_cached_key(|(opinion, release)| {
+        let seeders = Reverse(release.seeders.unwrap_or(0));
+        (opinion.verdict, opinion.against, opinion.taste, seeders, release.key.clone())
+    });
+    let ranked = |(opinion, release): (Opinion, Release)| Ranked {
+        release,
+        verdict: opinion.verdict,
+        reasons: opinion.reasons,
+    };
+    judged.into_iter().map(ranked).collect()
+}
+
+struct Opinion {
+    verdict: Verdict,
+    reasons: Vec<&'static str>,
+    /// How many of the reasons speak against it.
+    against: usize,
+    /// Between two that are right, the smallest is the best.
+    taste: [u8; 5],
+}
+
+impl Default for Opinion {
+    fn default() -> Self {
+        Self { verdict: Verdict::Good, reasons: Vec::new(), against: 0, taste: [0; 5] }
+    }
+}
+
+impl Opinion {
+    fn doubt(&mut self, reason: &'static str) {
+        self.speak_against(Verdict::Doubtful, reason);
+    }
+
+    fn refuse(&mut self, reason: &'static str) {
+        self.speak_against(Verdict::Wrong, reason);
+    }
+
+    fn speak_against(&mut self, verdict: Verdict, reason: &'static str) {
+        self.verdict = self.verdict.max(verdict);
+        if !self.reasons.contains(&reason) {
+            self.reasons.push(reason);
+            self.against += 1;
+        }
+    }
+
+    /// Something that has the same name, and is not an audiobook.
+    fn read_kind(&mut self, reading: &Reading) {
+        for sense in &reading.senses {
+            match sense {
+                Sense::Film => self.refuse("film"),
+                Sense::Music => self.refuse("music"),
+                Sense::Comic => self.refuse("comic"),
+                Sense::Ebook if reading.is_audio => self.doubt("with_ebook"),
+                Sense::Ebook => self.refuse("ebook"),
+                Sense::Abridged => self.doubt("abridged"),
+                _ => {}
+            }
+        }
+    }
+
+    /// The whole title, the author, and no other word.
+    fn read_name(&mut self, book: &Book, reading: &Reading) {
+        let has_number = reading.volumes.iter().any(|(number, _)| book.volumes.contains(number));
+        // "Saga, tome 2" without the title of the volume, or the whole saga.
+        let is_in_series = reading.has_series && has_number && !reading.is_unclear;
+        match reading.title {
+            Title::Whole => {}
+            Title::Cut => self.doubt("title_cut"),
+            Title::Missing if is_in_series => self.doubt("title_missing"),
+            Title::Missing if reading.has_series && reading.is_pack => {}
+            Title::Missing | Title::Longer => self.refuse("other_title"),
+        }
+        match reading.author {
+            Author::Named => {}
+            // One of the words may be the name of somebody else.
+            Author::Missing if !reading.is_unclear => self.doubt("author_missing"),
+            Author::Missing | Author::Another => self.refuse("other_author"),
+        }
+        if reading.is_unclear {
+            self.doubt("unknown_words");
+        }
+    }
+
+    fn read_volume(&mut self, book: &Book, reading: &Reading) {
+        let is_right = |(number, in_series): &&(Number, Option<Number>)| match in_series {
+            Some(expected) => expected == number,
+            None => book.volumes.contains(number),
+        };
+        let right = reading.volumes.iter().filter(is_right).count();
+        let is_another = right == 0 && !reading.volumes.is_empty() && !book.volumes.is_empty();
+        if reading.is_pack && !book.is_pack {
+            let holds = |(first, last): &(_, _)| {
+                book.volumes.is_empty() || book.volumes.iter().any(|n| (first..=last).contains(&n))
+            };
+            if is_another || !reading.ranges.iter().all(holds) {
+                self.refuse("other_volume");
+            }
+            return self.doubt(PACK);
+        }
+        if book.is_pack && (!reading.is_pack || !reading.ranges.is_empty()) {
+            self.doubt("maybe_incomplete");
+        }
+        if is_another {
+            self.refuse("other_volume");
+        } else if right == 0 && !reading.volumes.is_empty() {
+            self.doubt("volume_unknown");
+        } else if right < reading.volumes.len() {
+            // "T1 T2 T3".
+            self.doubt(PACK);
+        }
+        for part in &reading.parts {
+            match book.part {
+                Some(expected) if expected == *part => {}
+                Some(_) => self.refuse("other_volume"),
+                None => self.doubt("maybe_incomplete"),
+            }
+        }
+        let says = |needed| reading.volumes.iter().any(|(number, _)| *number == needed);
+        let is_missing = book.needed.is_some_and(|needed| !says(needed))
+            || (book.part.is_some() && reading.parts.is_empty());
+        if is_missing && !reading.is_pack {
+            self.doubt("volume_missing");
+        }
+    }
+
+    /// `site` is the language of the site, and `habits` those of its releases
+    /// that do not name theirs. What the title says comes first.
+    fn read_language(&mut self, book: &Book, reading: &Reading, site: &str, habits: &[&str]) {
+        let wanted = book.language.as_str();
+        let is_wanted = |languages: &&str| languages.split(' ').any(|one| one == wanted);
+        if !reading.languages.is_empty() {
+            let is_other = !reading.languages.iter().any(|one| is_wanted(one) || *one == "?");
+            if is_other && !wanted.is_empty() {
+                self.refuse("other_language");
+            } else if !reading.languages.iter().all(is_wanted) {
+                self.doubt("maybe_other_language");
+            }
+            return;
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        if !reading.speaks.is_empty() {
+            if !reading.speaks.iter().all(is_wanted) {
+                self.doubt("maybe_other_language");
+            }
+            return;
+        }
+        // Prowlarr gives English to the sites that hold every language.
+        if !matches!(site, "" | "en") {
+            if site != wanted {
+                self.doubt("maybe_other_language");
+            }
+            return;
+        }
+        // Nothing says it. Then it is in English, unless its title is not.
+        let is_foreign = book.is_foreign || reading.is_foreign;
+        let is_right = match wanted {
+            "en" => !is_foreign && (book.is_english || habits.iter().all(is_wanted)),
+            _ => is_foreign,
+        };
+        if !is_right {
+            self.doubt("language_unknown");
+        }
+    }
+
+    fn read_size(&mut self, duration_ms: i64, reading: &Reading, release: &Release) {
+        if release.seeders == Some(0) {
+            self.refuse("no_seeders");
+        }
+        if release.size <= 0 {
+            return self.doubt("size_unknown");
+        }
+        let is_known = duration_ms > 0;
+        let bitrate = bitrate(release, if is_known { duration_ms } else { SHORTEST_MS });
+        if bitrate < LEAST {
+            return self.refuse("too_small");
+        }
+        if !is_known {
+            if !reading.is_audio {
+                self.doubt("maybe_not_audio");
+            }
+            return;
+        }
+        if reading.is_pack {
+            return;
+        }
+        if bitrate > MOST {
+            self.doubt("too_big");
+        }
+        if let Some(said) = reading.kbps.map(i64::from) {
+            if bitrate.saturating_mul(DIFFERENCE) < said {
+                self.doubt("smaller_than_said");
+            } else if bitrate > said * DIFFERENCE {
+                self.doubt("bigger_than_said");
+            }
+        }
+    }
+
+    /// What makes one better than another, in this order.
+    fn describe(&mut self, duration_ms: i64, reading: &Reading, release: &Release) {
+        let mut note = |is_so: bool, reason| {
+            if is_so {
+                self.reasons.push(reason);
+            }
+            is_so
+        };
+        let is_measured = duration_ms > 0 && release.size > 0 && !reading.is_pack;
+        let bitrate = bitrate(release, duration_ms);
+        let quality = if !is_measured {
+            2
+        } else if note(GOOD.contains(&bitrate), "good_quality") {
+            0
+        } else if note(bitrate > *GOOD.end(), "heavy") {
+            1
+        } else {
+            note(true, "low_quality");
+            3
+        };
+        let is_shared = note(release.seeders >= Some(MANY_SEEDERS), "many_seeders");
+        let is_m4b = note(reading.senses.contains(&Sense::M4b), "m4b");
+        let has_narrator = note(reading.narrator == Some(true), "wanted_narrator");
+        let has_other = note(reading.narrator == Some(false), "other_narrator");
+        let is_free = note(release.freeleech, "freeleech");
+        self.taste = [
+            quality,
+            u8::from(!is_shared),
+            u8::from(!is_m4b),
+            u8::from(!has_narrator) + u8::from(has_other),
+            u8::from(!is_free),
+        ];
+    }
+}
+
+/// In kbit/s, which are bits in a millisecond.
+fn bitrate(release: &Release, duration_ms: i64) -> i64 {
+    release.size.saturating_mul(8) / duration_ms.max(1)
 }
