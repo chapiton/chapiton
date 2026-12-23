@@ -247,6 +247,12 @@ mod tests {
         let other = "f".repeat(40);
         let only = root.join("chapiton").join(HASH).join("Salt.m4b");
         assert_eq!(find(&name, &other, &files, &known), Some(only));
+        // So is one of somebody else with this number: what is beside is theirs.
+        let place = root.join("films").join(HASH);
+        write(&place.join("Salt.m4b"), 20);
+        write(&place.join("Private.txt"), 30);
+        let name = format!("/downloads/films/{HASH}");
+        assert_eq!(find(&name, HASH, &files, &known), Some(place.join("Salt.m4b")));
     }
 
     #[test]

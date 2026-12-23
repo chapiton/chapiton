@@ -1565,6 +1565,45 @@ async fn a_program_that_may_have_the_torrent_is_asked_again_before_the_next_one(
     }
 }
 
+/// The one before may have it by now: both would fetch it.
+#[tokio::test]
+async fn a_program_is_not_asked_again_once_the_next_one_was() {
+    let world = World::with(&ALL_PROGRAMS, vec![known("Good one", 'a')]).await;
+    world.programs(|programs| programs.down = vec!["torbox add", "qbittorrent"]);
+    world.ask(SALT).await;
+    for failures in 1..=6 {
+        world.until(&format!("(select failures = {failures} from request)")).await;
+        if failures == 3 {
+            world.programs(|programs| programs.down = vec!["qbittorrent"]);
+        }
+        world.next_job().await;
+    }
+    world.programs(|programs| programs.down.clear());
+    world.until("(select failures = 7 or state = 'downloading' from request)").await;
+    world.next_job().await;
+    world.until_state("downloading").await;
+    assert_eq!(world.first().await["download"]["program"], "qbittorrent");
+    assert_eq!(world.programs(|programs| programs.count("torbox add")), 3);
+}
+
+/// Others get it from there now, like all that is whole.
+#[tokio::test]
+async fn what_becomes_whole_before_it_leaves_stays() {
+    let world = World::start(vec![known("Good one", 'a')]).await;
+    let id = world.ask(SALT).await;
+    world.until_downloading('a').await;
+    world.programs(|programs| programs.down.push("qbittorrent"));
+    world.post(&format!("/requests/{id}/refuse"), json!({})).await;
+    world.programs(|programs| {
+        programs.finish('a');
+        programs.down.clear();
+    });
+    world.until("not exists (select 1 from download)").await;
+    assert_eq!(world.programs(|programs| programs.count("qbittorrent delete")), 0);
+    let (_, kept) = world.admin(Method::GET, "/requests/files", Value::Null).await;
+    assert_eq!(kept["items"][0]["reason"], "unused");
+}
+
 #[tokio::test]
 async fn a_release_counts_as_dead_only_if_the_program_works() {
     let mut first = known("Good 1", 'a');

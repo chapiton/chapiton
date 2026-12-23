@@ -1256,6 +1256,7 @@ async fn a_torrent_that_changes_its_number_is_not_lost() {
 /// One comes, or the first one goes: all the others move.
 const COMES: Change = |rows| rows.push(row(&format!("{:040x}", rows.len()), "chapiton"));
 const GOES: Change = |rows| drop(rows.remove(0));
+const NOTHING: Change = |_| ();
 /// The first one goes, and one far away learns its second number, which sorts
 /// before all the others: those between the two do not move, and nothing tells it.
 const HIDES: Change = |rows| {
@@ -1333,7 +1334,11 @@ async fn files_stay_if_a_torrent_that_needs_them_may_be_hidden() {
             );
         }
     }
-    assert!(!deletes(rows(Some(HIDDEN)), vec![HIDES]).await, "it hides behind another one");
+    // In the first reading or in the second one: the other one saw it.
+    for between in [vec![HIDES], vec![HIDES, NOTHING]] {
+        let pages = between.len();
+        assert!(!deletes(rows(Some(HIDDEN)), between).await, "it hides after page {pages}");
+    }
     // Nobody else needs them, and the second reading is sure of it.
     assert!(deletes(rows(None), vec![GOES]).await);
     // No reading is sure of it.
