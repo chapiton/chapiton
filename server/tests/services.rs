@@ -11,7 +11,10 @@ use std::{
     io,
     net::SocketAddr,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -88,14 +91,19 @@ fn pairs(text: &str) -> Vec<(String, String)> {
 struct Fake {
     address: String,
     seen: Arc<Mutex<Vec<Seen>>>,
+    /// How many of its slow answers it had to give at the same time, at most.
+    crowd: Arc<AtomicUsize>,
 }
 
 impl Fake {
     async fn start(answer: impl Fn(&Seen) -> Response + Send + Sync + 'static) -> Self {
         let seen = Arc::<Mutex<Vec<Seen>>>::default();
         let (log, answer) = (Arc::clone(&seen), Arc::new(answer));
+        let (now, crowd) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
+        let most = Arc::clone(&crowd);
         let handler = move |request: Request| {
             let (log, answer) = (Arc::clone(&log), Arc::clone(&answer));
+            let (now, most) = (Arc::clone(&now), Arc::clone(&most));
             async move {
                 let (parts, body) = request.into_parts();
                 let seen = Seen {
@@ -110,6 +118,11 @@ impl Fake {
                 if response.headers().contains_key(SILENCE) {
                     std::future::pending::<()>().await;
                 }
+                if response.headers().contains_key(SLOW) {
+                    most.fetch_max(now.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    now.fetch_sub(1, Ordering::Relaxed);
+                }
                 response
             }
         };
@@ -117,7 +130,7 @@ impl Fake {
         let address = format!("http://{}", listener.local_addr().unwrap());
         let router = Router::new().fallback(handler);
         tokio::spawn(async move { axum::serve(listener, router).await });
-        Self { address, seen }
+        Self { address, seen, crowd }
     }
 
     fn seen(&self) -> Vec<Seen> {
@@ -147,8 +160,9 @@ fn nobody() -> Fixed {
     }
 }
 
-/// On an answer that never comes.
+/// On an answer that never comes, and on one that takes its time.
 const SILENCE: &str = "x-silence";
+const SLOW: &str = "x-slow";
 
 fn silence() -> Response {
     [(SILENCE, "1")].into_response()
@@ -1540,7 +1554,7 @@ fn torbox_program(state: &Shared<Torbox>, seen: &Seen) -> Response {
             refused(500, "DATABASE_ERROR")
         }
         "torrents/myitem" => match find(&state, seen.query("id").parse().unwrap()) {
-            Some(at) => said(state.items[at].clone()),
+            Some(at) => ([(SLOW, "1")], said(state.items[at].clone())).into_response(),
             None => refused(404, "ITEM_NOT_FOUND"),
         },
         "torrents/createtorrent" => {
@@ -1868,6 +1882,13 @@ async fn torbox_says_where_the_downloads_are() {
     }
     state.lock().unwrap().late = 0;
     assert_eq!(states_of(BOX, app, &[]).await.unwrap(), []);
+
+    // Many at once would look like an attack.
+    state.lock().unwrap().items.extend((100..125).map(|id| with(id, json!({ "cached": true }))));
+    let many: Vec<_> = (100..125).map(|id: i64| id.to_string()).collect();
+    assert_eq!(states_of(BOX, app, &many).await.unwrap().len(), 25);
+    assert_eq!(fake.crowd.load(Ordering::Relaxed), 10);
+    state.lock().unwrap().items.truncate(6);
 
     // It fails on one that it has whole: the others are told all the same.
     state.lock().unwrap().broken = 5;
