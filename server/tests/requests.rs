@@ -1708,6 +1708,26 @@ async fn a_site_that_is_not_public_any_more_sends_nothing_to_torbox() {
     assert_eq!(done, [format!("qbittorrent add {}", hash('a'))]);
 }
 
+/// TorBox has no place, and meanwhile an administrator takes the site out of Prowlarr,
+/// or adds it again with another number. The request does not wait for the old one.
+#[tokio::test]
+async fn a_site_that_is_gone_holds_no_book_back() {
+    for (case, key) in [("another number", hash('a')), ("another site", hash('b'))] {
+        let world = World::with(&["prowlarr", "torbox"], vec![known("Good one", 'a')]).await;
+        world.programs(|programs| programs.down.push("full"));
+        world.ask(SALT).await;
+        world.until_reason("service").await;
+        world.programs(|programs| {
+            programs.sites = vec![(3, "Harbour")];
+            programs.releases = vec![Known { indexer: 3, hash: key, ..known("Good one", 'a') }];
+            programs.down.clear();
+        });
+        world.live(DAY).await;
+        let done = world.programs(|programs| programs.done.clone());
+        assert_eq!(done.len(), 1, "{case} {}", world.first().await);
+    }
+}
+
 /// The same torrent. The last ones have the most seeders.
 fn on_sites(sites: &[i64]) -> Vec<Known> {
     let on =
@@ -1782,6 +1802,89 @@ async fn what_one_request_knows_of_a_private_torrent_counts_for_the_others() {
     let detail: String = world.one(&format!("select detail from request where id = {other}")).await;
     assert!(detail.contains("private_torrent"), "{detail}");
     assert_eq!(world.adds(), 0);
+}
+
+/// The account on a private site is still there once the book is in the library, or
+/// once nobody wants it. What a search said of it counts for whoever asks later.
+#[tokio::test]
+async fn a_private_torrent_is_known_after_its_request() {
+    for end in ["done", "removed"] {
+        let world = World::with(&ALL_PROGRAMS, on_sites(&[2])).await;
+        if end == "removed" {
+            world.programs(|programs| programs.down.push("qbittorrent"));
+        }
+        let id = world.ask(SALT).await;
+        if end == "done" {
+            world.until_downloading('a').await;
+            world.programs(|programs| programs.finish('a'));
+            world.until_state("done").await;
+        } else {
+            world.until_reason("service").await;
+            world.take_back(id).await;
+            world.an_hour_passes().await;
+            world.until("not exists (select 1 from request)").await;
+        }
+        // The private site says nothing this time, and a public one has a magnet of it.
+        world.programs(|programs| {
+            programs.releases.extend(on_sites(&[1]));
+            programs.silent = vec![2];
+        });
+        world.admin(Method::DELETE, "/services/qbittorrent", Value::Null).await;
+        let other = world.ask(TIDES).await;
+        world.until(&format!("(select looked_at > 0 from request where id = {other})")).await;
+        world.live(MINUTE).await;
+        assert_eq!(world.programs(|programs| programs.count("torbox add")), 0, "{end}");
+
+        // An administrator can still allow it.
+        world.allow_private(2).await;
+        world.next_job().await;
+        world.until_programs(|programs| programs.count("torbox add") == 1).await;
+    }
+}
+
+/// qBittorrent may take a minute to say no. Another search may find meanwhile that a
+/// private site has this torrent too.
+#[tokio::test]
+async fn what_a_search_finds_meanwhile_counts_before_torbox() {
+    let world = World::with(&ALL_PROGRAMS, on_sites(&[1])).await;
+    let rule = json!({ "programs": ["qbittorrent", "torbox"] });
+    world.admin(Method::PUT, "/requests/trackers/1", rule).await;
+    world.programs(|programs| {
+        programs.down.push("full");
+        programs.held = "torrents/add";
+    });
+    world.ask(SALT).await;
+    world.until_programs(|programs| programs.is_waiting).await;
+    world.programs(|programs| programs.releases = on_sites(&[1, 2]));
+    let other = world.ask(TIDES).await;
+    world.until(&format!("(select looked_at > 0 from request where id = {other})")).await;
+    world.programs(|programs| {
+        programs.down.clear();
+        programs.held = "";
+    });
+    world.live(MINUTE).await;
+    assert_eq!(world.programs(|programs| programs.count("torbox add")), 0);
+}
+
+/// Number 1 was public when it said that it had this torrent, for another request.
+/// It is private now, and does not have it any more.
+#[tokio::test]
+async fn what_another_request_knows_of_a_site_that_is_private_now_counts() {
+    let world = World::with(&ALL_PROGRAMS, on_sites(&[1])).await;
+    world.programs(|programs| {
+        programs.sites.push((3, "Lighthouse"));
+        programs.down.extend(["torbox", "qbittorrent"]);
+    });
+    world.ask(SALT).await;
+    world.until_reason("service").await;
+    world.programs(|programs| {
+        programs.is_private_now = true;
+        programs.releases = on_sites(&[3]);
+        programs.down.clear();
+    });
+    world.ask(TIDES).await;
+    world.live(MINUTE).await;
+    assert_eq!(world.programs(|programs| programs.count("torbox add")), 0);
 }
 
 /// Two sites that do not say the info hash have two releases. Only the file of the
