@@ -904,13 +904,27 @@ async fn a_refused_release_does_not_hide_the_last_choice() {
     };
     let (a, b) = (json!(hash('a')), json!(hash('b')));
     let (good, doubtful, wrong) = (json!("good"), json!("doubtful"), json!("wrong"));
-    let expected = [(a.clone(), good.clone(), Value::Null), (b.clone(), wrong, Value::Null)];
+    let expected =
+        [(a.clone(), good.clone(), Value::Null), (b.clone(), wrong.clone(), Value::Null)];
     assert_eq!(verdicts().await, expected);
     world.post(&format!("/requests/{id}/next"), world.seen().await).await;
     world.until_reason("doubtful").await;
     // The refused one is still in the list: a person may take it all the same.
-    let expected = [(b, doubtful, Value::Null), (a, good, json!("administrator"))];
-    assert_eq!(verdicts().await, expected);
+    let hidden = |reason: &str| {
+        [(b.clone(), doubtful.clone(), Value::Null), (a.clone(), good.clone(), json!(reason))]
+    };
+    assert_eq!(verdicts().await, hidden("administrator"));
+
+    // The same for one that could not be fetched, but only for a week.
+    world.change("update refused_release set reason = 'failed'").await;
+    world.post(&format!("/requests/{id}/retry"), Value::Null).await;
+    world.until_reason("doubtful").await;
+    assert_eq!(verdicts().await, hidden("failed"));
+    world.change("update refused_release set created_at = created_at - 604900000").await;
+    world.post(&format!("/requests/{id}/retry"), Value::Null).await;
+    world.until_downloading('a').await;
+    let verdicts: Vec<_> = verdicts().await.into_iter().map(|one| (one.0, one.1)).collect();
+    assert_eq!(verdicts, [(a, good), (b, wrong)]);
 }
 
 #[tokio::test]
