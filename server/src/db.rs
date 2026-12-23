@@ -31,6 +31,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0005_listening.sql"),
     include_str!("../migrations/0006_jobs.sql"),
     include_str!("../migrations/0007_requests.sql"),
+    include_str!("../migrations/0008_stuck_downloads.sql"),
 ];
 /// Of the tables, as this version of the server expects them.
 pub const VERSION: u32 = MIGRATIONS.len() as u32;
@@ -292,4 +293,34 @@ pub fn migrate(connection: &mut Connection, to: u32) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+    use crate::services::torrent::hex;
+
+    /// One line for each migration, in their order.
+    const HASHES: &[&str] = &[
+        "fcaf944354a38bf72e3107dd593dd941a27b4906f1b9b7632634f5e3198105fd",
+        "65f6cbc8f3b1595e9c08560f009404629307b9db35c5cb2411c34b17c58f85e6",
+        "59bb7592af32a9f4bb9374f176d8cf61a1830b3d68c3c87580c8b5e451aff0b3",
+        "a5fa9e53bb76992af391938c3f6a0aeccd7c649786018cb42a1aec743f308d09",
+        "ca764e6ceaa11be81dfe177f9726bd581964cc5b6dd4e7ac93117c55687163f0",
+        "e9218f727f2cfa99cc3ed5a82d203a6d1ea8d7271e93dd6e5c261748f193cc7c",
+        "046b7fb1ae6726aac134d2cd0258e23a2bf36c7ca093a251a98253b548f901de",
+        "6fa447f32ed8471d69d70ea9839daa8db01be77de18a8b47af2a453106d53257",
+    ];
+
+    /// Somebody has a database made with it, and it never runs there again.
+    #[test]
+    fn a_published_migration_never_changes() {
+        let hashes: Vec<_> = MIGRATIONS.iter().map(|sql| hex(&Sha256::digest(sql))).collect();
+        assert_eq!(
+            hashes, HASHES,
+            "never change a migration that was published: add a new one, with its line here"
+        );
+    }
 }

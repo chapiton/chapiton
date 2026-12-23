@@ -1,14 +1,19 @@
 //! What a torrent is: where to get it, its identity, and its content for the
 //! programs that download.
 
-use std::fmt;
+use std::{fmt, io, path::Path};
 
 use axum::body::Bytes;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::{
+    fs::{self, OpenOptions},
+    io::AsyncWriteExt,
+};
 
 use super::short;
+use crate::Result;
 
 const MAX_MAGNET: usize = 16 * 1024;
 const MAX_TRACKERS: usize = 50;
@@ -139,6 +144,39 @@ impl Torrent {
         let private = private || find(info, b"private")? == Some(b"i1e");
         Some(Self { hashes: hashes(first, second)?, private, source: Source::File(file.into()) })
     }
+
+    /// All of it, for `write`.
+    pub fn content(&self) -> &[u8] {
+        match &self.source {
+            Source::Magnet(magnet) => magnet.as_bytes(),
+            Source::File(file) => file,
+        }
+    }
+
+    /// The same torrent again. `None` if a part is missing.
+    pub fn from_content(content: Vec<u8>, private: bool) -> Option<Self> {
+        if content.starts_with(b"magnet:") {
+            return Self::from_magnet(str::from_utf8(&content).ok()?, private);
+        }
+        Self::from_file(content, private)
+    }
+}
+
+/// Writes a file that only this server can read: a torrent may hold what opens
+/// the account of a person on a tracker.
+pub async fn write(path: &Path, content: &[u8]) -> Result<()> {
+    // Others may read the one before, if somebody changed its permissions.
+    match fs::remove_file(path).await {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(path).await?;
+    file.write_all(content).await?;
+    Ok(file.flush().await?)
 }
 
 fn hashes(first: Option<String>, second: Option<String>) -> Option<Vec<String>> {
@@ -175,7 +213,7 @@ fn hexadecimal(text: &str, length: usize) -> Option<String> {
     right.then(|| text.to_ascii_lowercase())
 }
 
-pub(super) fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -299,6 +337,25 @@ mod tests {
 
     fn file(info: &[u8]) -> Vec<u8> {
         [b"d8:announce20:https://t.example/ab4:info", info, b"e"].concat()
+    }
+
+    #[test]
+    fn a_torrent_is_the_same_after_a_time_on_the_disk() {
+        let whole = file(V1);
+        let magnet = format!("magnet:?xt=urn:btih:{}&tr=https://t.example/a%26b", "a".repeat(40));
+        for torrent in
+            [Torrent::from_file(whole.clone(), true), Torrent::from_magnet(&magnet, true)]
+        {
+            let torrent = torrent.unwrap();
+            let again = Torrent::from_content(torrent.content().to_vec(), true).unwrap();
+            assert_eq!((again.hashes(), again.is_private()), (torrent.hashes(), true));
+            assert_eq!(again.content(), torrent.content());
+        }
+        // The disk was full, or lost its power.
+        for length in 0..whole.len() {
+            assert!(Torrent::from_content(whole[..length].to_vec(), true).is_none(), "{length}");
+        }
+        assert!(Torrent::from_content(vec![0; whole.len()], true).is_none());
     }
 
     #[test]
