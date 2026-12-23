@@ -27,7 +27,7 @@ use axum::{
 use chapiton::{
     Error, accounts,
     app::App,
-    db::Db,
+    db::{self, Db},
     jobs::{self, Kind, Task},
     metadata::{self, Metadata},
     requests::{
@@ -41,7 +41,7 @@ use chapiton::{
 };
 use common::{ADMIN, Server};
 use http_body_util::BodyExt;
-use rusqlite::{params, types::FromSql};
+use rusqlite::{Connection, params, types::FromSql};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -3266,6 +3266,46 @@ async fn a_long_list_comes_in_pages() {
         let expected: Vec<_> = (1..=25).rev().map(|id| 90_000_000_000_000 + id).collect();
         assert_eq!(seen, expected, "{path}");
     }
+}
+
+/// The first version that was public had seven migrations.
+#[tokio::test]
+async fn a_database_of_the_first_public_version_keeps_its_requests() {
+    let folder = TempDir::new().unwrap();
+    let path = folder.path().join("chapiton.db");
+    let mut old = Connection::open(&path).unwrap();
+    db::migrate(&mut old, 7).unwrap();
+    old.execute_batch(
+        "insert into request (id, asin, title, author, match_key, duration_ms, metadata, state,
+             reason, created_at, updated_at, moved_at)
+         values (3, 'B0SALT0001', 'The Salt Road', 'Ada Fields', 'salt road', 5400000, '{}',
+             'downloading', 'slow', 10, 20, 30);
+         insert into download (id, request_id, program, remote_id, release_key, title, state,
+             progress, folder, seen_at, moved_at, doubt_at, created_at)
+         values (4, 3, 'qbittorrent', 'abc', 'def', 'Good one', 'active', 500, '/downloads/abc',
+             40, 50, 60, 70),
+             (5, null, 'torbox', '50', 'ghi', 'Good two', 'leaving', 0, '', 41, 51, null, 71);",
+    )
+    .unwrap();
+    const REQUEST: &str = "select json_array(id, asin, title, author, match_key, duration_ms,
+             metadata, state, reason, created_at, updated_at, moved_at) from request";
+    const DOWNLOADS: &str = "select json_group_array(json_array(id, request_id, program, remote_id,
+             release_key, title, state, progress, folder, seen_at, moved_at, doubt_at, created_at))
+         from download";
+    let read = |connection: &Connection| {
+        [REQUEST, DOWNLOADS]
+            .map(|sql| connection.query_row(sql, [], |row| row.get::<_, String>(0)).unwrap())
+    };
+    let before = read(&old);
+    drop(old);
+
+    let new = Db::connect(&path).unwrap();
+    assert_eq!(read(&new), before);
+    let version: u32 = new.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+    assert_eq!(version, db::VERSION);
+    // What the version after it added says nothing about them yet.
+    let sql = "select count(*) from download where stuck_at is null";
+    assert_eq!(new.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(), 2);
 }
 
 #[tokio::test]

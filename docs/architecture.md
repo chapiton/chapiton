@@ -23,6 +23,8 @@ library, and that a small home machine does not notice.
 ## Reliability
 
 - **One writer.** Every write goes through one thread, in a transaction. There is no "database is locked".
+- **A migration that was published is never changed: a new one is added.** Somebody has a database made with it, where
+  it never runs again. A test holds the hash of each.
 - **A panic fails one request, not the server.** Panics unwind, the write is rolled back, the reader returns to its pool.
 - **Unknown domain names are refused**, so that another site cannot read the API through the browser of a user.
 - **No HTTP answer hides an error.** An unknown API path is a 404 in JSON, never the web page.

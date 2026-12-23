@@ -153,8 +153,6 @@ create table download (
     moved_at     integer not null,
     -- Since when the program says that it failed, or that it does not have it.
     doubt_at     integer,
-    -- Of one that leaves: since when its program does not remove it.
-    stuck_at     integer,
     created_at   integer not null
 ) strict;
 
@@ -175,7 +173,7 @@ create table refused_release (
     primary key (asin, release_key)
 ) strict, without rowid;
 
--- Files that Chapiton leaves in qBittorrent or in TorBox and never looks at
+-- Files that Chapiton leaves in the folder of qBittorrent and never looks at
 -- again. An administrator reads this list, then forgets its lines.
 create table kept_files (
     -- Never given twice: the line that somebody forgets is the one that they saw.
@@ -185,8 +183,7 @@ create table kept_files (
     -- its files came, or empty if they are only there.
     folder     text    not null,
     -- A word: "shared" if something else may need them, "unused" for a whole
-    -- download that is no book of the library, "not_removed" for one that its
-    -- program did not remove. These two are still in the program.
+    -- download that is no book of the library. That one is still in qBittorrent.
     reason     text    not null,
     created_at integer not null
 ) strict;
