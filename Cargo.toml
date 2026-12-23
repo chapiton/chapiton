@@ -42,7 +42,7 @@ opt-level = 3
 # set panic = "abort" here.
 [profile.release]
 # Small code: the pages of the program that are in memory count too. Lists and
-# searches take the same time as with 3. With "z" they take twice as long.
+# searches take the same time as with 3. With "z" a search takes 1.6 times as long.
 opt-level = "s"
 lto = "fat"
 codegen-units = 1

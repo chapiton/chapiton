@@ -38,7 +38,8 @@ pub const VERSION: u32 = MIGRATIONS.len() as u32;
 /// Each connection keeps its own page cache: more readers cost more memory.
 const READERS: usize = 4;
 /// The system keeps the file in memory too, and gives a page back in a moment.
-/// With 2048 a search took 0.2 ms less at best, and the readers held 7 MiB more.
+/// With 2048 a list or a search took up to 0.2 ms less, and the readers held 7 MiB
+/// more.
 pub const CACHE_KIB: i64 = 256;
 const WRITE_QUEUE: usize = 256;
 
