@@ -1,3 +1,5 @@
+use std::io::ErrorKind;
+
 use axum::{
     Json,
     http::StatusCode,
@@ -35,17 +37,42 @@ pub enum Error {
     /// The same, for the programs of `services/`: the caller can tell why.
     #[error("{0}: {1}")]
     Outside(Service, Problem),
+    /// Said in every case: only a person can do something about it.
+    #[error("the disk is full")]
+    DiskFull,
+    /// A restore failed after it began. The text says what is where: the client
+    /// reads it.
+    #[error("{0}. {1}")]
+    HalfDone(Box<Error>, String),
     #[error("database: {0}")]
-    Database(#[from] rusqlite::Error),
+    Database(rusqlite::Error),
     #[error("the database was written by a newer version ({found}, this one knows {known})")]
     NewerDatabase { found: u32, known: u32 },
     #[error("i/o: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
     /// The database closure panicked, or the database is shutting down.
     #[error("the database operation did not finish")]
     Interrupted,
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(error: rusqlite::Error) -> Self {
+        match error.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DiskFull) => Self::DiskFull,
+            _ => Self::Database(error),
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        match error.kind() {
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Self::DiskFull,
+            _ => Self::Io(error),
+        }
+    }
 }
 
 /// The address may hold a key, so it is taken off.
@@ -67,7 +94,11 @@ impl From<reqwest::Error> for Error {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let status = match self {
+        let (cause, places) = match &self {
+            Self::HalfDone(cause, places) => (&**cause, Some(places)),
+            cause => (cause, None),
+        };
+        let status = match cause {
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized | Self::WrongPassword => StatusCode::UNAUTHORIZED,
@@ -75,15 +106,22 @@ impl IntoResponse for Error {
             Self::Forbidden | Self::UnknownHost => StatusCode::FORBIDDEN,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::Service(_) | Self::Outside(..) => StatusCode::BAD_GATEWAY,
+            Self::DiskFull => {
+                tracing::error!("the disk is full");
+                StatusCode::INSUFFICIENT_STORAGE
+            }
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         // The cause of a server error goes to the log, never to the client.
-        let message = if status == StatusCode::INTERNAL_SERVER_ERROR {
+        let mut message = if status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(error = %self, "request failed");
             "internal error".to_owned()
         } else {
-            self.to_string()
+            cause.to_string()
         };
+        if let Some(places) = places {
+            message = format!("{message}. {places}");
+        }
         let mut body = json!({ "error": message });
         if let Self::Outside(service, problem) = self {
             body["service"] = json!(service);
