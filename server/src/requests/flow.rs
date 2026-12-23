@@ -1407,6 +1407,9 @@ fn open_shelving(t: &Transaction, id: i64) -> Result<Option<(Request, Fetched)>>
         stop(t, id, "no_folder", &Value::Null)?;
         return Ok(None);
     };
+    // It works on it now, for hours maybe: why it had to wait is over.
+    let sql = "update request set reason = '', detail = 'null', next_at = null where id = ?1";
+    t.prepare_cached(sql)?.execute([id])?;
     Ok(Some((request, Fetched { library_folder, ..fetched })))
 }
 

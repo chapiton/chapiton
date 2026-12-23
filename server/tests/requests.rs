@@ -1682,6 +1682,29 @@ async fn a_folder_that_cannot_be_removed_holds_nobody_back() {
     world.until("not exists (select 1 from download)").await;
 }
 
+/// The person reads why it waits, and not any more once it works on it for hours.
+#[tokio::test]
+async fn an_old_reason_is_gone_during_the_next_try() {
+    let world = World::start(vec![known("Good one", 'a')]).await;
+    let full = world.server.dir.path().join("full");
+    fs::write(&full, "").unwrap();
+    world.ask(SALT).await;
+    world.until_downloading('a').await;
+    world.programs(|programs| programs.finish('a'));
+    world.until_reason("disk_full").await;
+    fs::remove_file(full).unwrap();
+    world.programs(|programs| programs.held = "torrents/files");
+    world.next_job().await;
+    world
+        .until("exists (select 1 from job where state = 'running' and kind = 'request.shelve')")
+        .await;
+    world.until_reason("").await;
+    let first = world.first().await;
+    assert_eq!((&first["state"], &first["next_at"]), (&json!("shelving"), &Value::Null));
+    world.programs(|programs| programs.held = "");
+    world.until_state("done").await;
+}
+
 /// The owner gave their own torrent our category by mistake, before the request.
 #[tokio::test]
 async fn what_was_there_before_is_used_and_never_removed() {
