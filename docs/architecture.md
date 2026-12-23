@@ -84,7 +84,12 @@ library, and that a small home machine does not notice.
 - **A book is its files, not its folder.** The same sizes and dates somewhere else are the same book, if they left the
   first place. A copy whose original left later, with the same durations, takes its place unless somebody opened it.
   Inodes are not stable on network shares: nothing uses them.
+- A place where every file is new is read after all the others: its book may be in the next folder, in a series that was
+  numbered again. If it is nowhere, the new files are a better copy of it, unless they are clearly another book: another
+  ASIN or ISBN, or another title with another duration. That one is new, and the old one is missing with its positions.
 - **A scan never deletes a book.** Without its files it is missing, and it waits for them.
+- **A refusal of the disk says nothing about a file.** What is known stays, and the next scan reads it again. The
+  readers of tags take an error for the end of the file, so they read through `Source`, which remembers it.
 - **A folder is left alone while it changes.** Dates of less than a minute, of its files or of the folder itself, put it
   off to the next scan. Many programs give a copy the dates of the first file, but not the folder.
 - A link is followed only if it leads to the same library folder. `GET /files/{id}` has the same rule.
