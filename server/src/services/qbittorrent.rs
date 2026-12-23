@@ -174,6 +174,8 @@ struct Row {
     size: i64,
     eta: i64,
     save_path: String,
+    /// Its one file, or the folder that has the name of the torrent.
+    content_path: Option<String>,
 }
 
 impl Row {
@@ -368,7 +370,14 @@ pub(super) async fn remove(app: &App, id: &str, with_files: bool) -> Result<Remo
     let access = access(app, SERVICE).await?;
     let mut removed = Removed::Nothing;
     for row in &rows {
-        let is_alone = with_files && is_alone(app, row, &hashes).await?;
+        // Chapiton adds nothing elsewhere: it was there before, in our category by
+        // mistake, or somebody moved it. It is theirs now.
+        if !is_own_folder(&row.save_path, &hashes) {
+            tracing::warn!("a torrent outside of its own folder stays in qBittorrent");
+            removed = Removed::FilesKept(row.save_path.clone());
+            continue;
+        }
+        let is_alone = with_files && is_alone(app, row).await?;
         let form = [("hashes", row.hash.as_str()), ("deleteFiles", &is_alone.to_string())];
         let fill = |request: RequestBuilder| Ok(request.form(&form));
         check(ask(app, &access, Method::POST, "torrents/delete", fill).await?)?;
@@ -382,12 +391,9 @@ pub(super) async fn remove(app: &App, id: &str, with_files: bool) -> Result<Remo
     Ok(removed)
 }
 
-/// Whether the files of a torrent of ours serve nobody else. Somebody may have
-/// moved it since, or gives the same files to another site. In doubt they do.
-async fn is_alone(app: &App, row: &Row, hashes: &[String]) -> Result<bool> {
-    if !is_own_folder(&row.save_path, hashes) {
-        return Ok(false);
-    }
+/// Whether the files in the own folder of a torrent serve nobody else. Somebody
+/// may give the same files to another site. In doubt they do.
+async fn is_alone(app: &App, row: &Row) -> Result<bool> {
     // One list may miss a torrent that takes its second number while another one
     // leaves: the end of each page is where it should be. Two lists that are the
     // same prove that nothing moved.
@@ -399,14 +405,20 @@ async fn is_alone(app: &App, row: &Row, hashes: &[String]) -> Result<bool> {
         folder.to_lowercase().replace('\\', "/").trim_end_matches('/').to_owned() + "/"
     };
     let folder = path(&row.save_path);
-    let is_inside =
-        |(hash, place): &(String, String)| *hash != row.hash && path(place).starts_with(&folder);
-    Ok(first == second && !second.iter().any(is_inside))
+    // A torrent that was made of our folder is one level above it, like all those
+    // of the usual folder: only its content tells it.
+    let is_near = |(hash, place, content): &(String, String, String)| {
+        let (place, content) = (path(place), path(content));
+        let holds_ours = content != place && content != "/" && folder.starts_with(&content);
+        *hash != row.hash
+            && (place.starts_with(&folder) || content.starts_with(&folder) || holds_ours)
+    };
+    Ok(first == second && !second.iter().any(is_near))
 }
 
-/// The number of every torrent, and where its files are.
-async fn places(app: &App) -> Result<Option<Vec<(String, String)>>> {
-    let place = |row: Row| (row.hash, row.save_path);
+/// The number of every torrent, where it is, and where its content is.
+async fn places(app: &App) -> Result<Option<Vec<(String, String, String)>>> {
+    let place = |row: Row| (row.hash, row.save_path, row.content_path.unwrap_or_default());
     Ok(list(app, None).await?.map(|all| all.into_iter().map(place).collect()))
 }
 

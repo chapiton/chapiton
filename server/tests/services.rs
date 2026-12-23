@@ -1159,35 +1159,63 @@ async fn every_download_has_a_folder_of_its_own() {
 #[tokio::test]
 async fn files_that_serve_somebody_else_stay() {
     let own = |letter| format!("/downloads/books/chapiton/{}", hash(letter));
-    // What is ours, where it is, and where a torrent of somebody else is.
+    // Where a torrent of somebody else is, and its content.
     let cases = [
-        ('a', own('a'), "/downloads/books".to_owned(), true),
-        ('a', own('a') + "/", own('b'), true),
-        // It was added before, or somebody moved it.
-        ('a', "/downloads/books".to_owned(), "/films".to_owned(), false),
-        ('a', "/downloads/books/chapiton".to_owned(), "/films".to_owned(), false),
-        ('a', own('b'), "/films".to_owned(), false),
-        ('a', own('a') + "/Salt", "/films".to_owned(), false),
+        ("/downloads/books".to_owned(), "/downloads/books/Salt".to_owned(), true),
+        ("/downloads/books".to_owned(), "/downloads/books/chapiton 2".to_owned(), true),
+        // It has no folder of its own, or qBittorrent does not know it yet.
+        ("/downloads/books".to_owned(), "/downloads/books".to_owned(), true),
+        ("/downloads/books".to_owned(), String::new(), true),
+        (own('b'), own('b') + "/Salt", true),
         // Somebody gives the same files to another site.
-        ('a', own('a'), own('a'), false),
-        ('a', own('a'), own('a').to_uppercase().replace('/', "\\") + "\\Salt", false),
+        (own('a'), own('a') + "/Salt", false),
+        (own('a').to_uppercase().replace('/', "\\") + "\\Salt", String::new(), false),
+        // Or made a torrent of our folder, or of the one that holds it.
+        ("/downloads/books/chapiton".to_owned(), own('a'), false),
+        ("/downloads/books".to_owned(), "/downloads/books/chapiton/".to_owned(), false),
+        ("/films".to_owned(), own('a') + "/Salt", false),
     ];
     let (tested, fake, state) = with_qbittorrent(vec![]).await;
     let app = &tested.server.app;
-    for (letter, place, other, expected) in cases {
+    for (place, content, is_alone) in cases {
         for with_files in [true, false] {
-            let (mut ours, mut theirs) = (row(&hash(letter), "chapiton"), row(&hash('f'), "films"));
-            (ours["save_path"], theirs["save_path"]) = (json!(place), json!(other));
+            let (ours, mut theirs) = (row(&hash('a'), "chapiton"), row(&hash('f'), "films"));
+            (theirs["save_path"], theirs["content_path"]) = (json!(place), json!(content));
             state.lock().unwrap().rows = vec![ours, theirs.clone()];
-            let removed = DOWNLOAD.remove(app, &hash(letter), with_files).await.unwrap();
+            let removed = DOWNLOAD.remove(app, &hash('a'), with_files).await.unwrap();
             assert_eq!(state.lock().unwrap().rows, [theirs]);
             let sent = fake.seen().pop().unwrap().form();
-            let deleted = (with_files && expected).to_string();
-            let kept = Removed::FilesKept(place.clone());
-            assert_eq!(removed, if with_files && !expected { kept } else { Removed::Done });
-            assert_eq!(sent["deleteFiles"], deleted, "{place} {other} {with_files}");
+            let deleted = (with_files && is_alone).to_string();
+            let kept = Removed::FilesKept(own('a'));
+            assert_eq!(removed, if with_files && !is_alone { kept } else { Removed::Done });
+            assert_eq!(sent["deleteFiles"], deleted, "{place} {content} {with_files}");
         }
     }
+}
+
+/// Chapiton adds nothing elsewhere. So it was there before, and somebody gave it
+/// our category by mistake, or they moved it since: it is not ours to remove.
+#[tokio::test]
+async fn a_torrent_outside_of_its_own_folder_stays() {
+    let own = |letter| format!("/downloads/books/chapiton/{}", hash(letter));
+    let (tested, fake, state) = with_qbittorrent(vec![]).await;
+    let app = &tested.server.app;
+    for place in [
+        "/downloads/books".to_owned(),
+        "/downloads/books/chapiton".to_owned(),
+        own('b'),
+        own('a') + "/Salt",
+    ] {
+        let mut row = row(&hash('a'), "chapiton");
+        row["save_path"] = json!(place);
+        state.lock().unwrap().rows = vec![row.clone()];
+        for with_files in [true, false] {
+            let removed = DOWNLOAD.remove(app, &hash('a'), with_files).await.unwrap();
+            assert_eq!(removed, Removed::FilesKept(place.clone()));
+        }
+        assert_eq!(state.lock().unwrap().rows, [row], "{place}");
+    }
+    assert_eq!(fake.count("/api/v2/torrents/delete"), 0);
 }
 
 /// qBittorrent learns the second number of a torrent with its metadata, and

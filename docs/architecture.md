@@ -185,9 +185,10 @@ What must stay true:
   itself.
 - **Only what Chapiton added is changed.** In qBittorrent it has the category `chapiton`, in TorBox the tag `chapiton`.
   Both are checked again on our side before each removal. A torrent that qBittorrent already has elsewhere is not added.
-- **Each download of qBittorrent has a folder of its own**, `chapiton/{info hash}` in its usual folder. The files are
-  only removed with the torrent if it is still there, and if no other torrent has its files in it. The list of all the
-  torrents comes in pages, so it is read twice: if the two are not the same, the files stay.
+- **Each download of qBittorrent has a folder of its own**, `chapiton/{info hash}` in its usual folder. A torrent
+  that is elsewhere is never removed, whatever its category says: it was there before, or somebody moved it. The files
+  are only removed with the torrent if no other one has its files in this folder, or was made of it. The list of all
+  the torrents comes in pages, so it is read twice: if the two are not the same, the files stay.
 - **A private torrent does not go to TorBox**, whose servers would use the account of the person on the tracker. The
   caller of `add` has to say that an administrator allowed it, for the tracker of this very torrent.
 - **What TorBox receives gets its tag, or is taken back**, whatever fails in between and even if nobody waits any more.

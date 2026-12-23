@@ -1602,6 +1602,30 @@ async fn a_download_that_is_cut_at_its_start_is_made_once() {
     assert_eq!(world.programs(|programs| programs.torrents.len()), 1);
 }
 
+/// The owner gave their own torrent our category by mistake, before the request.
+#[tokio::test]
+async fn what_was_there_before_is_used_and_never_removed() {
+    for (state, progress, remove_files) in [("downloading", 0.4, false), ("stalledUP", 1.0, true)] {
+        let world = World::start(vec![known("Good one", 'a')]).await;
+        let place = "/downloads/My shares";
+        let theirs = json!({ "hash": hash('a'), "category": "chapiton", "state": state,
+            "progress": progress, "size": 4000, "eta": 90, "save_path": place });
+        world.programs(|programs| programs.torrents.push(theirs.clone()));
+        let id = world.ask(SALT).await;
+        world.until("exists (select 1 from download where folder <> '')").await;
+        let other = json!({ "key": hash('a'), "remove_files": remove_files });
+        world.post(&format!("/requests/{id}/next"), other).await;
+        world.until("not exists (select 1 from download)").await;
+        world.programs(|programs| {
+            assert_eq!(programs.torrents, [theirs]);
+            assert_eq!(programs.count("qbittorrent"), 0, "{:?}", programs.done);
+        });
+        let (_, kept) = world.admin(Method::GET, "/requests/files", Value::Null).await;
+        let kept = &kept["items"][0];
+        assert_eq!((&kept["folder"], &kept["reason"]), (&json!(place), &json!("shared")));
+    }
+}
+
 #[tokio::test]
 async fn a_stop_after_each_step_goes_on_from_there() {
     let world = World::start(vec![known("Good one", 'a')]).await;
