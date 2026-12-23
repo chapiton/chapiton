@@ -680,8 +680,8 @@ fn store(t: &Transaction, id: i64, ranked: &[super::choose::Ranked]) -> Result<(
     Ok(())
 }
 
-/// Gives a release to the first program that takes it.
-async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
+/// The rule of the tracker of a release, and those of its programs that are set.
+async fn programs(app: &App, found: &Found) -> Result<(Rule, Vec<Program>)> {
     let rule = settings::rule(app, &found.indexer, found.indexer_id, found.private).await?;
     let mut programs = Vec::new();
     for program in rule.programs.iter().copied() {
@@ -689,9 +689,18 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
             programs.push(program);
         }
     }
-    if programs.is_empty() {
+    Ok((rule, programs))
+}
+
+/// Gives a release to the first program that takes it.
+async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
+    let not_set = |rule: &Rule| {
         let service = rule.programs.last().map_or(Service::Qbittorrent, |one| one.service());
-        return Ok(Step::Unusable((service, Problem::NotSet)));
+        Ok(Step::Unusable((service, Problem::NotSet)))
+    };
+    let (rule, set) = programs(app, &found).await?;
+    if set.is_empty() {
+        return not_set(&rule);
     }
     let torrent = match prowlarr::torrent(app, &found.link).await {
         Ok(torrent) => torrent,
@@ -700,6 +709,13 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
         }
         Err(error) => return Err(error),
     };
+    // Prowlarr may take a minute, and so may the turn of this release: only what an
+    // administrator says now counts.
+    let turn = app.requests.0.programs.lock().await;
+    let (rule, mut programs) = programs(app, &found).await?;
+    if programs.is_empty() {
+        return not_set(&rule);
+    }
     let private = private_to_torbox(&rule);
     if (torrent.is_private() || found.private) && private == PrivateToTorbox::Refused {
         programs.retain(|program| *program != Program::Torbox);
@@ -726,6 +742,7 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
             }
         }
     }
+    drop(turn);
     match refusal {
         Some((service, problem)) => blame(app, request, &found, service, problem).await,
         None => Ok(Step::Ended),
@@ -814,7 +831,7 @@ enum Added {
 }
 
 /// The row is there before the program is asked, so that a crash in between
-/// never makes two downloads.
+/// never makes two downloads. The caller has the turn of the programs.
 async fn add(
     app: &App,
     request: &Request,
@@ -823,7 +840,6 @@ async fn add(
     torrent: &Torrent,
     private: PrivateToTorbox,
 ) -> Result<Added> {
-    let _turn = app.requests.0.programs.lock().await;
     let (id, release) = (request.id, found.clone());
     let remote = program.known_id(torrent).unwrap_or_default();
     let begun = app.db.write(move |t| begin(t, id, &release, program, &remote)).await?;

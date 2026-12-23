@@ -275,6 +275,8 @@ into the library. `people.rs` and `admin.rs` are the addresses.
   whole or not, and in `kept_files`. The rest goes on from the backup. At worst a book is fetched twice.
 - **A restore takes back every permission to send private torrents to TorBox** (`settings::take_permissions_back`): it
   may have been withdrawn since, and the owner can lose their account for ever. What TorBox has is only followed.
+- **The rule of a tracker is read once a release has its turn**, not before Prowlarr gave its torrent, which may take a
+  minute: a permission that is withdrawn meanwhile is not used.
 - **The folder of qBittorrent is found by its end**, because another container names it in another way (`folders.rs`).
   The own folder of a torrent needs both of its names. If somebody moved a torrent, only its own files are taken. A
   folder that others share, or two that match, need a person.

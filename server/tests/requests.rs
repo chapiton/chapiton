@@ -1121,6 +1121,28 @@ async fn the_rule_of_a_tracker_is_for_this_tracker() {
     assert!(put("/requests/trackers/1", json!({ "programs": ["other"] })).await.is_client_error());
 }
 
+/// Prowlarr may take a minute to give a torrent. What an administrator takes back
+/// meanwhile does not count any more.
+#[tokio::test]
+async fn a_permission_that_is_withdrawn_meanwhile_is_not_used() {
+    let mut private = known("Good one", 'a');
+    INFO_HASH.clone_into(&mut private.hash);
+    let world = World::with(&["prowlarr", "torbox"], vec![private]).await;
+    let path = "/requests/trackers/1";
+    let rule = json!({ "programs": ["torbox"], "private_to_torbox": true });
+    world.admin(Method::PUT, path, rule).await;
+    world.programs(|programs| programs.held = "/1/download");
+    world.ask(SALT).await;
+    while world.programs(|programs| programs.count("prowlarr file")) == 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let (status, _) = world.admin(Method::DELETE, path, Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    world.programs(|programs| programs.held = "");
+    world.until("(select detail like '%private_torrent%' from request)").await;
+    assert_eq!(world.adds(), 0);
+}
+
 // --------------------------------------------------------------- Search
 
 #[tokio::test]
