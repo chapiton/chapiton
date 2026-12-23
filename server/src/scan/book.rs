@@ -274,7 +274,7 @@ pub fn are_separate(
     Ok(refused.filter(|_| !are_several).map_or(Ok(are_several), Err))
 }
 
-fn track(file: &File, sound: Sound) -> Track {
+pub fn track(file: &File, sound: Sound) -> Track {
     Track {
         id: None,
         path: file.path.clone(),
@@ -294,8 +294,8 @@ fn track(file: &File, sound: Sound) -> Track {
 
 /// By disc and by track if the tags give each file its own place. Otherwise the
 /// files stay in the order of their names.
-fn order(tracks: &mut [Track], files: &[File]) {
-    let folders: HashMap<_, _> = files.iter().map(|file| (&file.path, file.disc)).collect();
+pub fn order<'a>(tracks: &mut [Track], files: impl IntoIterator<Item = &'a File>) {
+    let folders: HashMap<_, _> = files.into_iter().map(|file| (&file.path, file.disc)).collect();
     let place = |track: &Track| {
         let disc = track.disc.or_else(|| folders.get(&track.path).copied().flatten());
         (disc, track.track)
