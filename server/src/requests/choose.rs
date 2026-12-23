@@ -274,7 +274,10 @@ impl Opinion {
             }
         }
         let says = |needed| reading.volumes.iter().any(|(number, _)| *number == needed);
-        let is_missing = book.needed.is_some_and(|needed| !says(needed))
+        // "The Lantern: A Story of Salt" is how people write the first volume.
+        let is_shared = book.may_be_shared && reading.has_series && reading.volumes.is_empty();
+        let is_missing = is_shared
+            || book.needed.is_some_and(|needed| !says(needed))
             || (book.part.is_some() && reading.parts.is_empty());
         if is_missing && !reading.is_pack {
             self.doubt("volume_missing");

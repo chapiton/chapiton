@@ -549,6 +549,28 @@ fn a_title_that_is_written_like_something_else() {
     );
 }
 
+/// "The Lantern: A Story of Salt" is how people write the first volume, and the
+/// second one may have the same subtitle.
+#[test]
+fn a_subtitle_that_all_the_volumes_share() {
+    for title in [
+        "The Lantern 2: A Story of Salt",
+        "The Lantern, Book 2: A Story of Salt",
+        "The Lantern: A Story of Salt (The Lantern, Book 2)",
+    ] {
+        let second = book("en", title, "Ada Fields", "The Lantern#2");
+        check(
+            &second,
+            &[
+                ("Ada Fields - The Lantern: A Story of Salt", Doubtful, "volume_missing"),
+                ("Ada Fields - The Lantern 1: A Story of Salt", Wrong, "other_volume"),
+                ("Ada Fields - The Lantern 2: A Story of Salt", Good, ""),
+                ("Ada Fields - A Story of Salt", Good, ""),
+            ],
+        );
+    }
+}
+
 /// "The Lantern: A Thriller" is called "The Lantern" by everybody.
 #[test]
 fn a_subtitle_behind_the_name_of_the_series() {

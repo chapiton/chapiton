@@ -231,7 +231,9 @@ only `Good` is taken without a person.
   `Book` finds it in all three. Two years ("1939-1949") tell which book it is, one year does not. A number that
   is not 1 must also be in the release when the title does not tell the volume by itself: it stands beside the title ("Le
   Phare, tome 2") or the title is the name of the series ("Le Phare : La Trilogie du Phare 2"). "Le Phare" alone is how
-  people write the first volume. But "Le Jour de sel (Les Marées 2)" is enough without its number.
+  people write the first volume. But "Le Jour de sel (Les Marées 2)" is enough without its number. What stands behind the
+  series ("The Lantern 2: A Story of Salt") may be the subtitle of all the volumes: a release that names the series
+  needs the number too.
 - What the catalogue writes behind the name of a series may be a title or a subtitle. "A Thriller" is a subtitle. For the
   others, a release that only says "The Lantern" is a doubt when the book may be the first volume.
 - "61 Hours", "1793" and "128 kbps" are words like the others in the title of the catalogue. In a release, the title of

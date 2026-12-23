@@ -88,6 +88,9 @@ pub struct Book {
     /// It is the first volume and has more behind the name of its series, which may
     /// be a subtitle: "The Lantern: A Story of Salt".
     pub may_be_cut: bool,
+    /// It stands behind the name of its series, so it may be the subtitle of all the
+    /// volumes: "The Lantern 2: A Story of Salt".
+    pub may_be_shared: bool,
     /// Without this number, the title may be the one of another volume.
     pub needed: Option<Number>,
     /// Two letters, or as the catalogue writes it.
@@ -140,6 +143,7 @@ impl Book {
             is_pack,
             is_like_two: false,
             may_be_cut: false,
+            may_be_shared: false,
             needed: None,
             language: language(&metadata.language),
             is_foreign: metadata.title.chars().any(|c| c.is_alphabetic() && !c.is_ascii()),
@@ -253,6 +257,8 @@ impl Book {
             };
             (mark.at > 0 && is_series(mark.at - 1)) || segments.iter().any(has_only_series)
         };
+        let start = names.first().map_or(0, |name| name.start);
+        let is_behind_series = (0..start).any(|at| text.series(at).is_some());
         if !is_number {
             for mark in text.marks.iter().filter(|mark| !is_kept(mark.at)) {
                 let is_beside = mark.at > 0 && is_kept(mark.at - 1);
@@ -266,6 +272,7 @@ impl Book {
                     // The number of a series that has another name is not needed.
                     (None, None) => !self.volumes.contains(&mark.number),
                 };
+                self.may_be_shared |= mark.number != 100 && !is_needed && is_behind_series;
                 self.add_number(mark, is_needed);
             }
             self.is_pack |= (0..text.words.len())
