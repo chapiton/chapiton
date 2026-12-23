@@ -155,6 +155,11 @@ fn digits(text: &str) -> Option<u32> {
     text.parse().ok().filter(|_| is_number)
 }
 
+/// Whether it may be the minutes or the seconds of a clock: "02".
+fn is_sixtieth(text: &str) -> bool {
+    text.len() == 2 && digits(text).is_some_and(|number| number < 60)
+}
+
 /// "t02", with the letters that may come before the number.
 fn after_letters<'a>(text: &'a str, letters: &str) -> Option<&'a str> {
     text.strip_prefix(letters).filter(|rest| digits(rest).is_some())
@@ -359,6 +364,11 @@ impl Text {
             self.set(at..at + 1, Role::Technical);
             return Some(at + 1);
         }
+        if let Some(lasts) = self.clock(at) {
+            self.lasts.push(lasts);
+            self.set(at..at + 3, Role::Technical);
+            return Some(at + 3);
+        }
         let (unit, mut end) = match glued {
             "" => self.unit(at + 1),
             glued => (glued, at + 1),
@@ -401,6 +411,9 @@ impl Text {
         let glued = unit.strip_prefix('h').map(|rest| rest.trim_end_matches(char::is_alphabetic));
         let minutes = match glued.and_then(digits) {
             Some(minutes) => Some((minutes, end)),
+            None if unit == "h" && self.is_bare_minutes(end) => {
+                digits(self.text(end)).map(|minutes| (minutes, end + 1))
+            }
             None if HOURS.contains(&unit) => self.minutes(end),
             None => return None,
         };
@@ -423,6 +436,26 @@ impl Text {
         };
         let is_here = self.touches(at) && self.is_unknown(at) && MINUTES.contains(&unit);
         digits(number).filter(|_| is_here).map(|minutes| (minutes, end))
+    }
+
+    /// "02" in "21 h 02", but not "48" in "21 h 48 kbps".
+    fn is_bare_minutes(&self, at: usize) -> bool {
+        let unit = self.unit(at + 1).0;
+        self.is_unknown(at)
+            && !self.breaks(at)
+            && is_sixtieth(self.text(at))
+            && !self.is_usual_bitrate(at)
+            && ![&UNITS[..], &BITRATES, &MINUTES].iter().any(|units| units.contains(&unit))
+    }
+
+    /// The minutes that "21:02:15" says.
+    fn clock(&self, at: usize) -> Option<RangeInclusive<i64>> {
+        let is_next = |at: usize| {
+            self.words.get(at).is_some_and(|word| word.gap == ":" && is_sixtieth(&word.text))
+        };
+        let hours = digits(self.text(at)).filter(|_| is_next(at + 1) && is_next(at + 2))?;
+        let minutes = i64::from(hours) * 60 + i64::from(digits(self.text(at + 1))?);
+        Some(minutes..=minutes + 1)
     }
 
     fn is_number(&self, at: usize) -> bool {

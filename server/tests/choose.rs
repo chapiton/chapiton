@@ -1429,12 +1429,25 @@ fn a_duration_in_the_title_is_the_one_of_the_book() {
                 "21 hours, 2 minutes",
                 "21 heures et 2 minutes",
                 "1262 min",
+                "21 h 02",
+                "21:02:15",
                 "21h",
                 "21 hours",
                 "20h40",
                 "21h50",
             ],
-            ["61 Hours", "61h02", "24 heures", "19 hours", "23h", "20h20", "22h10", "30 min"],
+            [
+                "61 Hours",
+                "61h02",
+                "24 heures",
+                "19 hours",
+                "23h",
+                "20h20",
+                "22h10",
+                "30 min",
+                "61 h 02",
+                "02:21:02",
+            ],
         ),
         // "13h" and "12h" are both 12 h 40.
         (
@@ -1448,12 +1461,17 @@ fn a_duration_in_the_title_is_the_one_of_the_book() {
                 "12h41",
                 "12h 40min",
                 "760 minutes",
+                "12 h 40",
+                "12:40:59",
                 "12 hours and 40 mins",
                 "12h20",
                 "13h10",
                 "12h39m",
             ],
-            ["11h", "14h", "61 Hours", "12h05", "13h30", "1h", "40 min", "0h40"],
+            [
+                "11h", "14h", "61 Hours", "12h05", "13h30", "1h", "40 min", "0h40", "12 h 05",
+                "13:30:00",
+            ],
         ),
     ] {
         let mut ash = book("fr", "Cendre", "Hugo Marchal", "");
@@ -1489,6 +1507,15 @@ fn a_duration_in_the_title_is_the_one_of_the_book() {
             ("Ada Fields - Jack Rider - 61 Hours", Doubtful, "other_duration"),
             ("Ada.Fields.Jack.Rider.61.Hours.MP3", Doubtful, "other_duration"),
             ("Ada Fields - Jack Rider - 61 Hours [10h02]", Doubtful, "other_duration"),
+        ],
+    );
+    // The number beside "10 h" is not always the minutes.
+    check(
+        &rider,
+        &[
+            ("Ada Fields - Jack Rider [10 h 48 kbps]", Good, ""),
+            ("Ada Fields - Jack Rider [10 h, 48 MP3]", Good, ""),
+            ("Ada Fields - Jack Rider [10 h 12 CD]", Good, ""),
         ],
     );
     // The title comes first, and what is left is the duration.
