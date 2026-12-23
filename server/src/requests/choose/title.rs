@@ -711,12 +711,14 @@ impl Text {
                 && (self.words[start - 1].is_sign
                     || self.role(start - 1) == Some(Role::Title)
                         && JOINERS.contains(&self.text(start)));
-            let is_article = name.start - start == 1 && !is_title && !is_linked;
+            let is_followed =
+                !self.breaks(name.end) && self.is_unknown(name.end) && says(self, name.end);
+            // "The Lantern Series", but "The Lantern" alone may not be "Lantern".
+            let has_article = is_followed && ARTICLES.contains(&self.text(start));
+            let is_article = name.start - start == 1 && !is_linked && (!is_title || has_article);
             if is_led || is_after_number || is_article {
                 self.set(start..name.start, Role::Known);
             }
-            let is_followed =
-                !self.breaks(name.end) && self.is_unknown(name.end) && says(self, name.end);
             if is_followed {
                 self.words[name.end].role = Role::Known;
             }

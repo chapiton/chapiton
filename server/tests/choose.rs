@@ -417,6 +417,26 @@ fn a_title_with_an_article_in_a_series_that_has_its_name() {
 }
 
 #[test]
+fn the_name_of_a_series_with_its_kind_and_an_article() {
+    let lantern = book("en", "Lantern", "Ada Fields", "Lantern#1");
+    for kind in ["Series", "Saga", "Cycle", "Chronicles"] {
+        check(
+            &lantern,
+            &[
+                (&format!("The Lantern {kind}, Book 1 - Lantern - Ada Fields"), Good, ""),
+                (&format!("Ada Fields - Lantern (The Lantern {kind}, Book 1)"), Good, ""),
+                (&format!("Ada Fields - The Lantern {kind}"), Doubtful, "pack"),
+                (&format!("Ada Fields - The Lantern {kind}, Books 1-3"), Doubtful, "pack"),
+                (&format!("The Lantern {kind}, Book 2 - Salt - Ada Fields"), Wrong, "other_volume"),
+                (&format!("Ada Fields - Fall of Lantern {kind}"), Wrong, "other_title"),
+                (&format!("Ada Fields - Fall of the Lantern {kind}"), Wrong, "other_title"),
+                (&format!("Ada Fields - Salt and the Lantern {kind}"), Wrong, "other_title"),
+            ],
+        );
+    }
+}
+
+#[test]
 fn a_title_that_is_written_like_something_else() {
     // It names its series, and is not two books.
     let school = book("fr", "Zoé Marin, l'école des vents", "Anne Durand", "Zoé Marin#1");
