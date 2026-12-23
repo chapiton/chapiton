@@ -257,18 +257,23 @@ into the library. `people.rs` and `admin.rs` are the addresses.
 - **The row of a download is there before the program is asked.** After a stop in between, the same program is asked for
   the same release, and gives back the download that it has.
 - **A book of the library is never fetched**: this is asked with the wish, before each search, and before a download
-  goes into the library. Another edition is the same book if the title and an author are the same. If only a short form of
-  the title is the same, or if there is no author, the durations must agree too.
+  goes into the library. Another edition is the same book if the title and an author are the same. If only a short form
+  of the title is the same, or if there is no author, the durations must agree too.
 - **A release that proved to be bad stays in `refused_release`**, even when the request is gone. A program that is away,
   a full disk or a folder that is not mounted say nothing about a release: the request waits, longer each time.
+- **`rank` never sees a refused release with the others**: a good one that was refused would hide the next choice. It
+  may take a second, so it only runs in the job, on a thread of its own.
 - **One answer proves nothing.** A download that failed or is gone must be so for a while. An error counts against a
   release only if the program answers well otherwise.
 - **What nobody wants leaves its program, except what qBittorrent has whole**: it goes on giving it to others, and
   `kept_files` tells the administrator where it is. Only an administrator has it removed, by naming the release that
   they saw. A page that stayed open cannot speak about the one that came after.
+- **A restore removes nothing.** What was leaving in the backup may have been asked for again since, and only the
+  content that was replaced knew it. So `prepare` marks it (`flow::keep_what_was_leaving`): it stays in its program,
+  whole or not, and in `kept_files`. The rest goes on from the backup. At worst a book is fetched twice.
 - **The folder of qBittorrent is found by its end**, because another container names it in another way (`folders.rs`).
-  The own folder of a torrent needs both of its names. If somebody moved a torrent, only its own files are taken. A folder
-  that others share, or two that match, need a person.
+  The own folder of a torrent needs both of its names. If somebody moved a torrent, only its own files are taken. A
+  folder that others share, or two that match, need a person.
 - **The files decide, then a person.** If it is not certain that they are the book, the request stops, and nothing is
   removed or refused. An administrator who looked at them can say that they are. Taking a release by hand does not say
   it: they only saw its name.
