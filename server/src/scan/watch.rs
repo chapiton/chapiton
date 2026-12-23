@@ -101,8 +101,11 @@ impl Watch {
         let config = WatchPathConfig::new(mode).with_user_data(library.unsigned_abs());
         let gone = before.difference(&folders).cloned().map(PathOp::Unwatch);
         // Also those that are watched already: a folder that was removed and
-        // made again is another one for the system.
-        let there = folders.iter().cloned().map(|path| PathOp::Watch(path, config.clone()));
+        // made again is another one for the system. The system may refuse some of
+        // them, and new books come in those at the top.
+        let mut there: Vec<_> = folders.iter().cloned().collect();
+        there.sort_unstable_by_key(|path| path.components().count());
+        let there = there.into_iter().map(|path| PathOp::Watch(path, config.clone()));
         let mut remaining: Vec<_> = gone.chain(there).collect();
         state.folders.insert(library, folders);
         let watcher = state.watcher.as_mut()?;
@@ -282,6 +285,14 @@ mod tests {
         watch.keep(&[1]);
         assert_eq!(watch.follow(1, folders(&["b", "d", "e", "f"])), Some(false));
         assert_eq!(*watched.lock().unwrap(), folders(&["b", "d", "e", "f"]));
+        // Those at the top, where new books come, are never the ones that it refuses.
+        for name in ["x", "y", "z"] {
+            let all = ["1", "2", "3", "4", "5"].map(|book| format!("{name}/a/{book}"));
+            let top = [name, &format!("{name}/a")];
+            let all: Vec<_> = all.iter().map(String::as_str).chain(top).collect();
+            assert_eq!(watch.follow(1, folders(&all)), None);
+            assert!(folders(&top).is_subset(&watched.lock().unwrap()), "{name}");
+        }
     }
 
     /// A server with a library, on a system that watches so many folders.
@@ -309,15 +320,24 @@ mod tests {
     async fn the_folders_of_single_books_are_all_watched_or_none() {
         let (data, books) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         let app = server(data.path(), books.path(), usize::MAX).await;
-        let add = |number: usize| fs::create_dir(books.path().join(number.to_string())).unwrap();
+        let add = |number: usize| {
+            let book = books.path().join(number.to_string());
+            fs::create_dir(&book).unwrap();
+            fs::write(book.join("1.mp3"), "a").unwrap();
+        };
         let many = walk::MAX_WATCHED - 10;
         (0..many).for_each(add);
         scan(&app).await;
         assert_eq!(app.watch.state().folders[&1].len(), many + 1);
         (many..walk::MAX_WATCHED).for_each(add);
+        // Somebody made the folder of an author, and copies the books later.
+        let author = books.path().join("Ada Marsh");
+        fs::create_dir(&author).unwrap();
+        fs::write(author.join(".hidden"), "").unwrap();
         scan(&app).await;
-        // The one where a new book comes.
-        assert_eq!(app.watch.state().folders[&1], HashSet::from([books.path().to_owned()]));
+        // Those where a new book comes.
+        let expected = HashSet::from([books.path().to_owned(), author]);
+        assert_eq!(app.watch.state().folders[&1], expected);
     }
 
     #[tokio::test]
