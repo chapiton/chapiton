@@ -79,6 +79,10 @@ impl Torrent {
         &self.hashes
     }
 
+    pub fn has_hash(&self, hash: &str) -> bool {
+        self.hashes.iter().any(|one| one == hash)
+    }
+
     /// The release says it, or the torrent itself.
     pub fn is_private(&self) -> bool {
         self.private

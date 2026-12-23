@@ -441,6 +441,7 @@ struct Found {
     indexer_id: i64,
     private: bool,
     link: Link,
+    info_hash: Option<String>,
     /// The program that was asked for it, before the server stopped or while
     /// that program did not answer.
     asked: Option<Program>,
@@ -596,7 +597,7 @@ fn next(
     is_fresh: bool,
 ) -> Result<Option<Found>> {
     let sql = "select found.release_key, found.title, found.size, indexer, indexer_id, private,
-             link,
+             link, info_hash,
              (select program from download where request_id = found.request_id
                   and state = 'starting' and release_key = found.release_key) as asked
          from found_release as found
@@ -618,9 +619,9 @@ fn next(
     let mut statement = connection.prepare_cached(sql)?;
     let mut rows = statement.query(values)?;
     let Some(row) = rows.next()? else { return Ok(None) };
-    let asked = match row.get_ref(7)? {
+    let asked = match row.get_ref(8)? {
         rusqlite::types::ValueRef::Null => None,
-        _ => Some(program(row, 7)?),
+        _ => Some(program(row, 8)?),
     };
     Ok(Some(Found {
         key: row.get(0)?,
@@ -630,6 +631,7 @@ fn next(
         indexer_id: row.get(4)?,
         private: row.get(5)?,
         link: serde_json::from_str(row.get_ref(6)?.as_str().map_err(rusqlite::Error::from)?)?,
+        info_hash: row.get(7)?,
         asked,
     }))
 }
@@ -718,7 +720,8 @@ fn one_of_each(releases: Vec<Release>) -> Vec<Release> {
 
 /// In place of what the search before found, except what a program has now.
 fn store(t: &Transaction, id: i64, ranked: &[super::choose::Ranked]) -> Result<()> {
-    let lost = t.execute(
+    let before = torrents::of(t, id)?;
+    t.execute(
         "delete from found_release where request_id = ?1
              and release_key not in (select release_key from download
                  where request_id = ?1 and state = 'starting')
@@ -728,18 +731,15 @@ fn store(t: &Transaction, id: i64, ranked: &[super::choose::Ranked]) -> Result<(
             json!(ranked.iter().map(|one| &one.release.key).collect::<Vec<_>>()).to_string()
         ],
     )?;
-    if lost > 0 {
-        // The torrent of one of these may be on the disk.
-        jobs::enqueue(t, &WATCH, "", &Value::Null, Duration::ZERO)?;
-    }
     let mut insert = t.prepare_cached(
         "insert into found_release (request_id, release_key, rank, title, size, indexer, indexer_id,
-             private, seeders, link, verdict, reasons)
-         values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             private, seeders, link, verdict, reasons, info_hash)
+         values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          on conflict do update set rank = excluded.rank, title = excluded.title,
              size = excluded.size, indexer = excluded.indexer, indexer_id = excluded.indexer_id,
              private = excluded.private, seeders = excluded.seeders, link = excluded.link,
-             verdict = excluded.verdict, reasons = excluded.reasons",
+             verdict = excluded.verdict, reasons = excluded.reasons,
+             info_hash = coalesce(info_hash, excluded.info_hash)",
     )?;
     for (rank, one) in ranked.iter().enumerate() {
         let release = &one.release;
@@ -760,8 +760,14 @@ fn store(t: &Transaction, id: i64, ranked: &[super::choose::Ranked]) -> Result<(
             release.seeders,
             serde_json::to_string(&release.link)?,
             verdict,
-            serde_json::to_string(&one.reasons)?
+            serde_json::to_string(&one.reasons)?,
+            release.info_hash
         ])?;
+    }
+    if !before.is_subset(&torrents::of(t, id)?) {
+        // The torrent of one of these may be on the disk. It has another name if
+        // its site is another one, or private now.
+        jobs::enqueue(t, &WATCH, "", &Value::Null, Duration::ZERO)?;
     }
     t.execute("update request set looked_at = ?2, failures = 0 where id = ?1", [id, now_ms()])?;
     Ok(())
@@ -864,7 +870,8 @@ async fn fetch(
     let is_file = matches!(found.link.place, Place::Prowlarr { .. });
     let name = torrents::name(&found.key, &found.indexer, found.indexer_id, found.private)?;
     if is_file {
-        if let Some(torrent) = torrents::read(app, &name, found.link.private).await? {
+        let hash = found.info_hash.as_deref();
+        if let Some(torrent) = torrents::read(app, &name, found.link.private, hash).await? {
             return Ok(Ok(torrent));
         }
         if let Some((service, problem)) = trouble_of_all(app, programs).await? {
@@ -881,6 +888,10 @@ async fn fetch(
         Ok(torrent) => {
             if is_file {
                 torrents::keep(app, &name, &torrent).await?;
+                let (id, key, hash) = (request.id, found.key.clone(), torrent.hash().to_owned());
+                let sql = "update found_release set info_hash = ?3
+                     where request_id = ?1 and release_key = ?2";
+                app.db.write(move |t| Ok(t.execute(sql, params![id, key, hash])?)).await?;
             }
             Ok(Ok(torrent))
         }
@@ -1234,7 +1245,7 @@ async fn watch(app: &App, task: &Task) -> Result<()> {
         }
     }
     if let Err(error) = torrents::clean(app).await {
-        tracing::warn!(%error, "a torrent that nobody needs stays on the disk for now");
+        tracing::warn!(%error, "nobody can see which torrents the disk has");
     }
     let look = app.requests.rules().look * if moves { 1 } else { SLOWER };
     app.db

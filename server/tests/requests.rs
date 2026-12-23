@@ -49,6 +49,8 @@ const SECRET: &str = "hush";
 const V1: &str = "/api/v1";
 const MINUTE: i64 = 60 * 1000;
 const HOUR: i64 = 60 * MINUTE;
+/// In the database.
+const NOW: &str = "cast(unixepoch('subsec') * 1000 as integer)";
 /// Between two looks at the downloads.
 const LOOK: Duration = Duration::from_millis(1);
 /// Of a release: 90 minutes with a good sound.
@@ -137,6 +139,12 @@ struct Programs {
     releases: Vec<Known>,
     /// Names of the indexers, by number. The even ones are private.
     sites: Vec<(i64, &'static str)>,
+    /// The first one became private too.
+    is_private_now: bool,
+    /// What the first one answers instead of a torrent, or to a search: a status,
+    /// and when to come back.
+    fetch_limit: Option<(u16, &'static str)>,
+    search_limit: Option<(u16, &'static str)>,
     /// These programs answer with an error of their own.
     down: Vec<&'static str>,
     /// The answer to this address waits as long as it is written here.
@@ -208,6 +216,14 @@ fn failure(status: u16, value: Value) -> Response {
     (StatusCode::from_u16(status).unwrap(), axum::Json(value)).into_response()
 }
 
+fn limited((status, later): (u16, &'static str)) -> Response {
+    let mut answer = failure(status, json!({ "message": "hush" }));
+    if !later.is_empty() {
+        answer.headers_mut().insert("retry-after", later.parse().unwrap());
+    }
+    answer
+}
+
 fn respond(state: &mut Programs, seen: &Seen) -> Response {
     let is_down = |name| state.down.contains(&name);
     let path = seen.path.as_str();
@@ -259,7 +275,8 @@ fn prowlarr(state: &mut Programs, path: &str, seen: &Seen) -> Response {
     match path {
         "/api/v1/indexer" => {
             let indexer = |(id, name): &(i64, &str)| {
-                let privacy = if id % 2 == 0 { "private" } else { "public" };
+                let is_private = id % 2 == 0 || state.is_private_now;
+                let privacy = if is_private { "private" } else { "public" };
                 let language = if *name == FRENCH_SITE { "fr-FR" } else { "en-US" };
                 json!({ "id": id, "name": name, "enable": true, "protocol": "torrent",
                     "privacy": privacy, "language": language })
@@ -271,7 +288,16 @@ fn prowlarr(state: &mut Programs, path: &str, seen: &Seen) -> Response {
                 state.queries.push(seen.query("query").to_owned());
             }
             let indexer: i64 = seen.query("indexerIds").parse().unwrap();
+            if let Some(limit) = state.search_limit.filter(|_| indexer == 1) {
+                return limited(limit);
+            }
+            let is_asked_for = |known: &&Known| {
+                let number = known.title.strip_prefix("Good book ");
+                number
+                    .is_none_or(|number| seen.query("query").split(' ').any(|word| word == number))
+            };
             let there = state.releases.iter().filter(|known| known.indexer == indexer);
+            let there = there.filter(is_asked_for);
             let release = |known: &Known| {
                 let magnet =
                     format!("magnet:?xt=urn:btih:{}&tr=https://t.example/hush/a", known.hash);
@@ -279,7 +305,9 @@ fn prowlarr(state: &mut Programs, path: &str, seen: &Seen) -> Response {
                 let file =
                     format!("http://{host}/1/download?apikey=hush-prowlarr&link=hush-b&file=S");
                 let is_file = known.hash == INFO_HASH;
-                json!({ "guid": format!("https://site.example/{}?passkey=hush", known.hash),
+                let guid =
+                    format!("https://site.example/{}/{}?passkey=hush", known.hash, known.title);
+                json!({ "guid": guid,
                     "title": known.title, "size": SIZE, "age": 12, "seeders": 4,
                     "protocol": "torrent", "magnetUrl": (!is_file).then_some(magnet),
                     "downloadUrl": is_file.then_some(file) })
@@ -290,6 +318,9 @@ fn prowlarr(state: &mut Programs, path: &str, seen: &Seen) -> Response {
             state.done.push("prowlarr file".to_owned());
             if state.down.contains(&"file") {
                 return failure(500, json!({ "message": "hush" }));
+            }
+            if let Some(limit) = state.fetch_limit.filter(|_| path == "/1/download") {
+                return limited(limit);
             }
             format!("d8:announce28:https://t.example/hush/a/b/c4:infod{INFO}ee").into_response()
         }
@@ -755,6 +786,40 @@ impl World {
         self.change(&sql).await;
     }
 
+    /// All the dates get older.
+    async fn pass(&self, time: i64) {
+        let dates = [
+            ("job", "run_at created_at started_at finished_at"),
+            ("request", "created_at updated_at moved_at looked_at next_at left_at"),
+            ("request_person", "asked_at"),
+            ("recent_ask", "asked_at"),
+            ("refused_release", "created_at"),
+            ("download", "seen_at moved_at doubt_at stuck_at created_at"),
+            ("tracker_pause", "until"),
+        ];
+        let older = |(table, columns): (&str, &str)| {
+            let columns = columns.split(' ').map(|name| format!("{name} = {name} - {time}"));
+            format!("update {table} set {};", columns.collect::<Vec<_>>().join(", "))
+        };
+        self.change(&dates.map(older).concat()).await;
+    }
+
+    /// All that happens within this time happens now.
+    async fn live(&self, mut time: i64) {
+        let is_quiet = format!(
+            "not exists (select 1 from job
+                 where state = 'running' or state = 'queued' and run_at <= {NOW})"
+        );
+        let next = format!("select min(run_at) - {NOW} from job where state = 'queued'");
+        while time > 0 {
+            self.until(&is_quiet).await;
+            let step = self.one::<Option<i64>>(&next).await.unwrap_or(time).clamp(1, time);
+            self.pass(step).await;
+            time -= step;
+        }
+        self.until(&is_quiet).await;
+    }
+
     async fn post(&self, path: &str, body: Value) {
         let (status, body) = self.admin(Method::POST, path, body).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{path} {body}");
@@ -844,6 +909,10 @@ impl World {
             assert!(start.elapsed() < Duration::from_secs(5), "never: no torrent is left");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+    }
+
+    fn fetches(&self) -> usize {
+        self.programs(|programs| programs.count("prowlarr file"))
     }
 
     /// How many downloads were ever started.
@@ -1327,18 +1396,38 @@ async fn a_torrent_is_kept_while_a_person_has_something_to_do() {
     assert_eq!(world.programs(|programs| programs.count("prowlarr file")), 1);
 }
 
-/// The disk may have kept half of it.
+/// The disk may have kept half of it, or something else.
 #[tokio::test]
 async fn a_kept_torrent_that_is_damaged_is_fetched_again() {
+    let other = format!("d4:infod{}ee", INFO.replace("i5e", "i6e"));
+    for content in ["d8:announce28:https://t.exam", &other] {
+        let world = World::start(vec![as_file("Good one")]).await;
+        world.programs(|programs| programs.down.push("full"));
+        world.ask(SALT).await;
+        world.until("(select failures = 1 from request)").await;
+        fs::write(&world.torrents()[0], content).unwrap();
+        world.programs(|programs| programs.down.clear());
+        world.next_job().await;
+        world.until_state("downloading").await;
+        assert_eq!(world.fetches(), 2, "{content}");
+    }
+}
+
+/// The server stopped while it wrote one.
+#[tokio::test]
+async fn half_a_torrent_is_never_there() {
     let world = World::start(vec![as_file("Good one")]).await;
     world.programs(|programs| programs.down.push("full"));
     world.ask(SALT).await;
     world.until("(select failures = 1 from request)").await;
-    fs::write(&world.torrents()[0], "d8:announce28:https://t.exam").unwrap();
-    world.programs(|programs| programs.down.clear());
+    let kept = world.torrents().remove(0);
+    fs::rename(&kept, kept.with_extension("part")).unwrap();
+    fs::write(kept.with_file_name(format!("{}.part", hash('c'))), "d8:").unwrap();
     world.next_job().await;
-    world.until_state("downloading").await;
-    assert_eq!(world.programs(|programs| programs.count("prowlarr file")), 2);
+    world.until("(select failures = 2 from request)").await;
+    assert_eq!(world.fetches(), 2);
+    world.a_look().await;
+    assert_eq!(world.torrents(), [kept]);
 }
 
 #[tokio::test]
@@ -1384,7 +1473,7 @@ async fn the_torrent_of_what_is_given_up_does_not_stay() {
     }
 
     // No program was ever asked for it.
-    for end in ["refused", "gone from its site"] {
+    for end in ["refused", "gone from its site", "private by now"] {
         let world = World::with(&["prowlarr", "torbox"], vec![as_file("Good one")]).await;
         let id = world.ask(SALT).await;
         world.until("(select searches = 1 from request)").await;
@@ -1392,7 +1481,10 @@ async fn the_torrent_of_what_is_given_up_does_not_stay() {
         if end == "refused" {
             world.post(&format!("/requests/{id}/refuse"), json!({})).await;
         } else {
-            world.programs(|programs| programs.releases.clear());
+            world.programs(|programs| match end {
+                "private by now" => programs.is_private_now = true,
+                _ => programs.releases.clear(),
+            });
             world.change("update request set looked_at = 0").await;
             world.next_job().await;
         }
@@ -1411,6 +1503,22 @@ async fn a_file_of_somebody_else_among_the_torrents_stays() {
     let looks = format!("select 1 from job where kind = '{}'", WATCH.name);
     world.until(&format!("not exists ({looks} and state in ('queued', 'running'))")).await;
     assert_eq!(world.torrents(), [theirs]);
+}
+
+#[tokio::test]
+async fn a_torrent_that_cannot_be_removed_holds_no_other_back() {
+    let world = World::with(&["prowlarr", "torbox"], vec![as_file("Good one")]).await;
+    let id = world.ask(SALT).await;
+    world.until("(select searches = 1 from request)").await;
+    let kept = world.torrents().remove(0);
+    // A folder is not removed like a file. One of these comes before it, whatever
+    // the order of the disk.
+    let folders = ('0'..='9').chain('a'..='f').map(|letter| kept.with_file_name(hash(letter)));
+    folders.for_each(|folder| fs::create_dir(folder).unwrap());
+    world.post(&format!("/requests/{id}/refuse"), json!({})).await;
+    world.live(1).await;
+    assert!(!kept.exists());
+    assert_eq!(world.torrents().len(), 16);
 }
 
 /// Prowlarr may take a minute to give a torrent. What an administrator takes back
@@ -3324,9 +3432,11 @@ async fn a_database_of_the_first_public_version_keeps_its_requests() {
     assert_eq!(read(&new), before);
     let version: u32 = new.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
     assert_eq!(version, db::VERSION);
-    // What the version after it added says nothing about them yet.
+    // What the versions after it added says nothing about them yet.
     let sql = "select count(*) from download where stuck_at is null";
     assert_eq!(new.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(), 2);
+    let sql = "select count(*) from tracker_pause";
+    assert_eq!(new.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(), 0);
 }
 
 #[tokio::test]
