@@ -1,9 +1,8 @@
-//! Whether a text names the book that was asked for.
+//! What a text says of the book that was asked for.
 //!
 //! No rule tells which words make another book: "Fondation et Empire" is not "Fondation", and "(1
 //! of 5)" is not "(2 of 5)". So what is known of the book is taken out of the text, once, and the
-//! text names the book only if its title was there and nothing remains. With one word too much,
-//! something else has to say that it is the book, and with a number too much only a person can.
+//! text names the book only if its title was there and nothing remains.
 
 use std::{cmp::Reverse, collections::HashSet};
 
@@ -58,16 +57,21 @@ pub enum Says {
     ThisBook,
     /// No title at all: a name of a person, or a note.
     Nothing,
-    /// The whole title and other words, but no number, no volume and no part.
-    TitleAndMore,
-    /// The title with a number that is not known, a part of it, or only the series.
+    /// The start of the title, or other words beside it. It does not say another book.
+    LessOrMore,
+    /// Another number, volume or part, or only the series.
     Doubt,
-    AnotherBook,
+    /// The series, with the number of another volume.
+    AnotherVolume,
+    AnotherTitle,
+    AnotherAuthor,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
     Title,
+    /// "The Salt Road" in "The Salt Road: A Novel". Few tags say more.
+    Start,
     Series,
     /// Of the volume in the series.
     Number,
@@ -77,7 +81,8 @@ enum Kind {
 /// What a text may say of the book.
 pub struct Known {
     asin: String,
-    title: Phrase,
+    /// The series where the number of the book is known.
+    series: Vec<Phrase>,
     /// The longest first: the name of a series often holds the title of its first book.
     phrases: Vec<(Kind, Phrase)>,
     authors: Vec<Phrase>,
@@ -94,7 +99,9 @@ impl Known {
         let mut others = names(&book.narrators);
         others.extend(names(std::slice::from_ref(&book.publisher)));
 
-        let mut phrases = vec![(Kind::Title, words(&book.title))];
+        let start = book.title.split([':', '(', '[']).next().unwrap_or_default();
+        let mut phrases = vec![(Kind::Title, words(&book.title)), (Kind::Start, words(start))];
+        phrases.dedup_by(|start, title| start.1 == title.1);
         for volume in book.series.iter().take(MAX_NAMES) {
             phrases.push((Kind::Series, words(&volume.name)));
             phrases.push((Kind::Number, words(&volume.number)));
@@ -115,7 +122,9 @@ impl Known {
         phrases.sort_by_key(|(_, phrase)| Reverse(phrase.len()));
 
         let asin = book.asin.as_deref().unwrap_or_default().trim().to_lowercase();
-        Self { asin, title: words(&book.title), phrases, authors, others }
+        let numbered = book.series.iter().filter(|volume| !volume.number.is_empty());
+        let series = numbered.take(MAX_NAMES).map(|volume| words(&volume.name)).collect();
+        Self { asin, series, phrases, authors, others }
     }
 
     pub fn is_asin(&self, asin: &str) -> bool {
@@ -130,26 +139,37 @@ impl Known {
         if left.len() > MAX_WORDS {
             return Says::Doubt;
         }
-        let (mut has_title, mut has_series) = (false, false);
+        let is_in_series = self.series.iter().any(|name| place(&left, name).is_some());
+        let mut found = HashSet::new();
         for (kind, phrase) in &self.phrases {
-            let found = left.windows(phrase.len()).position(|words| words == phrase);
-            let Some(at) = found else { continue };
+            let Some(at) = place(&left, phrase) else { continue };
             let is_volume = *kind == Kind::Number && at > 0 && is_one_of(&VOLUMES, &left[at - 1]);
             // The words on both sides do not become one phrase.
             left[at - usize::from(is_volume)..at + phrase.len()].fill(String::new());
-            has_title |= *kind == Kind::Title;
-            has_series |= matches!(kind, Kind::Series | Kind::Number);
+            found.insert(*kind);
+        }
+        let is_volume = |pair: &[String]| is_one_of(&VOLUMES, &pair[0]) && is_number(&pair[1]);
+        let has_other_number = !found.contains(&Kind::Number) && left.windows(2).any(is_volume);
+        if is_in_series && has_other_number {
+            return Says::AnotherVolume;
         }
         left.retain(|word| !word.is_empty());
         let is_known = left.iter().all(|word| is_one_of(&NOTES, word));
-        let is_shorter =
-            left.iter().all(|word| is_one_of(&NOTES, word) || self.title.contains(word));
-        match (has_title, has_series) {
-            (true, _) if is_known => Says::ThisBook,
-            (true, _) if !left.iter().any(|word| counts(word)) => Says::TitleAndMore,
-            (false, false) if is_known => Says::Nothing,
-            (false, _) if !is_shorter => Says::AnotherBook,
-            _ => Says::Doubt,
+        let is_counted = left.iter().any(|word| counts(word));
+        let has_words = left.iter().any(|word| !is_one_of(&NOTES, word) && !counts(word));
+        let [has_title, has_start, has_series, has_number] =
+            [Kind::Title, Kind::Start, Kind::Series, Kind::Number]
+                .map(|kind| found.contains(&kind));
+        if has_title && is_known {
+            Says::ThisBook
+        } else if has_title || has_start {
+            if is_counted { Says::Doubt } else { Says::LessOrMore }
+        } else if has_words {
+            Says::AnotherTitle
+        } else if is_known && !has_series && !has_number {
+            Says::Nothing
+        } else {
+            Says::Doubt
         }
     }
 
@@ -166,6 +186,14 @@ impl Known {
     }
 }
 
+fn place(words: &[String], phrase: &[String]) -> Option<usize> {
+    words.windows(phrase.len().max(1)).position(|words| words == phrase)
+}
+
+fn is_number(word: &str) -> bool {
+    !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn is_one_of(words: &[&str], word: &str) -> bool {
     words.contains(&word)
 }
@@ -179,7 +207,6 @@ fn counts(word: &str) -> bool {
 
 /// Without the zeros of "02", and "T02" is "tome 2".
 fn words(text: &str) -> Phrase {
-    let is_number = |word: &str| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit());
     let mut words = Vec::new();
     for word in key(text).split(' ').filter(|word| !word.is_empty()) {
         let volume = word.strip_prefix('t').filter(|number| is_number(number));
@@ -250,7 +277,7 @@ mod tests {
                 &["", " ", "Zoé Durand", "Audiobook", "Durand - Le Grand Large", "2019"],
             ),
             (
-                Says::TitleAndMore,
+                Says::LessOrMore,
                 &[
                     "Le Phare [French]",
                     "Le Phare et la Mer",
@@ -265,11 +292,14 @@ mod tests {
             (
                 Says::Doubt,
                 &[
-                    "Phare",
                     "Les Marées",
+                    "Les Marées 2",
+                    "Les Marées (2021)",
+                    "Les Marées 1, 2",
+                    "Les Marées, Tome 1 / Tome 2",
+                    "Tome 2",
                     "Les Marées, Tome 1",
                     "Tome 1",
-                    "Les Marées, Tome 2 - Le Phare [French]",
                     "Le Phare [French] 2",
                     "Le Phare, Tome 1 et 2",
                     "Le Phare, Book Two",
@@ -277,7 +307,6 @@ mod tests {
                     "Le Phare, dernière partie",
                     "Le Phare Deux",
                     "Le Phare X",
-                    "Les Marées, Tome 2 - Le Phare",
                     "Le Phare 2",
                     "Le Phare (1/2)",
                     "Le Phare II",
@@ -287,8 +316,17 @@ mod tests {
                 ],
             ),
             (
-                Says::AnotherBook,
-                &["La Pluie", "Les Marées, Tome 2", "Le Grand Phare", "Tome 2", "French"],
+                Says::AnotherVolume,
+                &[
+                    "Les Marées, Tome 2",
+                    "Les Marées T02 - La Pluie",
+                    "La Pluie (Les Marées, Book 2)",
+                    "Les Marées, Tome 2 - Le Phare [French]",
+                ],
+            ),
+            (
+                Says::AnotherTitle,
+                &["Phare", "La Pluie", "Le Grand Phare", "French", "Les Marées, tome 1 - La Pluie"],
             ),
         ] {
             for text in texts {
@@ -299,6 +337,30 @@ mod tests {
         let known = Known::new(&self::book("Le Phare", "Les Marées", "2.5"));
         assert_eq!(known.says("Les Marées 2.5 - Le Phare"), Says::ThisBook);
         assert_eq!(known.says("Le Phare 5"), Says::Doubt);
+        assert_eq!(known.says("Les Marées, tome 2"), Says::AnotherVolume);
+        // Nobody knows its number.
+        let known = Known::new(&self::book("Le Phare", "Les Marées", ""));
+        assert_eq!(known.says("Les Marées, tome 2 - La Pluie"), Says::AnotherTitle);
+        assert_eq!(known.says("Les Marées, tome 2 - Le Phare"), Says::Doubt);
+    }
+
+    #[test]
+    fn the_start_of_a_title() {
+        for title in ["Le Phare: Un hiver", "Le Phare : tome 1", "Le Phare (roman)", "Le Phare [2]"]
+        {
+            let known = Known::new(&book(title, "Les Marées", "1"));
+            assert_eq!(known.says(title), Says::ThisBook);
+            for text in ["Le Phare", "Le Phare (Unabridged)", "Les Marées, tome 1: Le Phare"] {
+                assert_eq!(known.says(text), Says::LessOrMore, "{title}: {text}");
+            }
+            assert_eq!(known.says("Le Phare 3"), Says::Doubt);
+            assert_eq!(known.says("Les Marées, tome 2: Le Phare"), Says::AnotherVolume);
+            assert_eq!(known.says("Phare"), Says::AnotherTitle);
+        }
+        for title in ["(Le Phare)", ": Le Phare", ":"] {
+            let known = Known::new(&book(title, "", ""));
+            assert_ne!(known.says("La Pluie"), Says::LessOrMore, "{title}");
+        }
     }
 
     #[test]
@@ -320,9 +382,8 @@ mod tests {
                     let [one, two] = [one, two].map(|title| form.replace("{}", title));
                     assert_eq!(first.says(&one), Says::ThisBook, "{one}");
                     assert_eq!(second.says(&two), Says::ThisBook, "{two}");
-                    let others = [Says::TitleAndMore, Says::Doubt, Says::AnotherBook];
-                    assert!(others.contains(&first.says(&two)), "{one}: {two}");
-                    assert!(others.contains(&second.says(&one)), "{two}: {one}");
+                    assert_ne!(first.says(&two), Says::ThisBook, "{one}: {two}");
+                    assert_ne!(second.says(&one), Says::ThisBook, "{two}: {one}");
                 }
             }
         }

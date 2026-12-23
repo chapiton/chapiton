@@ -426,20 +426,16 @@ async fn what_is_not_the_book_stays_out() {
         (Doubtful("doubtful_title"), "Le Phare (1/2)"),
         (Doubtful("doubtful_title"), "Le Phare, Book Two"),
         (Doubtful("doubtful_title"), "Les Marées, tome 1"),
-        (Doubtful("doubtful_title"), "Phare"),
         (Refused("other_title"), "Les Marées, tome 2"),
-        (Refused("other_title"), "La Pluie"),
+        (Doubtful("other_title"), "Phare"),
+        (Doubtful("other_title"), "La Pluie"),
     ] {
         is(expected, &[("Le Phare.wav", wav(3 * HOUR, &album(title)))], &saga).await;
         let title = [("TIT2", title)];
         is(expected, &[("Le Phare.wav", wav(3 * HOUR, &title))], &saga).await;
     }
     let luc = [("TALB", "Le Phare"), ("TPE1", "Luc Martin")];
-    is(Refused("other_author"), &[("a.wav", wav(3 * HOUR, &luc))], &phare).await;
-
-    // What is certain comes before what is not.
-    let luc = [("TALB", "Le Phare 2"), ("TPE1", "Luc Martin")];
-    is(Refused("other_author"), &[("a.wav", wav(3 * HOUR, &luc))], &phare).await;
+    is(Doubtful("other_author"), &[("a.wav", wav(3 * HOUR, &luc))], &phare).await;
     let doubtful = [("1.wav", wav(HOUR, &album("Le Phare 2"))), ("3.wav", wav(HOUR, &[]))];
     is(Refused("too_short"), &doubtful, &phare).await;
 
@@ -447,10 +443,21 @@ async fn what_is_not_the_book_stays_out() {
     let pack = [("a.wav", wav(HOUR, &album("Le Phare"))), ("b.wav", wav(HOUR, &album("La Pluie")))];
     is(Doubtful("several_books"), &pack, &phare).await;
     is(Doubtful("several_books"), &pack, &unknown).await;
+    let pack =
+        [("a.wav", wav(HOUR, &album("Le Phare 2"))), ("b.wav", wav(HOUR, &album("La Pluie")))];
+    is(Doubtful("several_books"), &pack, &phare).await;
     let zoe = [("TALB", "Le Phare"), ("TPE1", "Zoé Durand")];
     let luc = [("TALB", "Le Phare"), ("TPE1", "Luc Martin")];
     let people = [("a.wav", wav(HOUR, &zoe)), ("b.wav", wav(HOUR, &luc))];
     is(Doubtful("several_books"), &people, &phare).await;
+
+    // One title may be the end of the other one, and both be as long as this book.
+    for title in ["Le Phare et la Mer", "Le Phare [French]"] {
+        let files =
+            [("a.wav", title), ("b.wav", title), ("c.wav", "Le Phare"), ("d.wav", "Le Phare")];
+        let files = files.map(|(name, title)| (name, wav(HOUR * 3 / 4, &album(title))));
+        is(Doubtful("doubtful_title"), &files, &phare).await;
+    }
 
     // Twice the same one, and a book beside its parts.
     let two = [("a/a.wav", good()), ("b/b.wav", good())];
@@ -474,47 +481,81 @@ async fn what_is_not_the_book_stays_out() {
     assert_eq!(home.count("select count(*) from item").await, 0);
 }
 
-/// The name of the release was accepted before it was downloaded.
+/// The name of the release was accepted before it was downloaded, and one sign alone never refuses.
 #[tokio::test]
-async fn other_words_beside_the_title_do_not_matter_if_the_duration_is_right() {
+async fn what_the_tags_and_the_duration_say_together() {
+    const ADA: &str = "Ada Fields";
+    const ROAD: &str = "The Salt Road: A Novel";
+    const DONE: Shelved = Shelved::Done(0);
+    const LONG: Shelved = Doubtful("too_long");
+    const DOUBT: Shelved = Doubtful("doubtful_title");
+    const TITLE: Shelved = Doubtful("other_title");
+    const REFUSED: Shelved = Refused("other_title");
+    const AUTHOR: Shelved = Doubtful("other_author");
+    const NOTHING: Shelved = Doubtful("unknown_book");
     let home = Home::new().await;
-    for (index, title) in [
-        "Le Phare [French]",
-        "Le Phare (Audio, Luc Martin)",
-        "Le Phare et la Mer",
-        "Tome 1 - Le Phare [French]",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let saga = Volume { name: format!("Saga {index}"), number: "1".to_owned() };
-        let book = |hours| {
-            let mut book = wanted("Le Phare", hours);
-            book.metadata.series = vec![saga.clone()];
-            book
-        };
-        let source = index.to_string();
-        for (file, tag) in [("1.wav", "TALB"), ("2.wav", "TALB")] {
-            home.download(&format!("{source}/{file}"), wav(HOUR, &[(tag, title)]));
-        }
-        home.download(&format!("{source}.wav"), wav(2 * HOUR, &[("TIT2", title)]));
-        let doubt = Doubtful("doubtful_title");
-        for source in [&source, &format!("{source}.wav")] {
-            for hours in [0, 1, 3] {
-                let answer = home.try_shelve(source, &book(hours)).await.unwrap();
-                assert_eq!(answer, doubt, "{title}, {hours}");
+    let table = [
+        // The book, what its tags say, and the answer if the duration is right, wrong, not known.
+        (ROAD, "The Salt Road: A Novel", ADA, [DONE, LONG, DONE]),
+        (ROAD, "Salt and Sand, Book 1 - The Salt Road: A Novel", ADA, [DONE, LONG, DONE]),
+        // Less than the title, or more.
+        (ROAD, "The Salt Road", ADA, [DONE, LONG, DOUBT]),
+        (ROAD, "The Salt Road (Unabridged)", ADA, [DONE, LONG, DOUBT]),
+        (ROAD, "Salt and Sand, Book 1: The Salt Road", ADA, [DONE, LONG, DOUBT]),
+        ("Tides: Low Water", "Tides", ADA, [DONE, LONG, DOUBT]),
+        ("Tides (Low Water)", "Tides", ADA, [DONE, LONG, DOUBT]),
+        ("Tides [Low Water]", "Tides", ADA, [DONE, LONG, DOUBT]),
+        (ROAD, "The Salt Road: A Novel [English]", ADA, [DONE, LONG, DOUBT]),
+        (ROAD, "The Salt Road [English]", ADA, [DONE, LONG, DOUBT]),
+        // Nothing.
+        (ROAD, "", "", [DONE, LONG, NOTHING]),
+        (ROAD, "Audiobook", ADA, [DONE, LONG, NOTHING]),
+        // Another number, volume or part, or only the series.
+        (ROAD, "The Salt Road 2", ADA, [DOUBT, DOUBT, DOUBT]),
+        (ROAD, "The Salt Road, Book Two", ADA, [DOUBT, DOUBT, DOUBT]),
+        (ROAD, "The Salt Road: A Novel (Part 2)", ADA, [DOUBT, DOUBT, DOUBT]),
+        (ROAD, "The Salt Road (2/2)", ADA, [DOUBT, DOUBT, DOUBT]),
+        (ROAD, "Book 2", ADA, [DOUBT, DOUBT, DOUBT]),
+        (ROAD, "Salt and Sand", ADA, [DOUBT, DOUBT, DOUBT]),
+        (ROAD, "Salt and Sand (2021)", ADA, [DOUBT, DOUBT, DOUBT]),
+        // Clearly another volume of the series.
+        (ROAD, "Salt and Sand, Book 2", ADA, [REFUSED, REFUSED, TITLE]),
+        (ROAD, "Salt and Sand T02 - The Dry Well", ADA, [REFUSED, REFUSED, TITLE]),
+        (ROAD, "The Salt Road: A Novel (Salt and Sand, Book 2)", ADA, [REFUSED, REFUSED, TITLE]),
+        // Another title: it may be a translation, or not be a title.
+        (ROAD, "La Route du sel", ADA, [TITLE, REFUSED, TITLE]),
+        (ROAD, "The Dry Well", ADA, [TITLE, REFUSED, TITLE]),
+        (ROAD, "CD 1", ADA, [TITLE, REFUSED, TITLE]),
+        // Another author: it may be another alphabet.
+        (ROAD, "The Salt Road: A Novel", "Ада Филдс", [AUTHOR, Refused("other_author"), AUTHOR]),
+        (ROAD, "The Salt Road 2", "Luc Martin", [AUTHOR, Refused("other_author"), AUTHOR]),
+        (ROAD, "", "Luc Martin", [AUTHOR, Refused("other_author"), AUTHOR]),
+        (ROAD, "La Route du sel", "Luc Martin", [TITLE, REFUSED, TITLE]),
+    ];
+    for (index, (title, tag, author, answers)) in table.into_iter().enumerate() {
+        for name in ["TALB", "TIT2"] {
+            let source = format!("{index} {name}.wav");
+            home.download(&source, wav(3 * HOUR, &[(name, tag), ("TPE1", author)]));
+            for (hours, expected) in [3, 1, 0].into_iter().zip(answers) {
+                let mut book = wanted(title, hours);
+                // Each line has a folder of its own.
+                book.metadata.authors = vec!["o".repeat(index + 1), ADA.to_owned()];
+                book.metadata.series =
+                    vec![Volume { name: "Salt and Sand".to_owned(), number: "1".to_owned() }];
+                let answer = match home.try_shelve(&source, &book).await.unwrap() {
+                    Shelved::Done(_) => DONE,
+                    answer => answer,
+                };
+                assert_eq!(answer, expected, "{title:?} as {tag:?} by {author:?}, {hours} hours");
             }
-            home.shelve(source, &book(2)).await;
         }
-
-        // Beside a book that has only the title, it is another one.
-        home.download(&format!("{source} and more/a.wav"), wav(HOUR, &album(title)));
-        home.download(&format!("{source} and more/b.wav"), wav(HOUR, &album("Le Phare")));
-        home.download(&format!("{source} and more/c.wav"), wav(HOUR / 2, &album("Le Phare")));
-        home.download(&format!("{source} and more/d.wav"), wav(HOUR / 2, &album(title)));
-        let several = home.try_shelve(&format!("{source} and more"), &book(3)).await.unwrap();
-        assert_eq!(several, doubt, "{title}");
     }
+    // The number of the shop is the one of this very recording, whatever the names are.
+    let tags = [("TXXX", "ASIN\0B0TEST0001"), ("TALB", "La Route du sel"), ("TPE1", "Luc Martin")];
+    home.download("asin.wav", wav(3 * HOUR, &tags));
+    let mut book = wanted(ROAD, 0);
+    book.metadata.asin = Some("B0TEST0001".to_owned());
+    home.shelve("asin.wav", &book).await;
 }
 
 #[tokio::test]
@@ -538,8 +579,8 @@ async fn a_person_decides_what_is_doubtful() {
             ],
             3,
         ),
-        (Refused("other_title"), vec![("a.wav", long(0, "La Pluie"))], 3),
-        (Refused("other_author"), vec![("a.wav", luc)], 3),
+        (Refused("other_title"), vec![("a.wav", long(0, "La Pluie"))], 1),
+        (Refused("other_author"), vec![("a.wav", luc)], 1),
         (
             Refused("too_short"),
             vec![("1.wav", long(1, "Le Phare")), ("3.wav", long(0, "Le Phare"))],

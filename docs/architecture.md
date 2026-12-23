@@ -211,13 +211,15 @@ What must stay true:
   one that was found: same disk, same number on it, same size, same date, and a real path below the download.
 - **Everything is checked before anything is written.** An error of the disk, a file that is not complete or a stop is
   an error, and is tried again.
-- **A doubt is not the fault of the release.** Files that are broken, that no browser plays or that name another book are
-  refused, and the next release may be better. When the files are whole and may be the book, a person decides. What a
-  person accepts goes in as it is, all the files in their order, unless one of them is broken.
-- **A title is compared in one pass.** What is known of the book is taken out of the text once, the longest first. If
-  the title was there and nothing remains, it is this book. Other words are accepted if the duration is right too,
-  because the name of the release was accepted before. A number, a volume or a part that nobody knows is always a doubt:
-  another volume is often as long. A rule with a search through the combinations was too clever, and could take years.
+- **One sign alone never refuses.** There are three: the name of the release, which was accepted before, its tags and
+  its duration. `check.rs` has one table for the last two. The tags may say less than the title, "The Salt Road" for
+  "The Salt Road: A Novel", or more. Tags that name another book are a doubt if the duration is right, and a refusal if not.
+- **A doubt is not the fault of the release.** The files are whole and may be the book, so a person decides, and nothing
+  is deleted. What a person accepts goes in as it is, all the files in their order, unless one of them is broken. After
+  a refusal, the next release may be better.
+- **A title is compared in one pass.** What is known of the book is taken out of the text once, the longest first, and
+  what remains tells the rest. A number, a volume or a part that remains is always a doubt: another volume is often as
+  long. A rule with a search through the combinations was too clever, and could take years.
 - A folder with several books gives the right one only if everything that is left out is another book. There the title
   must be alone: "Fondation et Empire" is not "Fondation".
 - **One rename shows the book.** It is made ready in a hidden folder beside its place, whose name is always the same
