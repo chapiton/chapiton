@@ -430,6 +430,32 @@ mod tests {
     use crate::metadata::Volume;
 
     #[test]
+    fn two_recordings_of_a_title_are_two_books() {
+        let book = |title: &str, asin: Option<&str>| Metadata {
+            title: title.to_owned(),
+            asin: asin.map(str::to_owned),
+            ..Metadata::default()
+        };
+        let one = Some("B0TEST0001");
+        for (known, wanted, is_same) in [
+            (book("Le Phare", one), book("Le Phare", one), true),
+            (book("Le Phare", one), book("Le Phare", Some(" b0test0001 ")), true),
+            // The shop may correct a title.
+            (book("Le Phare", one), book("Le Phare !", one), true),
+            (book("Le Phare", one), book("Phare, Le", one), true),
+            (book("Le Phare", one), book("Le Phare", Some("B0TEST0002")), false),
+            (book("Le Phare", one), book("Le Phare", None), false),
+            (book("Le Phare", None), book("Le Phare", one), false),
+            (book("Le Phare", None), book("LE PHARE", Some(" ")), true),
+            (book("Le Phare", None), book("La Pluie", None), false),
+        ] {
+            let sides =
+                format!("{:?} {:?}", (&known.title, &known.asin), (&wanted.title, &wanted.asin));
+            assert_eq!(is_same_book(&known, &wanted), is_same, "{sides}");
+        }
+    }
+
+    #[test]
     fn names_that_every_system_accepts() {
         for (text, name) in [
             ("Le Phare", Some("Le Phare")),

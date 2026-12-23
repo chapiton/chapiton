@@ -618,6 +618,21 @@ async fn a_file_does_not_always_say_how_long_it_is() {
 }
 
 #[tokio::test]
+async fn a_folder_with_too_many_files_is_no_book() {
+    let home = Home::new().await;
+    home.download("a/book.wav", wav(3 * HOUR, &album("Le Phare")));
+    for count in 1..10_000 {
+        File::create(home.downloads.join(format!("a/{count}.txt"))).unwrap();
+    }
+    let book = wanted("Le Phare", 3);
+    home.shelve("a", &book).await;
+    home.download("a/one more.txt", "");
+    assert_eq!(home.try_shelve("a", &book).await.unwrap(), Refused("several_books"));
+    // A person cannot look at them either.
+    assert_eq!(home.trust("a", &book).await, Refused("several_books"));
+}
+
+#[tokio::test]
 async fn a_person_decides_what_is_doubtful() {
     let home = Home::new().await;
     // One second more for each: their sizes say which one is where.

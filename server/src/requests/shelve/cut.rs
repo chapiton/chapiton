@@ -209,6 +209,20 @@ mod tests {
     }
 
     #[test]
+    fn an_ogg_file_says_which_page_is_the_last_one() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("a.opus");
+        fs::write(&path, OPUS).unwrap();
+        let sound = audio::read(&path, false, &Stop::default()).unwrap();
+        let pages: Vec<_> = (0..OPUS.len()).filter(|at| OPUS[*at..].starts_with(b"OggS")).collect();
+        assert_eq!(pages.len(), 4);
+        for (at, is_cut) in pages.into_iter().map(|at| (at, true)).chain([(OPUS.len(), false)]) {
+            fs::write(&path, &OPUS[..at]).unwrap();
+            assert_eq!(self::is_cut(&path, &sound), is_cut, "{at}");
+        }
+    }
+
+    #[test]
     fn hours_do_not_fit_in_a_few_bytes() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("a.mp3");
