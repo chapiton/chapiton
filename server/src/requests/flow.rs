@@ -473,7 +473,15 @@ async fn search(app: &App, task: &Task) -> Result<()> {
             Ok(is_sure) => looked = Some(is_sure),
             Err(Error::Outside(service, problem)) => {
                 let this = request.clone();
-                app.db.write(move |t| service_trouble(t, &this, &SEARCH, service, problem)).await?;
+                app.db
+                    .write(move |t| {
+                        // An administrator may have refused it meanwhile.
+                        if is_searching(t, this.id)? {
+                            service_trouble(t, &this, &SEARCH, service, problem)?;
+                        }
+                        Ok(())
+                    })
+                    .await?;
                 break;
             }
             Err(error) => return Err(error),

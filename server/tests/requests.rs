@@ -140,6 +140,8 @@ struct Programs {
     down: Vec<&'static str>,
     /// The answer to this address waits as long as it is written here.
     held: &'static str,
+    /// An answer waits for that now.
+    is_waiting: bool,
     /// What was asked, without the reads.
     done: Vec<String>,
     /// Queries of the searches.
@@ -439,9 +441,12 @@ async fn play(state: Arc<Mutex<Programs>>) -> String {
             let response = respond(&mut state.lock().unwrap(), &seen);
             tracing::trace!(method = %seen.method, "the program answers");
             loop {
-                let held = state.lock().unwrap().held;
-                if held.is_empty() || !seen.path.ends_with(held) {
-                    return response;
+                {
+                    let mut state = state.lock().unwrap();
+                    if state.held.is_empty() || !seen.path.ends_with(state.held) {
+                        return response;
+                    }
+                    state.is_waiting = true;
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -776,6 +781,14 @@ impl World {
                 let done = self.programs(|programs| programs.done.clone());
                 panic!("never: {sql}\n{:#}\n{jobs:?}\n{done:?}", self.first().await);
             }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    async fn until_programs(&self, is_so: impl Fn(&Programs) -> bool) {
+        let start = Instant::now();
+        while !self.programs(|programs| is_so(programs)) {
+            assert!(start.elapsed() < Duration::from_secs(5), "never: the programs");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
@@ -1174,9 +1187,7 @@ async fn a_permission_that_is_withdrawn_meanwhile_is_not_used() {
     world.admin(Method::PUT, path, rule).await;
     world.programs(|programs| programs.held = "/1/download");
     world.ask(SALT).await;
-    while world.programs(|programs| programs.count("prowlarr file")) == 0 {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    world.until_programs(|programs| programs.count("prowlarr file") > 0).await;
     let (status, _) = world.admin(Method::DELETE, path, Value::Null).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     world.programs(|programs| programs.held = "");
@@ -1709,9 +1720,7 @@ async fn a_download_that_is_cut_at_its_start_is_made_once() {
     world.wake_up();
     world.ask(SALT).await;
     world.until("exists (select 1 from download where state = 'starting')").await;
-    while world.adds() == 0 {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    world.until_programs(|programs| !programs.done.is_empty()).await;
     // qBittorrent has it, and the server is killed before it reads the answer.
     let state = "select state || (select state from download) from request";
     assert_eq!(world.one::<String>(state).await, "searchingstarting");
@@ -1804,9 +1813,7 @@ async fn a_book_that_is_refused_while_its_files_come_stays_out_of_the_library() 
         programs.held = "/file/50/0";
         programs.finish_item(50);
     });
-    while world.programs(|programs| programs.sent) == 0 {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    world.until_programs(|programs| programs.sent > 0).await;
     // Nothing takes the files away before they are whole.
     world.programs(|programs| programs.down.push("torbox"));
     world.post(&format!("/requests/{id}/refuse"), json!({})).await;
@@ -2419,9 +2426,7 @@ async fn a_request_that_is_taken_back_while_its_download_starts_leaves_nothing()
         let world = World::with(&services, vec![known("Good one", 'a')]).await;
         world.programs(|programs| programs.held = held);
         let id = world.ask(SALT).await;
-        while world.adds() == 0 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        world.until_programs(|programs| !programs.done.is_empty()).await;
         world.listener(Method::DELETE, &format!("/requests/{id}"), Value::Null).await;
         assert_eq!(world.first().await, Value::Null);
         world.programs(|programs| programs.held = "");
@@ -2642,6 +2647,23 @@ async fn asking_and_taking_back_does_not_search_again() {
     // The clock was ahead.
     world.change("update recent_ask set asked_at = asked_at + 315360000000").await;
     world.ask("B0BOOK0002").await;
+}
+
+/// Prowlarr did not answer, for a book that was refused meanwhile.
+#[tokio::test]
+async fn a_search_that_fails_says_nothing_about_a_refused_book() {
+    let world = World::start(vec![]).await;
+    world.programs(|programs| {
+        programs.held = "/api/v1/indexer";
+        programs.down.push("prowlarr");
+    });
+    let id = world.ask(SALT).await;
+    world.until_programs(|programs| programs.is_waiting).await;
+    world.post(&format!("/requests/{id}/refuse"), json!({ "word": "Not now." })).await;
+    world.programs(|programs| programs.held = "");
+    world.until("not exists (select 1 from job where state = 'running')").await;
+    let first = world.first().await;
+    assert_eq!((&first["reason"], &first["next_at"]), (&json!(""), &Value::Null));
 }
 
 /// It goes on with what was found, and with the program that did not answer.
