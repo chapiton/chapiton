@@ -1,18 +1,22 @@
 //! What an administrator chose for the requests.
 
-use axum::{
-    Json,
-    extract::{Path, State as AppState},
-    http::StatusCode,
-};
+use std::collections::BTreeMap;
+
+use axum::{Json, extract::State as AppState, http::StatusCode};
 use rusqlite::{Connection, Transaction};
 use serde::{Deserialize, Serialize};
 
-use super::{State, flow};
+use super::{
+    State, flow,
+    sites::{self, Site},
+};
 use crate::{
     Error, Result, access,
     app::App,
-    services::{Program, prowlarr},
+    services::{
+        Program,
+        prowlarr::{self, Indexer},
+    },
     settings,
 };
 
@@ -75,8 +79,8 @@ impl Rule {
     }
 }
 
-/// The rule of one tracker. Both the number and the name must agree: another
-/// Prowlarr gives the same number to another site, which nobody chose.
+/// The rule of one tracker, which is its name: another Prowlarr gives its number to
+/// another site, which nobody chose. The number is the last one that it had.
 #[derive(Clone, Serialize, Deserialize)]
 struct Chosen {
     id: i64,
@@ -102,27 +106,41 @@ pub fn folder(connection: &Connection) -> Result<Option<i64>> {
 }
 
 /// Everything that is not known to be public is private.
-pub async fn rule(app: &App, name: &str, id: i64, private: bool) -> Result<Rule> {
+pub async fn rule(app: &App, name: &str, private: bool) -> Result<Rule> {
     let chosen = app.db.read(chosen).await?;
-    let chosen = chosen.into_iter().find(|one| one.id == id && one.name == name);
-    Ok(chosen.map_or_else(|| Rule::usual(private), Rule::from))
+    Ok(rule_of(&chosen, name).unwrap_or_else(|| Rule::usual(private)))
 }
 
-/// Whether an administrator said that TorBox may have the private torrents of this
-/// tracker.
-pub fn is_private_allowed(connection: &Connection, id: i64, name: &str) -> Result<bool> {
-    let is_it = |one: &Chosen| one.id == id && one.name == name && one.private_to_torbox;
-    Ok(chosen(connection)?.iter().any(is_it))
+/// There was one for each number of a name before. All of them must allow it.
+fn rule_of(chosen: &[Chosen], name: &str) -> Option<Rule> {
+    let rules = chosen.iter().filter(|one| one.name == name).cloned().map(Rule::from);
+    rules.reduce(|one, next| Rule {
+        private_to_torbox: one.private_to_torbox && next.private_to_torbox,
+        ..next
+    })
+}
+
+/// Leaves the trackers whose private torrents TorBox may not have.
+pub fn keep_those_that_refuse(connection: &Connection, names: &mut Vec<String>) -> Result<()> {
+    let chosen = chosen(connection)?;
+    names.retain(|name| !rule_of(&chosen, name).is_some_and(|rule| rule.private_to_torbox));
+    Ok(())
 }
 
 fn chosen(connection: &Connection) -> Result<Vec<Chosen>> {
     Ok(settings::get(connection, TRACKERS)?.unwrap_or_default())
 }
 
-/// A site that was added again has another number, and its old one again if Prowlarr is
-/// installed again. So a permission is withdrawn for all the numbers of this name.
-fn withdraw(all: &mut [Chosen], name: &str) {
-    all.iter_mut().filter(|one| one.name == name).for_each(|one| one.private_to_torbox = false);
+/// With the last number of each site, a "no" finds the names that it had before.
+pub fn follow(t: &Transaction, listed: &[Indexer]) -> Result<()> {
+    let (mut all, mut has_moved) = (chosen(t)?, false);
+    for one in &mut all {
+        let site = listed.iter().find(|site| site.name == one.name && site.id != one.id);
+        if let Some(site) = site {
+            (one.id, has_moved) = (site.id, true);
+        }
+    }
+    if has_moved { settings::set(t, TRACKERS, &all) } else { Ok(()) }
 }
 
 /// For a backup that takes the place of the database. An administrator may have
@@ -230,7 +248,9 @@ pub async fn change(
 
 #[derive(Serialize)]
 pub struct Tracker {
+    /// The last one that is known, if it is gone.
     id: i64,
+    /// Which one it is.
     name: String,
     private: bool,
     enabled: bool,
@@ -238,67 +258,101 @@ pub struct Tracker {
     rule: Rule,
     /// Whether an administrator chose this rule.
     chosen: bool,
+    /// Prowlarr has no such name any more. Its private torrents are still its own.
+    gone: bool,
+    /// The one that has the number of a gone one now: it may be its new name.
+    same_number: Option<String>,
 }
 
-/// Those of Prowlarr now, with the rule of each.
+/// Those of Prowlarr now, then those that are gone, with the rule of each.
 pub async fn trackers(AppState(app): AppState<App>) -> Result<Json<Vec<Tracker>>> {
-    let (indexers, chosen) = (prowlarr::indexers(&app).await?, app.db.read(chosen).await?);
-    let tracker = |indexer: prowlarr::Indexer| {
-        let rule = chosen.iter().find(|one| one.id == indexer.id && one.name == indexer.name);
-        Tracker {
-            chosen: rule.is_some(),
-            rule: rule.cloned().map_or_else(|| Rule::usual(indexer.private), Rule::from),
-            id: indexer.id,
-            name: indexer.name,
-            private: indexer.private,
-            enabled: indexer.enabled,
-        }
+    let listed = prowlarr::indexers(&app).await?;
+    let work = move |connection: &Connection| {
+        let (chosen, gone) = (chosen(connection)?, gone(connection, &listed)?);
+        let tracker = |id, name: String, private, enabled| {
+            let rule = rule_of(&chosen, &name);
+            Tracker {
+                chosen: rule.is_some(),
+                rule: rule.unwrap_or_else(|| Rule::usual(private)),
+                gone: false,
+                same_number: None,
+                id,
+                name,
+                private,
+                enabled,
+            }
+        };
+        let gone = gone.into_values().map(|Site { id, name, private }| {
+            let same_number = listed.iter().find(|one| one.id == id).map(|one| one.name.clone());
+            Tracker { gone: true, same_number, ..tracker(id, name, private, false) }
+        });
+        let all =
+            listed.iter().map(|one| tracker(one.id, one.name.clone(), one.private, one.enabled));
+        Ok(all.chain(gone).collect())
     };
-    Ok(Json(indexers.into_iter().map(tracker).collect()))
+    app.db.read(work).await.map(Json)
 }
 
+/// The names that are not in Prowlarr and that count all the same: they have a private
+/// torrent, or a rule.
+fn gone(connection: &Connection, listed: &[Indexer]) -> Result<BTreeMap<String, Site>> {
+    let sites = sites::private(connection)?.into_iter().map(|site| (site.name.clone(), site));
+    let mut gone: BTreeMap<_, _> = sites.collect();
+    for Chosen { id, name, .. } in chosen(connection)? {
+        gone.entry(name.clone()).or_insert(Site { id, name, private: false }).id = id;
+    }
+    gone.retain(|name, _| !listed.iter().any(|one| one.name == *name));
+    Ok(gone)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Change {
+    name: String,
+    /// The usual one if there is none.
+    rule: Option<Rule>,
+}
+
+/// The name is not in the address: it may hold anything, such as a slash, and what
+/// stands before the server may read the address in its own way.
 pub async fn change_tracker(
     AppState(app): AppState<App>,
-    Path(id): Path<i64>,
-    Json(rule): Json<Rule>,
+    Json(Change { name, rule }): Json<Change>,
 ) -> Result<StatusCode> {
-    if !matches!(rule.programs[..], [_] | [Program::Torbox, Program::Qbittorrent])
-        && rule.programs != [Program::Qbittorrent, Program::Torbox]
+    if let Some(Rule { programs, .. }) = &rule
+        && !matches!(programs[..], [_] | [Program::Torbox, Program::Qbittorrent])
+        && *programs != [Program::Qbittorrent, Program::Torbox]
     {
         return Err(Error::BadRequest("choose one program, or both in their order"));
     }
-    // The name comes from Prowlarr: it proves which site this number is.
-    let indexers = prowlarr::indexers(&app).await?;
-    let indexer = indexers.into_iter().find(|one| one.id == id).ok_or(Error::NotFound)?;
-    let Rule { programs, private_to_torbox } = rule;
-    let new = Chosen { id, name: indexer.name, programs, private_to_torbox };
+    let (listed, unknown) = match prowlarr::indexers(&app).await {
+        // What was allowed is taken back even if Prowlarr does not answer. But only
+        // Prowlarr knows whether a name that is new here is the new one of a site.
+        Err(error) if rule.is_none() => (Vec::new(), error),
+        listed => (listed?, Error::NotFound),
+    };
     app.db
         .write(move |t| {
+            let id = listed.iter().find(|one| one.name == name).map(|one| one.id);
+            let id = id.or(gone(t, &listed)?.get(&name).map(|site| site.id));
+            let id = id.ok_or(unknown)?;
             let mut all = chosen(t)?;
-            all.retain(|one| one.id != id);
-            if !new.private_to_torbox {
-                withdraw(&mut all, &new.name);
+            let mut ids = vec![id];
+            ids.extend(all.extract_if(.., |one| one.name == name).map(|one| one.id));
+            if !rule.as_ref().is_some_and(|rule| rule.private_to_torbox) {
+                // It may have had another name, and what it had then is still its own.
+                let is_there = |name: &str| listed.iter().any(|one| one.name == name);
+                let before = all.iter_mut().filter(|one| ids.contains(&one.id));
+                before
+                    .filter(|one| !is_there(&one.name))
+                    .for_each(|one| one.private_to_torbox = false);
             }
-            if all.len() >= MAX_TRACKERS {
-                return Err(Error::BadRequest("there are too many rules"));
+            if let Some(Rule { programs, private_to_torbox }) = rule {
+                if all.len() >= MAX_TRACKERS {
+                    return Err(Error::BadRequest("there are too many rules"));
+                }
+                all.push(Chosen { id, name, programs, private_to_torbox });
             }
-            all.push(new);
-            settings::set(t, TRACKERS, &all)
-        })
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// Back to the usual rule. It works even if Prowlarr does not answer.
-pub async fn forget_tracker(
-    AppState(app): AppState<App>,
-    Path(id): Path<i64>,
-) -> Result<StatusCode> {
-    app.db
-        .write(move |t| {
-            let mut all = chosen(t)?;
-            let forgotten: Vec<Chosen> = all.extract_if(.., |one| one.id == id).collect();
-            forgotten.iter().for_each(|one| withdraw(&mut all, &one.name));
             settings::set(t, TRACKERS, &all)
         })
         .await?;

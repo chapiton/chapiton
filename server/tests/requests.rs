@@ -155,7 +155,8 @@ struct Programs {
     says_hashes: bool,
     /// All that the server was told: this site has this torrent, and is private.
     told: Vec<(String, (i64, &'static str), bool)>,
-    /// An administrator allowed that TorBox gets the private torrents of these.
+    /// An administrator allowed that TorBox gets the private torrents of these. The
+    /// number is the one that each had since, or 0 if it had several.
     allowed: Vec<(i64, &'static str)>,
     /// What TorBox got and must not have.
     leaked: Vec<String>,
@@ -224,27 +225,28 @@ impl Programs {
     }
 
     fn tell(&mut self, hash: &str, site: i64, is_private: bool) {
-        let name = self.sites.iter().find(|one| one.0 == site).unwrap().1;
+        let name = self.name(site);
         let fact = (hash.to_owned(), (site, name), is_private || self.is_private(site));
         if !self.told.contains(&fact) {
             self.told.push(fact);
         }
     }
 
-    /// Whether TorBox may have this torrent, by the rules that people read. The site is
-    /// the one of today with this number, or else with this name.
+    /// Whether TorBox may have this torrent, by the rules that people read. A site is
+    /// its name. If nobody has it now, the one with its number may be the same site.
     fn is_leak(&self, hash: &str) -> bool {
         let of_it = self.told.iter().filter(|(other, ..)| other == hash);
-        let mut facts = of_it.map(|(_, site, private)| {
-            let today = self.sites.iter().find(|one| one.0 == site.0);
-            let today = today.or_else(|| self.sites.iter().find(|one| one.1 == site.1));
-            match today {
-                Some(today) if *private || self.is_private(today.0) => self.allowed.contains(today),
-                Some(_) => true,
-                None => !private,
-            }
+        let mut facts = of_it.map(|(_, (number, name), private)| {
+            let named = self.sites.iter().find(|one| one.1 == *name);
+            let today = named.or_else(|| self.sites.iter().find(|one| one.0 == *number));
+            let is_private = *private || today.is_some_and(|one| self.is_private(one.0));
+            !is_private || self.allowed.iter().any(|one| one.1 == *name)
         });
         !facts.all(|may| may)
+    }
+
+    fn name(&self, site: i64) -> &'static str {
+        self.sites.iter().find(|one| one.0 == site).unwrap().1
     }
 
     fn count(&self, done: &str) -> usize {
@@ -702,7 +704,9 @@ impl World {
             .env("CHAPITON_DATA", data.path())
             .output()
             .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{errors}");
+        self.said.lock().unwrap().push_str(&errors);
         data
     }
 
@@ -747,21 +751,40 @@ impl World {
         self.until(&format!("(select {is_over} from request)")).await;
     }
 
+    /// The usual one if there is no rule.
+    async fn rule(&self, name: &str, rule: Value) -> StatusCode {
+        let body = json!({ "name": name, "rule": rule });
+        self.admin(Method::PUT, "/requests/trackers", body).await.0
+    }
+
+    async fn trackers(&self) -> Value {
+        self.admin(Method::GET, "/requests/trackers", Value::Null).await.1
+    }
+
     async fn allow_private(&self, site: i64) {
-        let rule = json!({ "programs": ["torbox"], "private_to_torbox": true });
-        let path = format!("/requests/trackers/{site}");
-        assert_eq!(self.admin(Method::PUT, &path, rule).await.0, StatusCode::NO_CONTENT);
+        let name = self.programs(|programs| programs.name(site));
+        assert_eq!(self.rule(name, may_have_private(&["torbox"])).await, StatusCode::NO_CONTENT);
         self.programs(|programs| {
-            let site = *programs.sites.iter().find(|one| one.0 == site).unwrap();
-            programs.allowed.retain(|one| one.0 != site.0);
-            programs.allowed.push(site);
+            programs.allowed.retain(|one| one.1 != name);
+            programs.allowed.push((site, name));
         });
     }
 
+    /// Those of its old names too, which only Prowlarr knows.
     async fn forbid_private(&self, site: i64) {
-        let path = format!("/requests/trackers/{site}");
-        assert_eq!(self.admin(Method::DELETE, &path, Value::Null).await.0, StatusCode::NO_CONTENT);
-        self.programs(|programs| programs.allowed.retain(|one| one.0 != site));
+        let name = self.programs(|programs| programs.name(site));
+        let status = self.rule(name, Value::Null).await;
+        self.programs(|programs| {
+            if programs.down.contains(&"prowlarr") {
+                // Nothing was allowed for a name that is not known.
+                assert!([StatusCode::NO_CONTENT, StatusCode::BAD_GATEWAY].contains(&status));
+                return programs.allowed.retain(|one| one.1 != name);
+            }
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            let sites = programs.sites.clone();
+            let is_there = |name| sites.iter().any(|one| one.1 == name);
+            programs.allowed.retain(|one| one.1 != name && (one.0 != site || is_there(one.1)));
+        });
     }
 
     /// No search runs, and none has to.
@@ -792,7 +815,10 @@ impl World {
                 let at = chance.below(programs.sites.len());
                 let number = 1 + chance.below(9) as i64;
                 if programs.sites.iter().all(|one| one.0 != number) {
+                    let name = programs.sites[at].1;
                     programs.sites[at].0 = number;
+                    let mut allowed = programs.allowed.iter_mut();
+                    allowed.find(|one| one.1 == name).into_iter().for_each(|one| one.0 = 0);
                 }
             }
             programs.is_private_now = chance.is_one_in(4);
@@ -1386,6 +1412,15 @@ async fn a_torrent_that_the_person_has_in_torbox_stays_theirs() {
 
 // ------------------------------------------------------------- Trackers
 
+fn may_have_private(programs: &[&str]) -> Value {
+    json!({ "programs": programs, "private_to_torbox": true })
+}
+
+/// What an administrator reads if TorBox may not have it because of these trackers.
+fn held_by(trackers: &[&str]) -> Value {
+    json!({ "service": "torbox", "problem": "private_torrent", "trackers": trackers })
+}
+
 #[tokio::test]
 async fn a_private_torrent_goes_to_torbox_only_if_an_administrator_said_so() {
     let mut private = known("Good one", 'a');
@@ -1416,8 +1451,7 @@ async fn a_private_torrent_of_a_public_site_is_private() {
     world.ask(SALT).await;
     for searches in 1..=5 {
         world.until(&format!("(select searches = {searches} from request)")).await;
-        let detail = &world.first().await["detail"];
-        assert_eq!(*detail, json!({ "service": "torbox", "problem": "private_torrent" }));
+        assert_eq!(world.first().await["detail"], held_by(&["Harbour"]));
         world.change("update request set looked_at = 0").await;
         world.next_job().await;
     }
@@ -1430,14 +1464,15 @@ async fn the_rule_of_a_tracker_is_for_this_tracker() {
     let mut private = known("Good one", 'a');
     private.indexer = 2;
     let world = World::with(&["prowlarr", "torbox"], vec![private]).await;
-    let (_, trackers) = world.admin(Method::GET, "/requests/trackers", Value::Null).await;
     assert_eq!(
-        trackers,
+        world.trackers().await,
         json!([
             { "id": 1, "name": "Harbour", "private": false, "enabled": true, "chosen": false,
-              "programs": ["torbox", "qbittorrent"], "private_to_torbox": false },
+              "programs": ["torbox", "qbittorrent"], "private_to_torbox": false,
+              "gone": false, "same_number": null },
             { "id": 2, "name": "Quiet Pier", "private": true, "enabled": true, "chosen": false,
-              "programs": ["qbittorrent"], "private_to_torbox": false },
+              "programs": ["qbittorrent"], "private_to_torbox": false,
+              "gone": false, "same_number": null },
         ])
     );
     world.ask(SALT).await;
@@ -1446,26 +1481,25 @@ async fn the_rule_of_a_tracker_is_for_this_tracker() {
     assert_eq!(*detail, json!({ "service": "qbittorrent", "problem": "not_set" }));
 
     // TorBox alone, but not for what is private.
-    let put = async |path: &str, body| world.admin(Method::PUT, path, body).await.0;
-    let rule = json!({ "programs": ["torbox"] });
-    assert_eq!(put("/requests/trackers/2", rule).await, StatusCode::NO_CONTENT);
+    let done = StatusCode::NO_CONTENT;
+    assert_eq!(world.rule("Quiet Pier", json!({ "programs": ["torbox"] })).await, done);
     // Allowed for another tracker.
-    let all = json!({ "programs": ["torbox"], "private_to_torbox": true });
-    assert_eq!(put("/requests/trackers/1", all.clone()).await, StatusCode::NO_CONTENT);
+    let all = may_have_private(&["torbox"]);
+    assert_eq!(world.rule("Harbour", all.clone()).await, done);
     world.next_job().await;
     world.until("(select detail like '%private_torrent%' from request)").await;
     assert_eq!(world.adds(), 0);
 
-    // Allowed for number 2 of a Prowlarr that is not this one any more.
-    assert_eq!(put("/requests/trackers/2", all.clone()).await, StatusCode::NO_CONTENT);
+    // Allowed for number 2, which has another name now.
+    assert_eq!(world.rule("Quiet Pier", all.clone()).await, done);
     world.programs(|programs| programs.sites[1].1 = "Other Pier");
     world.next_job().await;
     world.until("(select detail like '%not_set%' from request)").await;
     assert_eq!(world.adds(), 0);
     assert_eq!(world.one::<i64>("select count(*) from refused_release").await, 0);
 
-    // An administrator gave it this name, and says it again: no search is needed.
-    assert_eq!(put("/requests/trackers/2", all.clone()).await, StatusCode::NO_CONTENT);
+    // An administrator says it again for this name. What they said for the old one stands.
+    assert_eq!(world.rule("Other Pier", all.clone()).await, done);
     world.next_job().await;
     world.until_downloading('a').await;
     assert_eq!(world.one::<i64>("select count(distinct indexer) from found_release").await, 1);
@@ -1473,24 +1507,171 @@ async fn the_rule_of_a_tracker_is_for_this_tracker() {
 
     // It can be taken back while Prowlarr is down, and never written wrongly.
     world.programs(|programs| programs.down.push("prowlarr"));
-    assert_eq!(put("/requests/trackers/2", all.clone()).await, StatusCode::BAD_GATEWAY);
-    let (status, _) = world.admin(Method::DELETE, "/requests/trackers/2", Value::Null).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(world.rule("Other Pier", all.clone()).await, StatusCode::BAD_GATEWAY);
+    // It may be the new name of one that was allowed.
+    assert_eq!(world.rule("Far Quay", Value::Null).await, StatusCode::BAD_GATEWAY);
+    assert_eq!(world.rule("Other Pier", Value::Null).await, done);
     world.programs(|programs| programs.down.clear());
-    let (_, trackers) = world.admin(Method::GET, "/requests/trackers", Value::Null).await;
-    assert_eq!((&trackers[0]["chosen"], &trackers[1]["chosen"]), (&json!(true), &json!(false)));
-    for (path, body, expected) in [
-        ("/requests/trackers/3", all, StatusCode::NOT_FOUND),
-        ("/requests/trackers/1", json!({ "programs": [] }), StatusCode::BAD_REQUEST),
-        (
-            "/requests/trackers/1",
-            json!({ "programs": ["torbox", "torbox"] }),
-            StatusCode::BAD_REQUEST,
-        ),
+    let trackers = world.trackers().await;
+    let shown = |at: usize| {
+        let one = &trackers[at];
+        json!([one["name"], one["gone"], one["chosen"], one["private_to_torbox"]])
+    };
+    assert_eq!(shown(0), json!(["Harbour", false, true, true]));
+    assert_eq!(shown(1), json!(["Other Pier", false, false, false]));
+    assert_eq!(shown(2), json!(["Quiet Pier", true, true, false]));
+    assert_eq!(trackers[2]["same_number"], "Other Pier");
+    let wrong = StatusCode::BAD_REQUEST;
+    for (name, rule, expected) in [
+        ("Far Quay", all, StatusCode::NOT_FOUND),
+        ("Far Quay", Value::Null, StatusCode::NOT_FOUND),
+        ("Harbour", json!({ "programs": [] }), wrong),
+        ("Harbour", json!({ "programs": ["torbox", "torbox"] }), wrong),
     ] {
-        assert_eq!(put(path, body.clone()).await, expected, "{body}");
+        assert_eq!(world.rule(name, rule.clone()).await, expected, "{name} {rule}");
     }
-    assert!(put("/requests/trackers/1", json!({ "programs": ["other"] })).await.is_client_error());
+    assert!(world.rule("Harbour", json!({ "programs": ["other"] })).await.is_client_error());
+}
+
+/// It was renamed, and the administrator says no for the name that they see.
+#[tokio::test]
+async fn a_no_counts_for_the_old_name_of_a_site_too() {
+    let no = json!({ "programs": ["torbox"] });
+    for (has_moved, rule) in [(false, Value::Null), (false, no.clone()), (true, no)] {
+        let sites = [(1, "Harbour"), (2, "Quiet Pier")];
+        let world = World::without_a_program(on_sites(&[2]), &sites).await;
+        world.allow_private(2).await;
+        if has_moved {
+            world.programs(|programs| programs.sites[1].0 = 6);
+            world.search_again(&[1]).await;
+        }
+        world.programs(|programs| programs.sites[1].1 = "Old Pier");
+        assert_eq!(world.rule("Old Pier", rule).await, StatusCode::NO_CONTENT);
+        world.set("torbox").await;
+        world.search_again(&[1]).await;
+        world.next_job().await;
+        world.live(1).await;
+        assert_eq!(world.adds(), 0, "{has_moved}");
+        assert_eq!(world.first().await["detail"], held_by(&["Quiet Pier"]), "{has_moved}");
+        world.stop().await;
+    }
+}
+
+/// An older version kept one for each number of a name.
+#[tokio::test]
+async fn of_several_rules_for_one_name_each_must_say_yes() {
+    let world = World::with(&["prowlarr", "torbox"], on_sites(&[2])).await;
+    for answers in [[true, false], [false, true]] {
+        let rule = |(id, yes)| json!({ "id": id, "name": "Quiet Pier", "programs": ["torbox"], "private_to_torbox": yes });
+        let rules: Vec<_> = [2, 7].into_iter().zip(answers).map(rule).collect();
+        let sql = format!(
+            "insert or replace into setting values ('requests.trackers', '{}')",
+            json!(rules)
+        );
+        world.change(&sql).await;
+        assert_eq!(world.trackers().await[1]["private_to_torbox"], false);
+        if world.one::<i64>("select count(*) from request").await == 0 {
+            world.ask(SALT).await;
+        }
+        world.next_job().await;
+        world.live(1).await;
+        assert_eq!(world.first().await["detail"], held_by(&["Quiet Pier"]), "{answers:?}");
+        assert_eq!(world.adds(), 0, "{answers:?}");
+    }
+    world.allow_private(2).await;
+    world.next_job().await;
+    world.until_downloading('a').await;
+}
+
+/// There is only TorBox, and nobody would ever know why the book does not come.
+#[tokio::test]
+async fn an_administrator_can_allow_a_site_that_is_gone() {
+    const GONE: &str = "\u{ce}le / Quai 9?";
+    let world = World::without_a_program(on_sites(&[2]), &[(1, "Harbour"), (2, GONE)]).await;
+    world.programs(|programs| programs.sites[1] = (4, "Deep Dock"));
+    world.set("torbox").await;
+    world.search_again(&[1]).await;
+    world.live(1).await;
+    assert_eq!(world.adds(), 0);
+    let first = world.first().await;
+    assert_eq!((&first["reason"], &first["detail"]), (&json!("service"), &held_by(&[GONE])));
+
+    // Whoever asked reads that a program is missing, and nothing of a tracker.
+    world.said.lock().unwrap().clear();
+    for path in ["/requests", "/requests/asked?asins=B0SALT0001"] {
+        assert_eq!(world.listener(Method::GET, path, Value::Null).await.0, StatusCode::OK);
+    }
+    world.ask(SALT).await;
+    let said = world.said.lock().unwrap().clone();
+    assert!(said.contains("\"service\""), "{said}");
+    for secret in ["Quai", "Harbour", "tracker", "private"] {
+        assert!(!said.contains(secret), "{secret} {said}");
+    }
+
+    let gone = |chosen, same_number| {
+        let programs = if chosen { "torbox" } else { "qbittorrent" };
+        json!({ "id": 2, "name": GONE, "private": true, "enabled": false, "chosen": chosen,
+            "programs": [programs], "private_to_torbox": chosen, "gone": true, "same_number": same_number })
+    };
+    assert_eq!(world.trackers().await[2], gone(false, Value::Null));
+    world.programs(|programs| programs.sites.push((2, "Old Pier")));
+    assert_eq!(world.trackers().await[3], gone(false, json!("Old Pier")));
+    let yes = may_have_private(&["torbox"]);
+    assert_eq!(world.rule(GONE, yes).await, StatusCode::NO_CONTENT);
+    assert_eq!(world.trackers().await[3], gone(true, json!("Old Pier")));
+    world.next_job().await;
+    world.until_downloading('a').await;
+    assert_eq!(world.programs(|programs| programs.count("torbox add")), 1);
+
+    assert_eq!(world.rule(GONE, Value::Null).await, StatusCode::NO_CONTENT);
+    assert_eq!(world.trackers().await[3], gone(false, json!("Old Pier")));
+}
+
+/// Prowlarr was just installed again: it has no site yet.
+#[tokio::test]
+async fn an_empty_prowlarr_erases_nothing() {
+    let sites = [(1, "Harbour"), (3, "Lighthouse")];
+    let world = World::without_a_program(on_sites(&[1, 3]), &sites).await;
+    world.programs(|programs| programs.sites.clear());
+    world.search_again(&[]).await;
+    // Harbour is private when it is back, and says nothing.
+    world.programs(|programs| {
+        programs.sites = sites.to_vec();
+        programs.is_private_now = true;
+        programs.silent = vec![1];
+    });
+    world.set("torbox").await;
+    world.search_again(&[3]).await;
+    world.next_job().await;
+    world.live(1).await;
+    assert_eq!(world.adds(), 0);
+    assert_eq!(world.first().await["detail"], held_by(&["Harbour"]));
+
+    // Once private stays private.
+    world.programs(|programs| programs.is_private_now = false);
+    world.next_job().await;
+    world.live(1).await;
+    assert_eq!(world.adds(), 0);
+}
+
+/// Prowlarr was installed again, and another site has the number.
+#[tokio::test]
+async fn a_no_for_another_site_takes_nothing_back() {
+    let world = World::asleep(&["prowlarr", "torbox"], Vec::new()).await;
+    world.programs(|programs| programs.sites = vec![(2, "Quiet Pier")]);
+    world.allow_private(2).await;
+    world.programs(|programs| programs.sites = vec![(6, "Quiet Pier"), (2, "Deep Dock")]);
+    let no = json!({ "programs": ["torbox"] });
+    assert_eq!(world.rule("Deep Dock", no).await, StatusCode::NO_CONTENT);
+    assert_eq!(world.trackers().await[0]["private_to_torbox"], true);
+
+    // Nobody knows that it is private.
+    world.programs(|programs| programs.sites.clear());
+    let trackers = world.trackers().await;
+    assert_eq!(
+        (&trackers[1]["name"], &trackers[1]["private"]),
+        (&json!("Quiet Pier"), &json!(false))
+    );
 }
 
 /// A tracker counts each fetch, even of what nobody may use.
@@ -1501,12 +1682,11 @@ async fn a_private_torrent_that_no_program_may_have_is_not_fetched() {
     private.indexer = 2;
     let world = World::with(&["prowlarr", "torbox"], vec![private]).await;
     let rule = json!({ "programs": ["qbittorrent", "torbox"] });
-    world.admin(Method::PUT, "/requests/trackers/2", rule).await;
+    world.rule("Quiet Pier", rule).await;
     world.ask(SALT).await;
     for searches in 1..=5 {
         world.until(&format!("(select searches = {searches} from request)")).await;
-        let detail = &world.first().await["detail"];
-        assert_eq!(*detail, json!({ "service": "torbox", "problem": "private_torrent" }));
+        assert_eq!(world.first().await["detail"], held_by(&["Quiet Pier"]));
         world.next_job().await;
     }
     assert_eq!(world.programs(|programs| programs.count("prowlarr file")), 0);
@@ -1531,8 +1711,8 @@ async fn a_torrent_is_fetched_once_for_all_its_attempts() {
     for (program, indexer) in [("qbittorrent", 2), ("torbox", 1)] {
         let release = Known { indexer, ..as_file("Good one") };
         let world = World::with(&["prowlarr", program], vec![release]).await;
-        let rule = json!({ "programs": [program], "private_to_torbox": true });
-        world.admin(Method::PUT, &format!("/requests/trackers/{indexer}"), rule).await;
+        let name = world.programs(|programs| programs.name(indexer));
+        world.rule(name, may_have_private(&[program])).await;
         let fetches = || world.programs(|programs| programs.count("prowlarr file"));
         world.programs(|programs| programs.down.push(program));
         world.ask(SALT).await;
@@ -1730,14 +1910,11 @@ async fn a_permission_that_is_withdrawn_meanwhile_is_not_used() {
     let mut private = known("Good one", 'a');
     INFO_HASH.clone_into(&mut private.hash);
     let world = World::with(&["prowlarr", "torbox"], vec![private]).await;
-    let path = "/requests/trackers/1";
-    let rule = json!({ "programs": ["torbox"], "private_to_torbox": true });
-    world.admin(Method::PUT, path, rule).await;
+    world.allow_private(1).await;
     world.programs(|programs| programs.held = "/1/download");
     world.ask(SALT).await;
     world.until_programs(|programs| programs.count("prowlarr file") > 0).await;
-    let (status, _) = world.admin(Method::DELETE, path, Value::Null).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    world.forbid_private(1).await;
     world.programs(|programs| programs.held = "");
     world.until("(select detail like '%private_torrent%' from request)").await;
     assert_eq!(world.adds(), 0);
@@ -1746,9 +1923,7 @@ async fn a_permission_that_is_withdrawn_meanwhile_is_not_used() {
     let mut private = known("Good one", 'a');
     private.indexer = 2;
     let world = World::with(&ALL_PROGRAMS, vec![private]).await;
-    let path = "/requests/trackers/2";
-    let rule = json!({ "programs": ["qbittorrent", "torbox"], "private_to_torbox": true });
-    world.admin(Method::PUT, path, rule).await;
+    world.rule("Quiet Pier", may_have_private(&["qbittorrent", "torbox"])).await;
     world.programs(|programs| {
         let theirs = json!({ "hash": hash('a'), "category": "films", "state": "stalledUP",
             "progress": 1.0, "size": 4000, "eta": 90, "save_path": "/downloads" });
@@ -1757,7 +1932,7 @@ async fn a_permission_that_is_withdrawn_meanwhile_is_not_used() {
     });
     world.ask(SALT).await;
     world.until("exists (select 1 from download where program = 'qbittorrent')").await;
-    world.admin(Method::DELETE, path, Value::Null).await;
+    world.forbid_private(2).await;
     world.programs(|programs| programs.held = "");
     world.until_reason("nothing").await;
     assert_eq!(world.adds(), 0);
@@ -1766,7 +1941,7 @@ async fn a_permission_that_is_withdrawn_meanwhile_is_not_used() {
 /// The site may have become private since the search, and its magnets never say it.
 #[tokio::test]
 async fn a_site_that_is_not_public_any_more_sends_nothing_to_torbox() {
-    let private = json!({ "service": "torbox", "problem": "private_torrent" });
+    let private = held_by(&["Harbour"]);
     let away = json!({ "service": "prowlarr", "problem": "failed" });
     for (case, reason, detail, tries) in [
         ("private", "service", &private, 1),
@@ -1856,7 +2031,7 @@ fn on_sites(sites: &[i64]) -> Vec<Known> {
 /// torrent of number 2 is still one of number 2 if another site has it too.
 #[tokio::test]
 async fn every_private_site_of_a_torrent_must_allow_torbox() {
-    let private = json!({ "service": "torbox", "problem": "private_torrent" });
+    let private = held_by(&["Quiet Pier"]);
     for searches in [
         &[&[2, 4][..]][..],
         &[&[4, 2]],
@@ -1879,7 +2054,7 @@ async fn every_private_site_of_a_torrent_must_allow_torbox() {
                     world.set("torbox").await;
                     world.allow_private(4).await;
                     let rule = json!({ "programs": ["torbox"] });
-                    world.admin(Method::PUT, "/requests/trackers/2", rule).await;
+                    world.rule("Quiet Pier", rule).await;
                     if restarts {
                         world.restart().await;
                     }
@@ -1965,7 +2140,7 @@ async fn a_private_torrent_is_known_after_its_request() {
 async fn what_a_search_finds_meanwhile_counts_before_torbox() {
     let world = World::with(&ALL_PROGRAMS, on_sites(&[1])).await;
     let rule = json!({ "programs": ["qbittorrent", "torbox"] });
-    world.admin(Method::PUT, "/requests/trackers/1", rule).await;
+    world.rule("Harbour", rule).await;
     world.programs(|programs| {
         programs.down.push("full");
         programs.held = "torrents/add";
@@ -2004,18 +2179,18 @@ async fn what_another_request_knows_of_a_site_that_is_private_now_counts() {
     assert_eq!(world.programs(|programs| programs.count("torbox add")), 0);
 }
 
-/// The private site has another name or another number in Prowlarr by now. A public one
-/// has its torrent.
+/// The private site has another name or another number in Prowlarr by now, or is not
+/// there. A public one has its torrent. Whatever else is allowed, only its name counts.
 #[tokio::test]
-async fn a_permission_is_for_the_site_of_today() {
-    for (case, sites, allowed) in [
-        ("the same", &[(2, "Quiet Pier")][..], &[2][..]),
+async fn a_permission_is_for_the_name_of_a_site() {
+    for (case, sites, others) in [
+        ("the same", &[(2, "Quiet Pier")][..], &[][..]),
         ("another name", &[(2, "Old Pier")], &[2]),
-        ("another number", &[(6, "Quiet Pier")], &[6]),
-        ("public now", &[(5, "Quiet Pier")], &[5]),
-        // Nobody knows which of them it is.
-        ("both", &[(6, "Quiet Pier"), (2, "Old Pier")], &[2, 6]),
-        ("gone", &[(4, "Deep Dock")], &[]),
+        ("another number", &[(6, "Quiet Pier")], &[]),
+        ("public now", &[(5, "Quiet Pier")], &[]),
+        ("installed again", &[(6, "Quiet Pier"), (2, "Deep Dock")], &[2]),
+        ("installed again without it", &[(2, "Deep Dock")], &[2]),
+        ("gone", &[(4, "Deep Dock")], &[4]),
     ] {
         let world = World::without_a_program(on_sites(&[2]), &[(1, "Harbour"), (2, "Quiet Pier")]);
         let world = world.await;
@@ -2025,15 +2200,13 @@ async fn a_permission_is_for_the_site_of_today() {
         });
         world.set("torbox").await;
         world.search_again(&[1]).await;
-        for site in allowed {
-            world.next_job().await;
-            world.live(1).await;
-            assert_eq!(world.adds(), 0, "{case}");
+        for site in others {
             world.allow_private(*site).await;
         }
         world.next_job().await;
         world.live(1).await;
-        assert_eq!(world.programs(|programs| programs.count("torbox add")), allowed.len().min(1));
+        assert_eq!(world.adds(), 0, "{case}");
+        assert_eq!(world.first().await["detail"], held_by(&["Quiet Pier"]), "{case}");
         if case == "gone" {
             // TorBox gets another one, and qBittorrent may have this one.
             let other = Known { title: "Good two", ..known("Good two", 'b') };
@@ -2051,6 +2224,13 @@ async fn a_permission_is_for_the_site_of_today() {
                 done,
                 expected.map(|(add, hash)| format!("{add} {hash}")).collect::<Vec<_>>()
             );
+        } else {
+            let yes = may_have_private(&["torbox"]);
+            assert_eq!(world.rule("Quiet Pier", yes).await, StatusCode::NO_CONTENT);
+            world.programs(|programs| programs.allowed.push((0, "Quiet Pier")));
+            world.next_job().await;
+            world.until_downloading('a').await;
+            assert_eq!(world.programs(|programs| programs.count("torbox add")), 1, "{case}");
         }
         world.stop().await;
     }
@@ -2070,8 +2250,7 @@ async fn a_permission_that_is_withdrawn_does_not_come_back_with_an_old_number() 
             world.forbid_private(7).await;
         } else {
             let rule = json!({ "programs": ["torbox"], "private_to_torbox": false });
-            let (status, _) = world.admin(Method::PUT, "/requests/trackers/7", rule).await;
-            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(world.rule("Quiet Pier", rule).await, StatusCode::NO_CONTENT);
         }
         world.programs(|programs| {
             programs.sites[1].0 = 2;
@@ -2082,8 +2261,7 @@ async fn a_permission_that_is_withdrawn_does_not_come_back_with_an_old_number() 
         world.next_job().await;
         world.live(DAY).await;
         assert_eq!(world.adds(), 0, "{is_forgotten}");
-        let (_, trackers) = world.admin(Method::GET, "/requests/trackers", Value::Null).await;
-        assert_eq!(trackers[1]["private_to_torbox"], false, "{is_forgotten}");
+        assert_eq!(world.trackers().await[1]["private_to_torbox"], false, "{is_forgotten}");
         world.stop().await;
     }
 }
@@ -2120,21 +2298,34 @@ async fn a_restore_forgets_no_private_torrent() {
     }
 }
 
-/// Nothing but a restore repairs a damaged database.
+/// Nothing but a restore repairs a damaged database. A name is not needed to know that
+/// a torrent is private.
 #[tokio::test]
-async fn a_site_whose_name_is_damaged_stops_no_restore() {
+async fn a_site_whose_name_is_damaged_stops_nothing() {
     let mut world = World::with(&["prowlarr", "torbox"], on_sites(&[2])).await;
     let name = world.back_up().await;
     world.ask(SALT).await;
     world.until_reason("service").await;
-    world.change("insert into torrent_site values ('0', 2, cast(x'ff' as text), 1)").await;
-    let sites = "select group_concat(indexer) from torrent_site";
+    world
+        .change(&format!(
+            "insert into torrent_site values ('0', 2, cast(x'ff' as text), 1),
+             (cast(x'ff' as text), 2, 'Far Quay', 1), ('{}', 1, cast(x'fe' as text), 0)",
+            hash('a')
+        ))
+        .await;
+    world.search_again(&[2]).await;
+    assert_eq!(world.first().await["reason"], "service");
+    assert!(world.trackers().await[2]["gone"].as_bool().unwrap());
+    let sites = "select group_concat(indexer) from torrent_site where private";
+    let lost = "nobody can read which torrent a site had";
     let data = world.restore_by_command(&name, true);
     let restored = Db::connect(&data.path().join("chapiton.db")).unwrap();
     let known: String = restored.query_row(sites, [], |row| row.get(0)).unwrap();
-    assert_eq!(known, "Quiet Pier");
+    assert_eq!(known, "\u{fffd},Quiet Pier");
+    assert!(world.said.lock().unwrap().contains(lost));
     world.restore(&name).await;
-    assert_eq!(world.one::<String>(sites).await, "Quiet Pier");
+    assert_eq!(world.one::<String>(sites).await, "\u{fffd},Quiet Pier");
+    assert!(String::from_utf8_lossy(&log().lock().unwrap()).contains(lost));
 }
 
 /// Only the search finds its new number. What waits for another site does not put it off.
@@ -2290,29 +2481,42 @@ async fn a_private_torrent_stays_private_under_another_key() {
 }
 
 /// Number 1 may give its private torrents to TorBox. Another request reads the same one
-/// in a file of number 2 while qBittorrent takes a minute to say no.
+/// in a file of number 2 while qBittorrent takes a minute to say no: a file that it
+/// fetches now, or that an older version kept without a word about the site.
 #[tokio::test]
 async fn what_a_file_says_counts_before_the_turn_of_its_request() {
     let release = |indexer| vec![Known { indexer, ..as_file("Good one") }];
-    let world = World::with(&ALL_PROGRAMS, release(1)).await;
-    let rule = json!({ "programs": ["qbittorrent", "torbox"], "private_to_torbox": true });
-    world.admin(Method::PUT, "/requests/trackers/1", rule).await;
-    world.programs(|programs| {
-        programs.down.push("full");
-        programs.held = "torrents/add";
-    });
-    world.ask(SALT).await;
-    world.until_programs(|programs| programs.is_waiting).await;
-    world.programs(|programs| programs.releases = release(2));
-    let other = world.ask(TIDES).await;
-    let known = "select info_hash is not null from found_release where request_id =";
-    world.until(&format!("coalesce(({known} {other}), false)")).await;
-    world.programs(|programs| {
-        programs.down.clear();
-        programs.held = "";
-    });
-    world.live(MINUTE).await;
-    assert_eq!(world.programs(|programs| programs.count("torbox add")), 0);
+    for is_kept in [false, true] {
+        let world = World::with(&ALL_PROGRAMS, release(2)).await;
+        world.rule("Harbour", may_have_private(&["qbittorrent", "torbox"])).await;
+        world.programs(|programs| programs.down.push("full"));
+        if is_kept {
+            world.ask(TIDES).await;
+            world.until_reason("service").await;
+            world.change("delete from torrent_site").await;
+        }
+        world.programs(|programs| {
+            programs.releases = release(1);
+            programs.held = "torrents/add";
+        });
+        world.ask(SALT).await;
+        world.until_programs(|programs| programs.is_waiting).await;
+        world.programs(|programs| programs.releases = release(2));
+        if is_kept {
+            world.change("update job set run_at = 0 where state = 'queued'").await;
+        } else {
+            world.ask(TIDES).await;
+        }
+        world.until("exists (select 1 from torrent_site where indexer_id = 2)").await;
+        world.programs(|programs| {
+            programs.down.clear();
+            programs.held = "";
+        });
+        world.live(MINUTE).await;
+        let count = |done| world.programs(|programs| programs.count(done));
+        assert_eq!((count("torbox add"), count("prowlarr file 2")), (0, 1), "{is_kept}");
+        world.stop().await;
+    }
 }
 
 /// The release is on number 3 now, and number 1 has it too. Prowlarr is asked about
@@ -2325,8 +2529,9 @@ async fn a_public_site_that_had_the_torrent_may_be_private_now() {
         ("another and private", 0, 0),
         ("public again", 0, 0),
         ("another", 1, 1),
-        // Nobody will ever know more: the next search forgets it.
-        ("gone", 0, 1),
+        ("the number is private", 1, 1),
+        // It was public to the end.
+        ("gone", 1, 1),
     ] {
         let sites = [(1, "Harbour"), (3, "Lighthouse")];
         let world = World::without_a_program(on_sites(&[1, 3]), &sites).await;
@@ -2337,6 +2542,9 @@ async fn a_public_site_that_had_the_torrent_may_be_private_now() {
             }
             if case == "gone" {
                 programs.sites.remove(0);
+            }
+            if case == "the number is private" {
+                programs.sites = vec![(5, "Harbour"), (3, "Lighthouse"), (1, "Quiet Pier")];
             }
             // It says nothing about what it has.
             if case != "public again" {
@@ -3702,17 +3910,15 @@ async fn a_restore_gives_no_permission_to_send_a_private_torrent_to_torbox() {
         let mut private = known("Good one", 'a');
         private.indexer = 2;
         let mut world = World::with(&ALL_PROGRAMS, vec![private]).await;
-        let rule = |programs: &[&str], private| json!({ "programs": programs, "private_to_torbox": private });
-        let path = "/requests/trackers/2";
-        world.admin(Method::PUT, path, rule(&["torbox"], true)).await;
+        world.rule("Quiet Pier", may_have_private(&["torbox"])).await;
         world.admin(Method::PUT, "/requests/settings", json!({ "max_waiting": 7 })).await;
         world.programs(|programs| programs.down = vec!["torbox add"]);
         world.ask(SALT).await;
         world.until_reason("service").await;
-        world.admin(Method::PUT, path, rule(programs, true)).await;
+        world.rule("Quiet Pier", may_have_private(programs)).await;
         let name = world.back_up().await;
 
-        world.admin(Method::PUT, path, rule(programs, false)).await;
+        world.rule("Quiet Pier", json!({ "programs": programs })).await;
         world.change("delete from download; delete from request; delete from job").await;
         let asked = world.programs(|programs| programs.count("torbox add"));
         if by_command {
@@ -3734,8 +3940,7 @@ async fn a_restore_gives_no_permission_to_send_a_private_torrent_to_torbox() {
         assert_eq!(world.programs(|programs| programs.count("torbox add")), asked);
 
         // The rest of what was chosen is still there, and the page says it.
-        let (_, trackers) = world.admin(Method::GET, "/requests/trackers", Value::Null).await;
-        let chosen = &trackers[1];
+        let chosen = &world.trackers().await[1];
         assert_eq!((&chosen["programs"], &chosen["chosen"]), (&json!(programs), &json!(true)));
         assert_eq!(chosen["private_to_torbox"], false);
         let shown = async || world.admin(Method::GET, "/requests/settings", Value::Null).await.1;
@@ -3754,8 +3959,7 @@ async fn what_torbox_has_is_only_followed_after_a_restore() {
     let mut private = known("Good one", 'a');
     private.indexer = 2;
     let mut world = World::with(&ALL_PROGRAMS, vec![private]).await;
-    let rule = json!({ "programs": ["torbox", "qbittorrent"], "private_to_torbox": true });
-    world.admin(Method::PUT, "/requests/trackers/2", rule).await;
+    world.rule("Quiet Pier", may_have_private(&["torbox", "qbittorrent"])).await;
     world.ask(SALT).await;
     world.until_downloading('a').await;
     let name = world.back_up().await;
@@ -3972,8 +4176,7 @@ async fn a_person_sees_their_own_requests_and_nobody_else() {
         (Method::GET, "/requests/settings"),
         (Method::PUT, "/requests/settings"),
         (Method::GET, "/requests/trackers"),
-        (Method::PUT, "/requests/trackers/1"),
-        (Method::DELETE, "/requests/trackers/1"),
+        (Method::PUT, "/requests/trackers"),
         (Method::GET, "/requests/files"),
         (Method::DELETE, "/requests/files/1"),
     ] {
