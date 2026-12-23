@@ -13,11 +13,15 @@ use std::{
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, config::DbConfig, ffi};
 
 use super::{DAILY, Name};
-use crate::{Error, Result, accounts, db, jobs::Stop, scan};
+use crate::{Error, Result, accounts, app::now_ms, db, jobs::Stop, scan};
 
 const BROKEN: Error = Error::BadRequest("this file is not a whole backup of Chapiton");
 /// Two connections work together during a copy: a small cache is enough.
 const CACHE_KIB: i64 = 512;
+/// More rows than the server ever adds to a table in a millisecond.
+const NUMBERS_PER_MS: i64 = 16;
+/// A web page reads a number exactly up to the double of this one.
+const MAX_NUMBER: i64 = 1 << 52;
 
 /// A file that is being written. It disappears unless it is kept.
 pub struct Part(PathBuf);
@@ -208,6 +212,11 @@ fn copy_rows(source: &Path, target: &Path) -> Result<()> {
     // What they count is copied too.
     target.set_db_config(TRIGGERS, false)?;
     let t = target.transaction()?;
+    // Which numbers were given. First, so that each row that follows can only
+    // raise it. A database from before the numbers were kept does not have it.
+    if has_table(&source, "sqlite_sequence")? {
+        copy_table(&source, &t, "sqlite_sequence")?;
+    }
     for table in names(
         &t,
         "select name from pragma_table_list where schema = 'main' and type in ('table', 'shadow')
@@ -220,6 +229,7 @@ fn copy_rows(source: &Path, target: &Path) -> Result<()> {
     target.pragma_update(None, "foreign_keys", true)?;
     db::migrate(&mut target, db::VERSION)?;
     check_paths(&target)?;
+    check_numbers(&target)?;
     quick_check(&target)
 }
 
@@ -262,6 +272,30 @@ fn check_paths(connection: &Connection) -> Result<()> {
     if outside {
         return Err(Error::BadRequest("a file of this backup is not in the folder of its library"));
     }
+    Ok(())
+}
+
+/// After the highest number that exists SQLite gives none any more, and says that
+/// the disk is full.
+fn check_numbers(connection: &Connection) -> Result<()> {
+    let sql = "select 1 from sqlite_sequence where (seq between 0 and ?1) is not true";
+    if connection.prepare(sql)?.exists([MAX_NUMBER])? { Err(BROKEN) } else { Ok(()) }
+}
+
+/// A phone that was offline may still use a number that was given after this
+/// backup. Nobody can tell which ones were, because the database that knows may
+/// be lost. But no number is ever higher than the date: the next ones start there.
+fn skip_given_numbers(t: &Transaction) -> Result<()> {
+    // A table that never had a row is not counted yet.
+    t.execute(
+        "insert into sqlite_sequence (name, seq)
+         select name, 0 from sqlite_schema as known
+         where type = 'table' and sql like '%autoincrement%'
+             and not exists (select 1 from sqlite_sequence where name = known.name)",
+        [],
+    )?;
+    let date = now_ms() * NUMBERS_PER_MS;
+    t.execute("update sqlite_sequence set seq = max(seq, ?1)", [date])?;
     Ok(())
 }
 
@@ -315,8 +349,9 @@ pub fn prepare(backup: &Path, folder: &Path) -> Result<Part> {
         return Err(Error::BadRequest("this backup has no administrator: nobody could sign in"));
     }
     forget_backups(&copy)?;
-    // The disk went on without this database, and its covers are not in it.
     let t = copy.transaction()?;
+    skip_given_numbers(&t)?;
+    // The disk went on without this database, and its covers are not in it.
     scan::queue(&t, None, Duration::ZERO)?;
     t.commit()?;
     Ok(part)
@@ -373,7 +408,7 @@ fn put_in_place(database: &Path, data_dir: &Path, ready: &Path) -> Result<Option
     // The disk may be full, and says so now: nothing has moved yet.
     File::open(new.path())?.sync_all()?;
     let mut aside = OsString::from(database);
-    aside.push(format!(".damaged-{}", crate::app::now_ms()));
+    aside.push(format!(".damaged-{}", now_ms()));
     let aside = PathBuf::from(aside);
     let mut files = Vec::from_iter(db::with_logs(database).into_iter().zip(db::with_logs(&aside)));
     files.retain(|(from, _)| from.exists());

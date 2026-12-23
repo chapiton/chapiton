@@ -28,7 +28,7 @@ use chapiton::{
     jobs::{self, Kind, Rules, Stop, Task},
     metadata::{self, Metadata, Volume},
 };
-use common::{Answer, LISTENER, Server};
+use common::{Answer, LISTENER, NUMBERED, Server, one_of_each};
 use futures_util::StreamExt;
 use rusqlite::{Connection, types::FromSql, types::Value as Cell};
 use serde_json::{Value, json};
@@ -674,6 +674,137 @@ async fn a_backup_goes_to_another_server_and_comes_back() {
     assert_eq!(files(&other), [BROUGHT]);
 }
 
+/// The last number that was given in each table.
+fn counters(database: &Connection) -> Vec<(String, i64)> {
+    let mut statement = database
+        .prepare("select name, seq from sqlite_sequence where name <> '' order by name")
+        .unwrap();
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+/// The rows do not tell it: the last one may have been removed.
+#[tokio::test]
+async fn a_backup_knows_which_numbers_were_given() {
+    let server = library().await;
+    change(&server, "delete from item where id > 1; delete from bookmark").await;
+    let live = server.app.db.read(|c| Ok(counters(c))).await.unwrap();
+    assert!(live.contains(&("item".to_owned(), 3)), "{live:?}");
+    let file = folder(&server).join(back_up(&server).await);
+    assert_eq!(counters(&open(&file)), live);
+    assert_eq!(put(&server, BROUGHT, fs::read(file).unwrap()).await.0, StatusCode::CREATED);
+    assert_eq!(counters(&open(&folder(&server).join(BROUGHT))), live);
+}
+
+/// The phone was offline during the restore. The backup does not know the book
+/// that it played.
+#[tokio::test]
+async fn a_position_from_before_a_restore_never_goes_to_a_new_book() {
+    let server = library().await;
+    let name = back_up(&server).await;
+    let add = |t: &rusqlite::Transaction| {
+        let sql = "insert into item (library_id, title, sort_title, added_at)
+                   values (1, 'Nouveau', 'nouveau', 0) returning id";
+        Ok(t.query_row(sql, [], |row| row.get::<_, i64>(0))?)
+    };
+    let heard = json!({ "position_ms": 900, "listened_at": 1.7e12 as i64, "listened_ms": 900 });
+    let played = server.app.db.write(add).await.unwrap();
+    let uri = format!("/api/v1/me/progress/{played}");
+    let (status, answer) =
+        server.call(&server.listener, Method::PUT, &uri, Some(heard.clone())).await;
+    assert_eq!((status, &answer["position_ms"]), (StatusCode::OK, &json!(900)));
+
+    assert_eq!(restore(&server, &name).await.0, StatusCode::OK);
+    let token = server.app.db.write(|t| accounts::create_session(t, LISTENER, "")).await.unwrap();
+    let new = server.app.db.write(add).await.unwrap();
+    let (status, answer) = server.call(&token, Method::PUT, &uri, Some(heard.clone())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{played} is now {new}: {answer}");
+    let mut report = heard;
+    report["item_id"] = played.into();
+    let queue = json!({ "reports": [report] });
+    let queued = server.call(&token, Method::PUT, "/api/v1/me/progress", Some(queue)).await;
+    assert_eq!(queued, (StatusCode::OK, json!([])));
+    assert_eq!(one::<i64>(&server, "select count(*) from progress where item_id > 3").await, 0);
+
+    // The new book is as good as the others.
+    let book = Metadata { title: "Le Puits".to_owned(), ..Metadata::default() };
+    server.app.db.write(move |t| metadata::write(t, new, &book)).await.unwrap();
+    let search = async || {
+        let (status, found) =
+            server.call(&token, Method::GET, "/api/v1/search?q=puits", None).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        found["books"].as_array().unwrap().iter().map(|book| book["id"].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(search().await, [json!(new)]);
+    server
+        .app
+        .db
+        .write(move |t| Ok(t.execute("delete from item where id = ?1", [new])?))
+        .await
+        .unwrap();
+    assert!(search().await.is_empty());
+}
+
+/// Every number that is given, in all of the ways to restore the same backup.
+/// Some tables had no row yet when it was made.
+#[tokio::test]
+async fn no_number_comes_back_after_a_restore() {
+    let server = library().await;
+    let name = back_up(&server).await;
+    let good = folder(&server).join(&name);
+    let mut last = vec![0; NUMBERED.len()];
+    let mut check = |way: &str, given: Vec<i64>| {
+        for (((table, _), last), new) in NUMBERED.iter().zip(&mut last).zip(given) {
+            assert!(new > *last && new < 1 << 53, "{way}, {table}: {new} after {last}");
+            *last = new;
+        }
+    };
+    let live = async || server.app.db.write(|t| Ok(one_of_each(t)?)).await.unwrap();
+    check("before", live().await);
+    assert_eq!(restore(&server, &name).await.0, StatusCode::OK);
+    check("the page", live().await);
+
+    let data = server.dir.path().join("another place");
+    let database = data.join("chapiton.db");
+    let restored = || {
+        let output = command(&data, &good);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        one_of_each(&Db::connect(&database).unwrap()).unwrap()
+    };
+    check("a new machine", restored());
+    check("a database that works", restored());
+    damage(&database, "item");
+    check("a damaged database", restored());
+    fs::remove_file(&database).unwrap();
+    check("a lost database", restored());
+}
+
+/// Made before the numbers were counted, or changed by hand.
+#[tokio::test]
+async fn a_backup_that_does_not_know_which_numbers_were_given_is_restored() {
+    let server = library().await;
+    let name = back_up(&server).await;
+    for sql in [
+        "delete from sqlite_sequence",
+        "insert into sqlite_sequence values (null, 1), ('nothing', 2), ('item', 1)",
+        "pragma writable_schema = on;
+         update sqlite_schema set sql = replace(sql, ' autoincrement', '');
+         delete from sqlite_schema where name = 'sqlite_sequence';
+         pragma writable_schema = reset;
+         vacuum",
+    ] {
+        let other = Server::start().await;
+        let (status, answer) = put(&other, BROUGHT, forged(&server, &name, sql)).await;
+        assert_eq!(status, StatusCode::CREATED, "{sql}: {answer}");
+        let brought = counters(&open(&folder(&other).join(BROUGHT)));
+        assert!(brought.contains(&("item".to_owned(), 3)), "{sql}: {brought:?}");
+        let (status, answer) = restore(&other, BROUGHT).await;
+        assert_eq!(status, StatusCode::OK, "{sql}: {answer}");
+        let numbers = other.app.db.write(|t| Ok(one_of_each(t)?)).await.unwrap();
+        assert!(numbers.iter().all(|new| (1 << 40..1 << 53).contains(new)), "{sql}: {numbers:?}");
+    }
+}
+
 /// Files that are not a backup, by what is wrong with them.
 fn wrong_files(server: &Server, name: &str) -> Vec<(&'static str, Vec<u8>)> {
     let good = fs::read(folder(server).join(name)).unwrap();
@@ -695,6 +826,19 @@ fn wrong_files(server: &Server, name: &str) -> Vec<(&'static str, Vec<u8>)> {
         (
             "a role that does not exist",
             changed("pragma ignore_check_constraints = on; update user set role = 'king'"),
+        ),
+        // SQLite would give no number any more.
+        ("the last number", changed("update sqlite_sequence set seq = 9223372036854775807")),
+        (
+            "the last book",
+            changed(
+                "insert into item (id, library_id, title, sort_title, added_at)
+                     values (9223372036854775807, 1, '', '', 0)",
+            ),
+        ),
+        (
+            "a number that is a word",
+            changed("update sqlite_sequence set seq = 'x' where name = 'session'"),
         ),
     ]
 }
