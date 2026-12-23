@@ -457,6 +457,11 @@ impl Found {
         format!("{} {}", self.key, self.site.id)
     }
 
+    /// What only the file tells counts for its site.
+    fn site_with(&self, torrent: &Torrent) -> Site {
+        Site { private: torrent.is_private() || self.site.private, ..self.site.clone() }
+    }
+
     /// Those that are known without its torrent.
     fn hashes(&self) -> Vec<String> {
         [Some(&self.key), self.info_hash.as_ref()].into_iter().flatten().cloned().collect()
@@ -1040,9 +1045,16 @@ async fn fetch(
             if is_file {
                 torrents::keep(app, &name, &torrent).await?;
                 let (id, key, hash) = (request.id, found.key.clone(), torrent.hash().to_owned());
+                let (hashes, here) = (torrent.hashes().to_vec(), found.site_with(&torrent));
                 let sql = "update found_release set info_hash = ?3
                      where request_id = ?1 and release_key = ?2";
-                app.db.write(move |t| Ok(t.execute(sql, params![id, key, hash])?)).await?;
+                app.db
+                    .write(move |t| {
+                        t.execute(sql, params![id, key, hash])?;
+                        // Another request may have its turn first, with the same torrent.
+                        hashes.iter().try_for_each(|hash| sites::add(t, hash, &here))
+                    })
+                    .await?;
             }
             Ok(Ok(torrent))
         }
@@ -1167,10 +1179,9 @@ async fn add(
 ) -> Result<Added> {
     let (id, release) = (request.id, found.clone());
     let remote = program.known_id(torrent).unwrap_or_default();
-    // What only the file tells counts for this site, and whatever the key of the
-    // release: another site may have the same torrent, and only a magnet of it.
-    let here = Site { private: torrent.is_private() || found.site.private, ..found.site.clone() };
-    let hashes = torrent.hashes().to_vec();
+    // Whatever the key of the release: another site may have the same torrent, and only
+    // a magnet of it.
+    let (hashes, here) = (torrent.hashes().to_vec(), found.site_with(torrent));
     let work = move |t: &Transaction| {
         hashes.iter().try_for_each(|hash| sites::add(t, hash, &here))?;
         // Another search may have found it on a private site a moment ago.

@@ -2256,6 +2256,32 @@ async fn a_private_torrent_stays_private_under_another_key() {
     assert_eq!(world.programs(|programs| programs.count("torbox add")), 0);
 }
 
+/// Number 1 may give its private torrents to TorBox. Another request reads the same one
+/// in a file of number 2 while qBittorrent takes a minute to say no.
+#[tokio::test]
+async fn what_a_file_says_counts_before_the_turn_of_its_request() {
+    let release = |indexer| vec![Known { indexer, ..as_file("Good one") }];
+    let world = World::with(&ALL_PROGRAMS, release(1)).await;
+    let rule = json!({ "programs": ["qbittorrent", "torbox"], "private_to_torbox": true });
+    world.admin(Method::PUT, "/requests/trackers/1", rule).await;
+    world.programs(|programs| {
+        programs.down.push("full");
+        programs.held = "torrents/add";
+    });
+    world.ask(SALT).await;
+    world.until_programs(|programs| programs.is_waiting).await;
+    world.programs(|programs| programs.releases = release(2));
+    let other = world.ask(TIDES).await;
+    let known = "select info_hash is not null from found_release where request_id =";
+    world.until(&format!("coalesce(({known} {other}), false)")).await;
+    world.programs(|programs| {
+        programs.down.clear();
+        programs.held = "";
+    });
+    world.live(MINUTE).await;
+    assert_eq!(world.programs(|programs| programs.count("torbox add")), 0);
+}
+
 /// The release is on number 3 now, and number 1 has it too. Prowlarr is asked about
 /// both.
 #[tokio::test]
