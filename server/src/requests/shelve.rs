@@ -134,9 +134,11 @@ mod tests {
 
     static LEFT: AtomicUsize = AtomicUsize::new(usize::MAX);
 
+    /// What somebody does to the download, and after how many steps.
+    type Change = (usize, Box<dyn FnOnce()>);
+
     thread_local! {
-        /// What somebody does to the download, and after how many steps.
-        static MEANWHILE: RefCell<Option<(usize, Box<dyn FnOnce()>)>> = const { RefCell::new(None) };
+        static MEANWHILE: RefCell<Option<Change>> = const { RefCell::new(None) };
     }
 
     /// Dies there without any cleaning, as after a power cut.
