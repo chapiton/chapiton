@@ -33,7 +33,9 @@ jobs:
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
-          grep -q "$IMAGE:$version" compose.yaml || { echo "compose.yaml has another version than $version"; exit 1; }
+          for file in compose.yaml docs/docker.md README.md README.fr.md; do
+            grep -q "$IMAGE:$version" "$file" || { echo "$file does not have $IMAGE:$version"; exit 1; }
+          done
           docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
           if docker manifest inspect "$IMAGE:$version" > /dev/null; then
             echo "$IMAGE:$version is already published"
