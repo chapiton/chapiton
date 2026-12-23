@@ -40,6 +40,28 @@ library, and that a small home machine does not notice.
 - The first administrator proves that they can read the log of the server, where the setup code is.
 - The page gets a cookie that no script can read. The apps get a token. The database only has its hash.
 - Hashing a password takes 7 MiB, so one at a time.
+- An account has a password, passkeys, or both. Without a password its hash is an empty text: no password is right, and
+  the answer takes as long as any other. The last way in cannot be removed.
+- **The whole origin of a passkey is kept, with its port**, and a sign-in must come from exactly there. Another program
+  on another port of the same machine has the same relying party, and could ask for our keys. So a key made at one
+  address of the server does not work at another one.
+- **A challenge is signed, not stored.** Nobody can fill the memory or push out the challenge of somebody else by asking
+  for many. Only the used ones are remembered, until they end, and 32 of one account at most, because the places are
+  shared. A challenge names the session it was given to, or none, and the browser says whether it made a key or used
+  one: so what was given for one use works for no other.
+- A challenge is used up as the last step of the write. What fails before that leaves it, and the page can send the same
+  key again with another name.
+- **What opens an account for good needs a proof less than ten minutes old on this device** (`recent_proof`): a new
+  passkey, a first password, a password or an invitation for the account of somebody else, a new administrator. Whoever
+  finds an open page cannot make a way in for themselves.
+- A key that could never sign in is refused when it is made. Later is too late: the person already relies on it.
+- **A new way in leaves nothing of the old ones** (`close`): neither the devices, the passkeys, the password, nor the
+  invitations that the account made. This is so for an invitation to an account, a password from an administrator and
+  `chapiton reset-password`. Nobody can tell whether the way in was lost or taken. Somebody who changes their own
+  password keeps their passkeys, which they see in their list.
+- **An invitation works once.** Only the hash of its code is kept. It ends for good with the rights or the password of
+  the administrator who made it, and one for an account ends when this account is closed or gets another password. A
+  trigger of the database does it, so no code that changes an account can forget it.
 
 ## Positions
 
@@ -172,7 +194,7 @@ library, and that a small home machine does not notice.
 ## Backups
 
 - One copy each day in `backups/`, made with `vacuum into` while the server works, checked before an older one is
-  deleted. It has no session. The pictures are not in it.
+  deleted. It has no session and no invitation: one that was used since would work again. The pictures are not in it.
 - The daily copy that was just made always stays. The ones with a later date go first: they were made while the clock
   was ahead.
 - A server without an administrator may have lost its database. It makes no copy, and when it starts the daily ones that

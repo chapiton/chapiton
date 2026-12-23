@@ -14,6 +14,16 @@ API alone does not show. The addresses start with `/api/v1`, and the [design rul
 
 - `DELETE /users/{id}` asks nothing, and removes the positions, the history, the bookmarks and the lists of this person.
   Offer `PATCH /users/{id}` with `{"disabled": true}` first: it keeps them.
+- A passkey only works at the address where it was made, and never at an address in numbers. Before one is made, say so,
+  and show the `origin` of each one in the list.
+- Removing a passkey does not sign out the devices that came in with it. After a removal, offer the list of the devices.
+- The code of an invitation is shown once: the server only keeps its hash.
+- Before an invitation for an account is used, and before an administrator gives a password to somebody else, say: "The
+  old keys and the old password will not work any more."
+- A 403 with the `reason` `proof` is no refusal: ask for the password or the passkey, call `POST /me/proof`, then send
+  the same request again.
+- Somebody without a password who lost their only passkey cannot prove anything, not even on a device that is still
+  signed in. Propose a password or a second passkey to whoever has only one, first of all to the only administrator.
 - Removing a library, or a book whose files are gone, answers 409 when somebody would lose such things. Say it, then
   send it again with `?lose_positions=true`. To move a library, change its folders instead: the scan finds its books
   again, with their positions.
@@ -89,8 +99,9 @@ API alone does not show. The addresses start with `/api/v1`, and the [design rul
 
 - Before a download, say that the file holds the keys of Prowlarr, qBittorrent and TorBox, and must be kept like a
   password.
-- Before a restore, say that the accounts, the passwords and the positions go back to the day of the backup, and that
-  everybody signs in again. `saved_as` names the backup of what was there just before: show it.
+- Before a restore, say that the accounts, the passwords, the passkeys and the positions go back to the day of the
+  backup, that the invitations are gone, and that everybody signs in again. `saved_as` names the backup of what was
+  there just before: show it.
 - Import once the first scan has ended. Positions in books that are not here are left out, and `look` counts them in
   `not_here`. When these books are here, import again.
 - `look` may take 2 minutes, and a proxy may cut it before.
