@@ -346,6 +346,15 @@ pub fn resume(t: &Transaction, id: i64) -> Result<()> {
     go(t, id, next)
 }
 
+/// For a backup that takes the place of the database. Only the content that is
+/// lost knew whether somebody asked again for what was leaving, so all of it
+/// stays, and an administrator reads where. What the other requests let go later
+/// is decided then, not by the backup: what a program said before does not count.
+pub fn keep_what_was_leaving(t: &Transaction) -> Result<()> {
+    t.execute("update download set stays = state = 'leaving', doubt_at = null", [])?;
+    Ok(())
+}
+
 fn program(row: &Row, column: usize) -> Result<Program> {
     let name = row.get_ref(column)?.as_str().map_err(rusqlite::Error::from)?;
     Ok(serde_json::from_value(json!(name))?)
@@ -934,6 +943,8 @@ struct Followed {
     title: String,
     is_leaving: bool,
     remove_files: bool,
+    /// Whatever the rest says.
+    stays: bool,
     progress: i64,
     folder: String,
     seen_at: i64,
@@ -944,7 +955,7 @@ struct Followed {
 fn followed(connection: &Connection) -> Result<Vec<Followed>> {
     let mut statement = connection.prepare_cached(
         "select id, program, request_id, remote_id, release_key, title, state, remove_files,
-             progress, folder, seen_at, moved_at, doubt_at
+             progress, folder, seen_at, moved_at, doubt_at, stays
          from download where state in ('active', 'leaving') order by id",
     )?;
     let (mut rows, mut all) = (statement.query([])?, Vec::new());
@@ -963,6 +974,7 @@ fn followed(connection: &Connection) -> Result<Vec<Followed>> {
             seen_at: row.get(10)?,
             moved_at: row.get(11)?,
             doubt_at: row.get(12)?,
+            stays: row.get(13)?,
         });
     }
     Ok(all)
@@ -1135,23 +1147,28 @@ async fn leave(app: &App, one: Followed) -> Result<()> {
     if !app.db.write(move |t| is_free(t, id, program, &remote)).await? {
         return Ok(());
     }
+    let fetched = if one.stays { fetched_folder(app, &one).await? } else { None };
+    let fetched = fetched.map(|folder| (folder, "shared"));
     let ids = [one.remote.clone()];
     let answer = match program.states(app, &ids).await {
         Ok(mut answers) => answers.pop(),
         // An administrator took the program away: nobody can ask it any more.
-        Err(Error::Outside(_, Problem::NotSet)) => return forget(app, one, None).await,
+        Err(Error::Outside(_, Problem::NotSet)) => return forget(app, one, fetched).await,
         Err(Error::Outside(..)) => return Ok(()),
         Err(error) => return Err(error),
     };
     let Some(answer) = answer.filter(|answer| answer.state != Progress::Gone) else {
         let now = now_ms();
         if one.doubt_at.is_some_and(|since| now - since >= DOUBT_MS) {
-            return forget(app, one, None).await;
+            return forget(app, one, fetched).await;
         }
         let sql = "update download set doubt_at = coalesce(doubt_at, ?2) where id = ?1";
         app.db.write(move |t| Ok(t.execute(sql, [id, now]).map(drop)?)).await?;
         return Ok(());
     };
+    if one.stays {
+        return forget(app, one, fetched.or(Some((answer.folder, "shared")))).await;
+    }
     // It may have come to its end since it was given up. Then it serves others.
     let is_whole = answer.state == Progress::Done || answer.progress >= 1000;
     if program == Program::Qbittorrent && is_whole && !one.remove_files {
@@ -1189,7 +1206,7 @@ fn is_free(t: &Transaction, id: i64, program: Program, remote: &str) -> Result<b
 }
 
 async fn forget(app: &App, one: Followed, kept: Option<(String, &'static str)>) -> Result<()> {
-    if one.program == Program::Torbox {
+    if one.program == Program::Torbox && !one.stays {
         let place = torbox_folder(app, &one.remote)?;
         blocking(move || match fs::remove_dir_all(place) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
@@ -1206,6 +1223,15 @@ async fn forget(app: &App, one: Followed, kept: Option<(String, &'static str)>) 
             Ok(())
         })
         .await
+}
+
+/// The folder of the server where TorBox brought the files, if it is there.
+async fn fetched_folder(app: &App, one: &Followed) -> Result<Option<String>> {
+    if one.program != Program::Torbox {
+        return Ok(None);
+    }
+    let place = torbox_folder(app, &one.remote)?;
+    Ok(tokio::fs::try_exists(&place).await?.then(|| place.to_string_lossy().into_owned()))
 }
 
 /// Where the files of TorBox come first. Its name is the number of the torrent,

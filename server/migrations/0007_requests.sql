@@ -119,6 +119,9 @@ create table download (
     tries        integer not null default 0,
     -- Of a whole one that leaves: an administrator does not want its files.
     remove_files integer not null default 0,
+    -- It was leaving in a backup that was restored. Somebody may have asked for
+    -- it again since, so nothing of it is ever removed.
+    stays        integer not null default 0,
     progress     integer not null default 0,
     -- Where qBittorrent has its files, as it names this folder itself.
     folder       text    not null default '',
@@ -153,7 +156,8 @@ create table kept_files (
     -- Never given twice: the line that somebody forgets is the one that they saw.
     id         integer primary key autoincrement,
     title      text    not null,
-    -- As qBittorrent names it.
+    -- As qBittorrent names it. For TorBox it is the folder of the server where
+    -- its files came, or empty if they are only there.
     folder     text    not null,
     -- A word: "shared" if something else may need them, "unused" for a whole
     -- download that is no book of the library. That one is still in qBittorrent.

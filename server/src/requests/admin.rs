@@ -395,7 +395,7 @@ pub async fn next(
 pub struct Kept {
     id: i64,
     title: String,
-    /// As qBittorrent names it.
+    /// As qBittorrent names it. For TorBox, a folder of the server, or empty.
     folder: String,
     reason: String,
     created_at: i64,

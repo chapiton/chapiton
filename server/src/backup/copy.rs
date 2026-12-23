@@ -13,7 +13,7 @@ use std::{
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, config::DbConfig, ffi};
 
 use super::{DAILY, Name};
-use crate::{Error, Result, accounts, app::now_ms, db, jobs::Stop, scan};
+use crate::{Error, Result, accounts, app::now_ms, db, jobs::Stop, requests, scan};
 
 const BROKEN: Error = Error::BadRequest("this file is not a whole backup of Chapiton");
 /// Two connections work together during a copy: a small cache is enough.
@@ -365,6 +365,7 @@ pub fn prepare(backup: &Path, folder: &Path) -> Result<Part> {
     forget_backups(&copy)?;
     let t = copy.transaction()?;
     skip_given_numbers(&t)?;
+    requests::keep_what_was_leaving(&t)?;
     // The disk went on without this database, and its covers are not in it.
     scan::queue(&t, None, Duration::ZERO)?;
     t.commit()?;

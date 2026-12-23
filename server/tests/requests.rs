@@ -11,6 +11,7 @@ use std::{
     collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
+    process::Command,
     sync::{Arc, Mutex, Once},
     time::{Duration, Instant},
 };
@@ -23,8 +24,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chapiton::{
-    Error,
+    Error, accounts,
     app::App,
+    db::Db,
     jobs::{self, Kind, Task},
     metadata::{self, Metadata},
     requests::{
@@ -36,7 +38,7 @@ use chapiton::{
     services::{Fixed, prowlarr::Release},
     text,
 };
-use common::Server;
+use common::{ADMIN, Server};
 use http_body_util::BodyExt;
 use rusqlite::{params, types::FromSql};
 use serde_json::{Value, json};
@@ -1769,6 +1771,73 @@ async fn the_wrong_book_of_the_library_is_replaced() {
     world.until_reason("nothing").await;
     let (status, _) = world.admin(Method::POST, &path, world.seen().await).await;
     assert_eq!(status, StatusCode::CONFLICT, "nothing is there");
+}
+
+/// A backup from just before a program was told to remove something. Only the
+/// content that the restore replaces knew whether somebody asked for it again.
+#[tokio::test]
+async fn a_restore_never_removes_what_was_leaving_in_the_backup() {
+    for (program, is_whole) in [("qbittorrent", true), ("qbittorrent", false), ("torbox", false)] {
+        let mut world = World::with(&["prowlarr", program], vec![known("Good 1", 'a')]).await;
+        let id = world.ask(SALT).await;
+        world.until_downloading('a').await;
+        let folder = if program == "torbox" {
+            world.server.dir.path().join("downloads/50")
+        } else {
+            world.media.path().join("torrents/chapiton").join(hash('a'))
+        };
+        if is_whole {
+            world.programs(|programs| programs.finish('a'));
+            world.until_state("done").await;
+            world.change("delete from item").await;
+        } else {
+            fs::create_dir_all(folder.join("Salt")).unwrap();
+            fs::write(folder.join("Salt/1.mp3"), "a sound").unwrap();
+        }
+        world.programs(|programs| programs.down = vec![program]);
+        if is_whole {
+            let wrong = json!({ "key": hash('a'), "remove_files": true });
+            world.post(&format!("/requests/{id}/next"), wrong).await;
+        } else {
+            world.post(&format!("/requests/{id}/refuse"), json!({})).await;
+        }
+        world.change("update download set doubt_at = 5").await;
+        let (status, backup) = world.admin(Method::POST, "/backups", Value::Null).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let name = backup["name"].as_str().unwrap();
+
+        let path = format!("/backups/{name}/restore");
+        assert_eq!(world.admin(Method::POST, &path, Value::Null).await.0, StatusCode::OK);
+        let session = world.server.app.db.write(|t| accounts::create_session(t, ADMIN, "test"));
+        world.server.admin = session.await.unwrap();
+        world.programs(|programs| programs.down.clear());
+        world.until("not exists (select 1 from download)").await;
+
+        assert_eq!(fs::read_to_string(folder.join("Salt/1.mp3")).unwrap(), "a sound", "{program}");
+        let removals = world.programs(|programs| programs.count(&format!("{program} delete")));
+        assert_eq!(removals, 0, "{program}");
+        let (_, kept) = world.admin(Method::GET, "/requests/files", Value::Null).await;
+        let (line, own) = (&kept["items"][0], format!("/downloads/chapiton/{}", hash('a')));
+        let place = if program == "torbox" { folder.to_str().unwrap() } else { &own };
+        assert_eq!((&line["folder"], &line["reason"]), (&json!(place), &json!("shared")));
+        assert_eq!(
+            (&line["title"], kept["items"].as_array().unwrap().len()),
+            (&json!("Good 1"), 1)
+        );
+
+        // The same with the server stopped.
+        let data = world.media.path().join("another server");
+        let output = Command::new(env!("CARGO_BIN_EXE_chapiton"))
+            .arg("restore")
+            .arg(world.server.dir.path().join("backups").join(name))
+            .env("CHAPITON_DATA", &data)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let restored = Db::connect(&data.join("chapiton.db")).unwrap();
+        let sql = "select stays and doubt_at is null from download where state = 'leaving'";
+        assert!(restored.query_row(sql, [], |row| row.get::<_, bool>(0)).unwrap());
+    }
 }
 
 // --------------------------------------------------------------- People

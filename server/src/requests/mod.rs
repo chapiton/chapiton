@@ -36,7 +36,7 @@ use tokio::sync::Mutex;
 
 pub use admin::{ALL, BY_STATE, KEPT, TO_DO};
 pub use editions::{IN_LIBRARY, IN_REQUESTS};
-pub use flow::{SEARCH, SHELVE, WATCH, plan};
+pub use flow::{SEARCH, SHELVE, WATCH, keep_what_was_leaving, plan};
 pub use people::MINE;
 
 use crate::{Result, app::App, jobs::Task, metadata::Metadata, services::prowlarr::Release};
