@@ -21,7 +21,16 @@ API alone does not show. The addresses start with `/api/v1`, and the [design rul
 - Before an invitation for an account is used, and before an administrator gives a password to somebody else, say: "The
   old keys and the old password will not work any more."
 - A 403 with the `reason` `proof` is no refusal: ask for the password or the passkey, call `POST /me/proof`, then send
-  the same request again.
+  the same request again. A proof is good for 10 minutes, on this device only. These need one: a new passkey, a first
+  password, a password or an invitation for the account of somebody else, a new administrator, the account of an
+  administrator that is opened again, an import, and a backup that is downloaded, sent or restored.
+- Ask before, where a refusal comes too late: `GET /me/proof` gives `until`, in milliseconds, or null. Do it before the
+  device makes a passkey, which would stay there for nothing. Do it before the download of a backup, whose refusal the
+  page cannot read, and before a large file is sent.
+- Whoever signs in or uses an invitation on a device where somebody is signed in ends that session. Say who is signed in
+  before an invitation is used: the administrator who made it may have opened it on their own device.
+- A 409 may have a `reason`. `known`: this passkey exists already. `too_many`: 20 passkeys, or 200 invitations, are
+  there already, so some must go first.
 - Somebody without a password who lost their only passkey cannot prove anything, not even on a device that is still
   signed in. Propose a password or a second passkey to whoever has only one, first of all to the only administrator.
 - Removing a library, or a book whose files are gone, answers 409 when somebody would lose such things. Say it, then

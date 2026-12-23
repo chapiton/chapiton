@@ -143,7 +143,8 @@ and the positions stay.
 - **Remove**: `docker compose down` keeps everything. **`docker compose down -v` deletes the accounts, the positions and
   the backups**, without a question. It never touches the books.
 
-- **A lost password**: `docker compose exec chapiton /chapiton reset-password NAME`.
+- **A lost password**: `docker compose exec chapiton /chapiton reset-password NAME`. This gives a new password. It also
+  removes the passkeys of this account and the invitations that it made, and signs it out everywhere.
 
 ## From outside your home
 

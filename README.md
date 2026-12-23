@@ -54,7 +54,8 @@ Then open <http://127.0.0.1:7733>.
 | `CHAPITON_LOG` | `info` | | Level of the log: `warn`, `debug`… |
 
 When it first starts, the server writes a code in its log. The first administrator needs it to create their account. If
-they lose their password: `chapiton reset-password NAME`.
+they lose their password: `chapiton reset-password NAME`. This also removes their passkeys and the invitations that
+they made, and signs them out everywhere.
 
 ## Work on it
 
