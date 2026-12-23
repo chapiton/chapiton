@@ -7,7 +7,7 @@
 
 use std::{collections::HashSet, io, path::PathBuf};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Rows, params};
 use sha2::{Digest, Sha256};
 use tokio::fs;
 
@@ -20,6 +20,8 @@ use crate::{
 
 /// Of the name of a file.
 const LENGTH: usize = 40;
+/// While it is written.
+const PART: &str = ".part";
 
 /// Names a release of one tracker. The same torrent has another name if it comes
 /// from another one: the rule of that one says nothing about this file.
@@ -32,25 +34,38 @@ fn folder(app: &App) -> PathBuf {
     app.data_dir.join("torrents")
 }
 
-/// `None` if it was never fetched, or if the disk only has a part of it.
-pub async fn read(app: &App, name: &str, private: bool) -> Result<Option<Torrent>> {
+/// `None` if it was never fetched, or if the disk has something else there: a part
+/// of it, or a torrent that does not have this info hash.
+pub async fn read(
+    app: &App,
+    name: &str,
+    private: bool,
+    info_hash: Option<&str>,
+) -> Result<Option<Torrent>> {
     let _turn = app.requests.0.torrents.lock().await;
     match fs::read(folder(app).join(name)).await {
-        Ok(content) => Ok(Torrent::from_content(content, private)),
+        Ok(content) => {
+            let torrent = Torrent::from_content(content, private);
+            Ok(torrent.filter(|torrent| info_hash.is_none_or(|hash| torrent.has_hash(hash))))
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
 
+/// All of it is on the disk before it gets its name.
 pub async fn keep(app: &App, name: &str, torrent: &Torrent) -> Result<()> {
     let _turn = app.requests.0.torrents.lock().await;
     let folder = folder(app);
     fs::DirBuilder::new().recursive(true).mode(0o700).create(&folder).await?;
-    torrent::write(&folder.join(name), torrent.content()).await
+    let part = folder.join(format!("{name}{PART}"));
+    torrent::write(&part, torrent.content()).await?;
+    fs::File::open(&part).await?.sync_all().await?;
+    Ok(fs::rename(&part, folder.join(name)).await?)
 }
 
 /// Removes those of the releases that a program has, or that nobody tries any
-/// more.
+/// more, and what a stop left half-written.
 pub async fn clean(app: &App) -> Result<()> {
     let _turn = app.requests.0.torrents.lock().await;
     let mut files = match fs::read_dir(folder(app)).await {
@@ -60,6 +75,7 @@ pub async fn clean(app: &App) -> Result<()> {
     let mut there = Vec::new();
     while let Some(file) = files.next_entry().await? {
         let is_ours = |name: &str| {
+            let name = name.strip_suffix(PART).unwrap_or(name);
             name.len() == LENGTH && name.bytes().all(|letter| letter.is_ascii_hexdigit())
         };
         there.extend(file.file_name().into_string().ok().filter(|name| is_ours(name)));
@@ -69,7 +85,9 @@ pub async fn clean(app: &App) -> Result<()> {
     }
     let wanted = app.db.read(wanted).await?;
     for name in there.iter().filter(|name| !wanted.contains(*name)) {
-        fs::remove_file(folder(app).join(name)).await?;
+        if let Err(error) = fs::remove_file(folder(app).join(name)).await {
+            tracing::warn!(%error, name, "a torrent that nobody needs stays on the disk for now");
+        }
     }
     Ok(())
 }
@@ -85,13 +103,25 @@ fn wanted(connection: &Connection) -> Result<HashSet<String>> {
                      and (refused.reason <> 'failed' or refused.created_at > ?3))",
     )?;
     let since = now_ms() - flow::FAILED_FOR_MS;
-    let mut rows = statement.query(params![State::Searching, State::Stopped, since])?;
-    let mut wanted = HashSet::new();
+    names(statement.query(params![State::Searching, State::Stopped, since])?)
+}
+
+/// Those that the releases of one request may have.
+pub fn of(connection: &Connection, request: i64) -> Result<HashSet<String>> {
+    let mut statement = connection.prepare_cached(
+        "select release_key, indexer, indexer_id, private from found_release
+         where request_id = ?1",
+    )?;
+    names(statement.query([request])?)
+}
+
+fn names(mut rows: Rows) -> Result<HashSet<String>> {
+    let mut names = HashSet::new();
     while let Some(row) = rows.next()? {
         let text = |column| row.get_ref(column)?.as_str().map_err(rusqlite::Error::from);
-        wanted.insert(name(text(0)?, text(1)?, row.get(2)?, row.get(3)?)?);
+        names.insert(name(text(0)?, text(1)?, row.get(2)?, row.get(3)?)?);
     }
-    Ok(wanted)
+    Ok(names)
 }
 
 #[cfg(test)]

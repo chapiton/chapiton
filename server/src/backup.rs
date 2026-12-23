@@ -470,6 +470,8 @@ async fn put_back(app: &App, path: PathBuf) -> Result<Restored> {
         return Err(Error::Conflict("a job does not stop: try again, or restart the server"));
     }
     let saved = save(app, None, Stop::default()).await?;
+    let place = ready.path().to_owned();
+    app.db.read(move |before| copy::carry_over(before, &place)).await?;
     app.db.replace(ready.path().to_owned()).await.map_err(|cause| {
         let error = copy::half_done(cause, &saved.name);
         // Whoever asked for it may have left.

@@ -9,7 +9,8 @@ use sha2::{Digest, Sha256};
 use tokio::{sync::Semaphore, task::JoinSet};
 
 use super::{
-    Answer, Link, Place, Problem, Service, Torrent, call,
+    Answer, Link, Pause, Place, Problem, Service, Torrent, call,
+    limits::{self, Limit},
     public::{self, MAX_REDIRECTIONS},
     settings::{Access, access, numbers},
     short,
@@ -64,6 +65,12 @@ pub struct Found {
     pub releases: Vec<Release>,
     /// Names of the indexers that failed or were too slow.
     pub silent: Vec<String>,
+    /// Those that limit the account of the owner. Nobody asks them for now.
+    pub limited: Vec<(Indexer, Pause)>,
+    /// The numbers of those that gave no torrent since their last limit.
+    pub failing: Vec<i64>,
+    /// All of them, also those that nobody asked.
+    pub listed: Vec<Indexer>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -185,8 +192,18 @@ pub async fn search(app: &App, query: &str, patience: Duration) -> Result<Found>
     }
     let places = Arc::new(Semaphore::new(AT_ONCE));
     let mut searches = JoinSet::new();
-    let indexers = read_indexers(app, &access).await?;
+    let (listed, known) = (read_indexers(app, &access).await?, limits::all(app).await?);
+    let indexers = listed.clone();
+    let (releases, silent, limited) = (Vec::new(), Vec::new(), Vec::new());
+    let failing = known.keys().copied().collect();
+    let mut found = Found { releases, silent, limited, failing, listed };
     for indexer in indexers.into_iter().filter(|indexer| indexer.enabled) {
+        let known = known.get(&indexer.id);
+        if let Some(pause) = known.and_then(|known| known.pause(0)) {
+            found.limited.push((indexer, pause));
+            continue;
+        }
+        let before = known.map_or(0, |known| known.count);
         let request = request(app, &access, "api/v1/search")?.query(&[
             ("query", query.as_str()),
             ("type", "search"),
@@ -197,20 +214,34 @@ pub async fn search(app: &App, query: &str, patience: Duration) -> Result<Found>
         let places = Arc::clone(&places);
         searches.spawn(async move {
             let _place = places.acquire_owned().await;
-            let releases = get::<Vec<RawRelease>>(request, patience).await;
-            let read = |raw| read_release(raw, &indexer);
-            let releases = releases.map(|all| all.into_iter().filter_map(read));
-            (releases.map(|all| all.take(MAX_RELEASES).collect::<Vec<_>>()), indexer.name)
+            (search_one(request, patience, &indexer).await, indexer, before)
         });
     }
-    let mut found = Found { releases: Vec::new(), silent: Vec::new() };
     while let Some(search) = searches.join_next().await {
         match search.map_err(|_| Error::Interrupted)? {
-            (Ok(releases), _) => found.releases.extend(releases),
-            (Err(_), name) => found.silent.push(name),
+            (Ok(Ok(releases)), ..) => found.releases.extend(releases),
+            (Ok(Err(limit)), indexer, before) => {
+                let pause = limits::add(app, indexer.id, before, limit).await?;
+                found.limited.push((indexer, pause));
+            }
+            (Err(_), indexer, _) => found.silent.push(indexer.name),
         }
     }
     Ok(found)
+}
+
+async fn search_one(
+    request: RequestBuilder,
+    patience: Duration,
+    indexer: &Indexer,
+) -> Result<std::result::Result<Vec<Release>, Limit>> {
+    let answer = call(SERVICE, request, patience).await?;
+    if let Some(limit) = Limit::of(&answer, false) {
+        return Ok(Err(limit));
+    }
+    check(&answer)?;
+    let all = answer.json::<Vec<RawRelease>>()?.into_iter();
+    Ok(Ok(all.filter_map(|raw| read_release(raw, indexer)).take(MAX_RELEASES).collect()))
 }
 
 /// `None` if there is no way to get it.
@@ -266,31 +297,60 @@ fn read_place(address: &str, indexer: i64) -> Option<Place> {
     Some(Place::Prowlarr { indexer, link: part("link")?, file: part("file")? })
 }
 
-/// Gets the torrent of a release.
-pub async fn torrent(app: &App, link: &Link) -> Result<Torrent> {
-    const BAD: Error = Error::Outside(SERVICE, Problem::BadRelease);
-    let private = link.private;
-    let (indexer, link, file) = match &link.place {
-        Place::Magnet(magnet) => return Torrent::from_magnet(magnet, private).ok_or(BAD),
-        Place::Prowlarr { indexer, link, file } => (indexer, link, file),
+/// Of what nobody can use.
+const BAD: Error = Error::Outside(SERVICE, Problem::BadRelease);
+
+/// Gets the torrent of a release, unless its site limits the account of the owner.
+/// After such a pause it waits this much longer, in milliseconds: others ask first.
+pub async fn torrent(
+    app: &App,
+    link: &Link,
+    later: i64,
+) -> Result<std::result::Result<Torrent, Pause>> {
+    let (indexer, query) = match &link.place {
+        Place::Magnet(magnet) => {
+            return Torrent::from_magnet(magnet, link.private).ok_or(BAD).map(Ok);
+        }
+        Place::Prowlarr { indexer, link, file } => (*indexer, [("link", link), ("file", file)]),
     };
     let access = access(app, SERVICE).await?;
+    let request = request(app, &access, &format!("{indexer}/download"))?.query(&query);
+    let before = match limits::begin(app, indexer, later).await? {
+        Ok(before) => before,
+        Err(pause) => return Ok(Err(pause)),
+    };
+    match fetch(app, &access, request, link.private).await? {
+        Ok(torrent) => {
+            limits::end(app, indexer, before).await?;
+            Ok(Ok(torrent))
+        }
+        Err(limit) => limits::add(app, indexer, before, limit).await.map(Err),
+    }
+}
+
+async fn fetch(
+    app: &App,
+    access: &Access,
+    mut request: RequestBuilder,
+    private: bool,
+) -> Result<std::result::Result<Torrent, Limit>> {
     let mut here = Url::parse(&access.address).map_err(|_| BAD)?;
-    let mut request = request(app, &access, &format!("{indexer}/download"))?
-        .query(&[("link", link), ("file", file)]);
-    for _ in 0..=MAX_REDIRECTIONS {
+    for hop in 0..=MAX_REDIRECTIONS {
         let answer = call(SERVICE, request, PATIENCE).await?;
+        if let Some(limit) = Limit::of(&answer, hop > 0) {
+            return Ok(Err(limit));
+        }
         if matches!(answer.status, StatusCode::NOT_FOUND | StatusCode::GONE) {
             return Err(BAD);
         }
         if !answer.status.is_redirection() {
             check(&answer)?;
-            return Torrent::from_file(answer.body, private).ok_or(BAD);
+            return Torrent::from_file(answer.body, private).ok_or(BAD).map(Ok);
         }
         // Prowlarr sends to a magnet, or to the site itself for some indexers.
         let next = public::next(&answer.headers).ok_or(BAD)?;
         if next.starts_with("magnet:") {
-            return Torrent::from_magnet(next, private).ok_or(BAD);
+            return Torrent::from_magnet(next, private).ok_or(BAD).map(Ok);
         }
         here = here.join(next).map_err(|_| BAD)?;
         request = public::ask(app, SERVICE, &here)?;

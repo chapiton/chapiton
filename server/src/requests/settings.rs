@@ -108,8 +108,21 @@ pub async fn rule(app: &App, name: &str, id: i64, private: bool) -> Result<Rule>
     Ok(chosen.map_or_else(|| Rule::usual(private), Rule::from))
 }
 
+/// Whether an administrator said that TorBox may have the private torrents of this
+/// tracker.
+pub fn is_private_allowed(connection: &Connection, id: i64, name: &str) -> Result<bool> {
+    let is_it = |one: &Chosen| one.id == id && one.name == name && one.private_to_torbox;
+    Ok(chosen(connection)?.iter().any(is_it))
+}
+
 fn chosen(connection: &Connection) -> Result<Vec<Chosen>> {
     Ok(settings::get(connection, TRACKERS)?.unwrap_or_default())
+}
+
+/// A site that was added again has another number, and its old one again if Prowlarr is
+/// installed again. So a permission is withdrawn for all the numbers of this name.
+fn withdraw(all: &mut [Chosen], name: &str) {
+    all.iter_mut().filter(|one| one.name == name).for_each(|one| one.private_to_torbox = false);
 }
 
 /// For a backup that takes the place of the database. An administrator may have
@@ -263,6 +276,9 @@ pub async fn change_tracker(
         .write(move |t| {
             let mut all = chosen(t)?;
             all.retain(|one| one.id != id);
+            if !new.private_to_torbox {
+                withdraw(&mut all, &new.name);
+            }
             if all.len() >= MAX_TRACKERS {
                 return Err(Error::BadRequest("there are too many rules"));
             }
@@ -281,7 +297,8 @@ pub async fn forget_tracker(
     app.db
         .write(move |t| {
             let mut all = chosen(t)?;
-            all.retain(|one| one.id != id);
+            let forgotten: Vec<Chosen> = all.extract_if(.., |one| one.id == id).collect();
+            forgotten.iter().for_each(|one| withdraw(&mut all, &one.name));
             settings::set(t, TRACKERS, &all)
         })
         .await?;

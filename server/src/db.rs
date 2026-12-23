@@ -32,6 +32,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0006_jobs.sql"),
     include_str!("../migrations/0007_requests.sql"),
     include_str!("../migrations/0008_stuck_downloads.sql"),
+    include_str!("../migrations/0009_trackers.sql"),
 ];
 /// Of the tables, as this version of the server expects them.
 pub const VERSION: u32 = MIGRATIONS.len() as u32;
@@ -312,6 +313,7 @@ mod tests {
         "e9218f727f2cfa99cc3ed5a82d203a6d1ea8d7271e93dd6e5c261748f193cc7c",
         "046b7fb1ae6726aac134d2cd0258e23a2bf36c7ca093a251a98253b548f901de",
         "6fa447f32ed8471d69d70ea9839daa8db01be77de18a8b47af2a453106d53257",
+        "da6be113596e6c5359b2d28d64000d0388339bddb477a201ae8629975f45883d",
     ];
 
     /// Somebody has a database made with it, and it never runs there again.
@@ -322,5 +324,23 @@ mod tests {
             hashes, HASHES,
             "never change a migration that was published: add a new one, with its line here"
         );
+    }
+
+    /// A private torrent that a search found before is still one of its site.
+    #[test]
+    fn the_releases_of_before_have_their_site() -> Result<()> {
+        let mut connection = Connection::open_in_memory()?;
+        migrate(&mut connection, 8)?;
+        connection.pragma_update(None, "foreign_keys", false)?;
+        let found =
+            "insert into found_release (request_id, release_key, rank, title, size, indexer,
+                 indexer_id, private, link, verdict, reasons)
+             values (3, 'a', 0, '', 0, 'Harbour', 2, 1, '', 'good', '')";
+        connection.execute(found, [])?;
+        migrate(&mut connection, 9)?;
+        let site: (String, i64, String, bool) =
+            connection.query_row("select * from torrent_site", [], |row| row.try_into())?;
+        assert_eq!(site, ("a".to_owned(), 2, "Harbour".to_owned(), true));
+        Ok(())
     }
 }

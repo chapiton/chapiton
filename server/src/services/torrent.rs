@@ -75,8 +75,12 @@ impl Torrent {
         &self.hashes[0]
     }
 
-    pub(super) fn hashes(&self) -> &[String] {
+    pub fn hashes(&self) -> &[String] {
         &self.hashes
+    }
+
+    pub fn has_hash(&self, hash: &str) -> bool {
+        self.hashes.iter().any(|one| one == hash)
     }
 
     /// The release says it, or the torrent itself.

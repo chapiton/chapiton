@@ -39,7 +39,7 @@ use chapiton::{
     services::{Fixed, prowlarr::Release},
     text,
 };
-use common::{ADMIN, Server};
+use common::{ADMIN, LISTENER, Server};
 use http_body_util::BodyExt;
 use rusqlite::{Connection, params, types::FromSql};
 use serde_json::{Value, json};
@@ -49,6 +49,9 @@ const SECRET: &str = "hush";
 const V1: &str = "/api/v1";
 const MINUTE: i64 = 60 * 1000;
 const HOUR: i64 = 60 * MINUTE;
+const DAY: i64 = 24 * HOUR;
+/// In the database.
+const NOW: &str = "cast(unixepoch('subsec') * 1000 as integer)";
 /// Between two looks at the downloads.
 const LOOK: Duration = Duration::from_millis(1);
 /// Of a release: 90 minutes with a good sound.
@@ -119,13 +122,14 @@ struct Known {
     title: &'static str,
     hash: String,
     indexer: i64,
+    seeders: i64,
     files: Vec<(&'static str, Vec<u8>)>,
 }
 
 fn known(title: &'static str, letter: char) -> Known {
     let files =
         vec![("Salt/1.mp3", b"a sound".to_vec()), ("Salt/2.mp3", b"another sound".to_vec())];
-    Known { title, hash: hash(letter), indexer: 1, files }
+    Known { title, hash: hash(letter), indexer: 1, seeders: 4, files }
 }
 
 fn hash(letter: char) -> String {
@@ -137,6 +141,24 @@ struct Programs {
     releases: Vec<Known>,
     /// Names of the indexers, by number. The even ones are private.
     sites: Vec<(i64, &'static str)>,
+    /// The first one became private too.
+    is_private_now: bool,
+    /// What the first one answers instead of a torrent, or to a search: a status,
+    /// and when to come back.
+    fetch_limit: Option<(u16, &'static str)>,
+    /// Only for the titles that end like this.
+    limited_title: &'static str,
+    search_limit: Option<(u16, &'static str)>,
+    /// These sites give an error to a search.
+    silent: Vec<i64>,
+    /// The sites say the info hash of what they have as a file.
+    says_hashes: bool,
+    /// All that the server was told: this site has this torrent, and is private.
+    told: Vec<(String, (i64, &'static str), bool)>,
+    /// An administrator allowed that TorBox gets the private torrents of these.
+    allowed: Vec<(i64, &'static str)>,
+    /// What TorBox got and must not have.
+    leaked: Vec<String>,
     /// These programs answer with an error of their own.
     down: Vec<&'static str>,
     /// The answer to this address waits as long as it is written here.
@@ -145,8 +167,10 @@ struct Programs {
     is_waiting: bool,
     /// What was asked, without the reads.
     done: Vec<String>,
-    /// Queries of the searches.
+    /// Queries of the searches of the first site.
     queries: Vec<String>,
+    /// How many searches there were on all of them.
+    searches: usize,
     torrents: Vec<Value>,
     items: Vec<Value>,
     /// TorBox never tells more about this one than its list does.
@@ -195,6 +219,34 @@ impl Programs {
         self.items.iter_mut().find(|item| item["id"] == id).unwrap()
     }
 
+    fn is_private(&self, site: i64) -> bool {
+        site % 2 == 0 || site == 1 && self.is_private_now
+    }
+
+    fn tell(&mut self, hash: &str, site: i64, is_private: bool) {
+        let name = self.sites.iter().find(|one| one.0 == site).unwrap().1;
+        let fact = (hash.to_owned(), (site, name), is_private || self.is_private(site));
+        if !self.told.contains(&fact) {
+            self.told.push(fact);
+        }
+    }
+
+    /// Whether TorBox may have this torrent, by the rules that people read. The site is
+    /// the one of today with this number, or else with this name.
+    fn is_leak(&self, hash: &str) -> bool {
+        let of_it = self.told.iter().filter(|(other, ..)| other == hash);
+        let mut facts = of_it.map(|(_, site, private)| {
+            let today = self.sites.iter().find(|one| one.0 == site.0);
+            let today = today.or_else(|| self.sites.iter().find(|one| one.1 == site.1));
+            match today {
+                Some(today) if *private || self.is_private(today.0) => self.allowed.contains(today),
+                Some(_) => true,
+                None => !private,
+            }
+        });
+        !facts.all(|may| may)
+    }
+
     fn count(&self, done: &str) -> usize {
         self.done.iter().filter(|other| other.starts_with(done)).count()
     }
@@ -206,6 +258,14 @@ fn answer(value: Value) -> Response {
 
 fn failure(status: u16, value: Value) -> Response {
     (StatusCode::from_u16(status).unwrap(), axum::Json(value)).into_response()
+}
+
+fn limited((status, later): (u16, &'static str)) -> Response {
+    let mut answer = failure(status, json!({ "message": "hush" }));
+    if !later.is_empty() {
+        answer.headers_mut().insert("retry-after", later.parse().unwrap());
+    }
+    answer
 }
 
 fn respond(state: &mut Programs, seen: &Seen) -> Response {
@@ -259,7 +319,7 @@ fn prowlarr(state: &mut Programs, path: &str, seen: &Seen) -> Response {
     match path {
         "/api/v1/indexer" => {
             let indexer = |(id, name): &(i64, &str)| {
-                let privacy = if id % 2 == 0 { "private" } else { "public" };
+                let privacy = if state.is_private(*id) { "private" } else { "public" };
                 let language = if *name == FRENCH_SITE { "fr-FR" } else { "en-US" };
                 json!({ "id": id, "name": name, "enable": true, "protocol": "torrent",
                     "privacy": privacy, "language": language })
@@ -267,30 +327,60 @@ fn prowlarr(state: &mut Programs, path: &str, seen: &Seen) -> Response {
             answer(state.sites.iter().map(indexer).collect())
         }
         "/api/v1/search" => {
+            state.searches += 1;
             if seen.query("indexerIds") == "1" {
                 state.queries.push(seen.query("query").to_owned());
             }
             let indexer: i64 = seen.query("indexerIds").parse().unwrap();
+            if let Some(limit) = state.search_limit.filter(|_| indexer == 1) {
+                return limited(limit);
+            }
+            if state.silent.contains(&indexer) {
+                return failure(500, json!({ "message": "hush" }));
+            }
+            let is_asked_for = |known: &&Known| {
+                let number = known.title.strip_prefix("Good book ");
+                number
+                    .is_none_or(|number| seen.query("query").split(' ').any(|word| word == number))
+            };
             let there = state.releases.iter().filter(|known| known.indexer == indexer);
+            let there: Vec<_> = there.filter(is_asked_for).cloned().collect();
+            for known in &there {
+                if known.hash != INFO_HASH || state.says_hashes {
+                    state.tell(&known.hash, indexer, false);
+                }
+            }
             let release = |known: &Known| {
                 let magnet =
                     format!("magnet:?xt=urn:btih:{}&tr=https://t.example/hush/a", known.hash);
                 let host = seen.headers["host"].to_str().unwrap();
-                let file =
-                    format!("http://{host}/1/download?apikey=hush-prowlarr&link=hush-b&file=S");
+                let file = format!(
+                    "http://{host}/{indexer}/download?apikey=hush-prowlarr&link=hush-b&file={}",
+                    known.title
+                );
                 let is_file = known.hash == INFO_HASH;
-                json!({ "guid": format!("https://site.example/{}?passkey=hush", known.hash),
-                    "title": known.title, "size": SIZE, "age": 12, "seeders": 4,
-                    "protocol": "torrent", "magnetUrl": (!is_file).then_some(magnet),
+                let guid =
+                    format!("https://site.example/{}/{}?passkey=hush", known.hash, known.title);
+                json!({ "guid": guid,
+                    "title": known.title, "size": SIZE, "age": 12,
+                    "seeders": known.seeders, "protocol": "torrent",
+                    "infoHash": state.says_hashes.then_some(&known.hash),
+                    "magnetUrl": (!is_file).then_some(magnet),
                     "downloadUrl": is_file.then_some(file) })
             };
-            answer(there.map(release).collect())
+            answer(there.iter().map(release).collect())
         }
-        "/1/download" | "/2/download" => {
-            state.done.push("prowlarr file".to_owned());
+        path if path.ends_with("/download") => {
+            state.done.push(format!("prowlarr file {}", &path[1..2]));
             if state.down.contains(&"file") {
                 return failure(500, json!({ "message": "hush" }));
             }
+            if let Some(limit) = state.fetch_limit.filter(|_| {
+                path == "/1/download" && seen.query("file").ends_with(state.limited_title)
+            }) {
+                return limited(limit);
+            }
+            state.tell(INFO_HASH, path[1..2].parse().unwrap(), true);
             format!("d8:announce28:https://t.example/hush/a/b/c4:infod{INFO}ee").into_response()
         }
         other => panic!("{other}"),
@@ -396,6 +486,9 @@ fn torbox(state: &mut Programs, path: &str, seen: &Seen) -> Response {
         "torrents/createtorrent" => {
             let hash = hash_in(&seen.text());
             state.done.push(format!("torbox add {hash}"));
+            if state.is_leak(&hash) {
+                state.leaked.push(hash.clone());
+            }
             if state.down.contains(&"torbox add") {
                 return refused(500);
             }
@@ -594,9 +687,15 @@ impl World {
         self.sign_in().await;
     }
 
-    /// With the server stopped: the data of another one, made of this backup.
-    fn restore_by_command(&self, name: &str) -> TempDir {
+    /// With the server stopped: the data of another one, made of this backup. It may
+    /// have the same content as this one before.
+    fn restore_by_command(&self, name: &str, is_in_place: bool) -> TempDir {
         let data = TempDir::new().unwrap();
+        if is_in_place {
+            let live = Connection::open(self.server.dir.path().join("test.db")).unwrap();
+            let copy = data.path().join("chapiton.db").to_str().unwrap().to_owned();
+            live.execute("vacuum into ?1", [copy]).unwrap();
+        }
         let output = Command::new(env!("CARGO_BIN_EXE_chapiton"))
             .arg("restore")
             .arg(self.server.dir.path().join("backups").join(name))
@@ -607,10 +706,135 @@ impl World {
         data
     }
 
+    /// A person needs a program to ask for a book. It is taken away before the search.
+    async fn without_a_program(releases: Vec<Known>, sites: &[(i64, &'static str)]) -> Self {
+        let world = Self::asleep(&["prowlarr", "torbox"], releases).await;
+        world.programs(|programs| programs.sites = sites.to_vec());
+        world.ask(SALT).await;
+        world.admin(Method::DELETE, "/services/torbox", Value::Null).await;
+        world.wake_up();
+        world.until("(select searches = 1 from request)").await;
+        world
+    }
+
+    /// No job ever runs again. The looks at a download never end by themselves.
+    async fn stop(&self) {
+        mem::forget(self.server.app.jobs.halt().await);
+    }
+
+    /// The computer starts again, with the same data.
+    async fn restart(&mut self) {
+        self.stop().await;
+        let data = TempDir::new().unwrap();
+        let before = Connection::open(self.server.dir.path().join("test.db")).unwrap();
+        let copy = data.path().join("test.db").to_str().unwrap().to_owned();
+        before.execute("vacuum into ?1", [copy]).unwrap();
+        let server = Server::on(data, "test.db");
+        let before = mem::replace(&mut self.server, server);
+        (self.server.admin, self.server.listener) = (before.admin, before.listener);
+        only_ask(&self.server, &self.address);
+        self.wake_up();
+    }
+
+    /// Only these sites have this torrent now, and the request looks for it again.
+    async fn search_again(&self, sites: &[i64]) {
+        self.programs(|programs| programs.releases = on_sites(sites));
+        let searches: i64 = self.one("select searches from request").await;
+        self.change("update request set looked_at = 0").await;
+        self.next_job().await;
+        // Or a program has it at once.
+        let is_over = format!("searches > {searches} or state = 'downloading'");
+        self.until(&format!("(select {is_over} from request)")).await;
+    }
+
+    async fn allow_private(&self, site: i64) {
+        let rule = json!({ "programs": ["torbox"], "private_to_torbox": true });
+        let path = format!("/requests/trackers/{site}");
+        assert_eq!(self.admin(Method::PUT, &path, rule).await.0, StatusCode::NO_CONTENT);
+        self.programs(|programs| {
+            let site = *programs.sites.iter().find(|one| one.0 == site).unwrap();
+            programs.allowed.retain(|one| one.0 != site.0);
+            programs.allowed.push(site);
+        });
+    }
+
+    async fn forbid_private(&self, site: i64) {
+        let path = format!("/requests/trackers/{site}");
+        assert_eq!(self.admin(Method::DELETE, &path, Value::Null).await.0, StatusCode::NO_CONTENT);
+        self.programs(|programs| programs.allowed.retain(|one| one.0 != site));
+    }
+
+    /// No search runs, and none has to.
+    async fn until_quiet(&self) {
+        let sql = format!(
+            "not exists (select 1 from job where kind = '{}'
+                 and (state = 'running' or state = 'queued' and run_at <= {NOW}))",
+            SEARCH.name
+        );
+        self.until(&sql).await;
+    }
+
+    /// Some of what may change while a book is looked for.
+    async fn changes(&mut self, chance: &mut Chance, names: &[&'static str]) {
+        const TITLES: [&str; 6] =
+            ["Good one", "Good two", "Good three", "Good four", "Good five", "Good six"];
+        self.programs(|programs| {
+            // The number of a public site is odd.
+            if chance.is_one_in(4) {
+                let at = chance.below(programs.sites.len());
+                let is_known = |sites: &[(i64, _)], name| sites.iter().any(|one| one.1 == name);
+                let name = names[chance.below(names.len())];
+                if !is_known(&programs.sites, name) {
+                    programs.sites[at].1 = name;
+                }
+            }
+            if chance.is_one_in(4) {
+                let at = chance.below(programs.sites.len());
+                let number = 1 + chance.below(9) as i64;
+                if programs.sites.iter().all(|one| one.0 != number) {
+                    programs.sites[at].0 = number;
+                }
+            }
+            programs.is_private_now = chance.is_one_in(4);
+            programs.says_hashes = chance.is_one_in(2);
+            programs.down = chance.some(&["full", "torbox add", "prowlarr"], 6);
+            let sites: Vec<_> = programs.sites.iter().map(|one| one.0).collect();
+            programs.silent = chance.some(&sites, 4);
+            programs.releases.clear();
+            for letter in 'a'..='f' {
+                let title = TITLES[chance.below(TITLES.len())];
+                for site in chance.some(&sites, 3) {
+                    let seeders = chance.below(9) as i64;
+                    let it = if letter == 'f' { as_file(title) } else { known(title, letter) };
+                    programs.releases.push(Known { indexer: site, seeders, ..it });
+                }
+            }
+        });
+        let sites = self.programs(|programs| programs.sites.clone());
+        let is_down = self.programs(|programs| programs.down.contains(&"prowlarr"));
+        let site = sites[chance.below(sites.len())].0;
+        match chance.below(3) {
+            0 if !is_down => self.allow_private(site).await,
+            1 => self.forbid_private(site).await,
+            _ => {}
+        }
+        // Nobody wants one of them any more.
+        if chance.is_one_in(3) {
+            self.change("update request set left_at = 1 where id = (select max(id) from request)")
+                .await;
+            self.an_hour_passes().await;
+        }
+        if chance.is_one_in(12) {
+            self.restart().await;
+        }
+    }
+
     /// Nobody has a session after a restore.
     async fn sign_in(&mut self) {
-        let session = self.server.app.db.write(|t| accounts::create_session(t, ADMIN, "test"));
-        self.server.admin = session.await.unwrap();
+        let session =
+            |person| self.server.app.db.write(move |t| accounts::create_session(t, person, "test"));
+        let (admin, listener) = (session(ADMIN).await.unwrap(), session(LISTENER).await.unwrap());
+        (self.server.admin, self.server.listener) = (admin, listener);
     }
 
     async fn with(services: &[&'static str], releases: Vec<Known>) -> Self {
@@ -755,6 +979,47 @@ impl World {
         self.change(&sql).await;
     }
 
+    /// All the dates get older.
+    async fn pass(&self, time: i64) {
+        let dates = [
+            ("job", "run_at created_at started_at finished_at"),
+            ("request", "created_at updated_at moved_at looked_at next_at left_at"),
+            ("request_person", "asked_at"),
+            ("recent_ask", "asked_at"),
+            ("refused_release", "created_at"),
+            ("download", "seen_at moved_at doubt_at stuck_at created_at"),
+            ("tracker_pause", "until"),
+        ];
+        let older = |(table, columns): (&str, &str)| {
+            let columns = columns.split(' ').map(|name| format!("{name} = {name} - {time}"));
+            format!("update {table} set {};", columns.collect::<Vec<_>>().join(", "))
+        };
+        self.change(&dates.map(older).concat()).await;
+    }
+
+    /// All that happens within this time happens now. The looks at a download never
+    /// end, so they do not count.
+    async fn live(&self, mut time: i64) {
+        let counts = format!(
+            "(kind <> '{}' or not exists
+                 (select 1 from download where state in ('active', 'leaving')))",
+            WATCH.name
+        );
+        let is_quiet = format!(
+            "not exists (select 1 from job where {counts}
+                 and (state = 'running' or state = 'queued' and run_at <= {NOW}))"
+        );
+        let next =
+            format!("select min(run_at) - {NOW} from job where state = 'queued' and {counts}");
+        while time > 0 {
+            self.until(&is_quiet).await;
+            let step = self.one::<Option<i64>>(&next).await.unwrap_or(time).clamp(1, time);
+            self.pass(step).await;
+            time -= step;
+        }
+        self.until(&is_quiet).await;
+    }
+
     async fn post(&self, path: &str, body: Value) {
         let (status, body) = self.admin(Method::POST, path, body).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{path} {body}");
@@ -844,6 +1109,10 @@ impl World {
             assert!(start.elapsed() < Duration::from_secs(5), "never: no torrent is left");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+    }
+
+    fn fetches(&self) -> usize {
+        self.programs(|programs| programs.count("prowlarr file"))
     }
 
     /// How many downloads were ever started.
@@ -1189,15 +1458,16 @@ async fn the_rule_of_a_tracker_is_for_this_tracker() {
     // Allowed for number 2 of a Prowlarr that is not this one any more.
     assert_eq!(put("/requests/trackers/2", all.clone()).await, StatusCode::NO_CONTENT);
     world.programs(|programs| programs.sites[1].1 = "Other Pier");
-    world.change("update request set looked_at = 0, searches = 0").await;
     world.next_job().await;
     world.until("(select detail like '%not_set%' from request)").await;
     assert_eq!(world.adds(), 0);
     assert_eq!(world.one::<i64>("select count(*) from refused_release").await, 0);
 
+    // An administrator gave it this name, and says it again: no search is needed.
     assert_eq!(put("/requests/trackers/2", all.clone()).await, StatusCode::NO_CONTENT);
     world.next_job().await;
-    world.until_state("downloading").await;
+    world.until_downloading('a').await;
+    assert_eq!(world.one::<i64>("select count(distinct indexer) from found_release").await, 1);
     assert_eq!(world.programs(|programs| programs.count("torbox add")), 1);
 
     // It can be taken back while Prowlarr is down, and never written wrongly.
@@ -1327,18 +1597,38 @@ async fn a_torrent_is_kept_while_a_person_has_something_to_do() {
     assert_eq!(world.programs(|programs| programs.count("prowlarr file")), 1);
 }
 
-/// The disk may have kept half of it.
+/// The disk may have kept half of it, or something else.
 #[tokio::test]
 async fn a_kept_torrent_that_is_damaged_is_fetched_again() {
+    let other = format!("d4:infod{}ee", INFO.replace("i5e", "i6e"));
+    for content in ["d8:announce28:https://t.exam", &other] {
+        let world = World::start(vec![as_file("Good one")]).await;
+        world.programs(|programs| programs.down.push("full"));
+        world.ask(SALT).await;
+        world.until("(select failures = 1 from request)").await;
+        fs::write(&world.torrents()[0], content).unwrap();
+        world.programs(|programs| programs.down.clear());
+        world.next_job().await;
+        world.until_state("downloading").await;
+        assert_eq!(world.fetches(), 2, "{content}");
+    }
+}
+
+/// The server stopped while it wrote one.
+#[tokio::test]
+async fn half_a_torrent_is_never_there() {
     let world = World::start(vec![as_file("Good one")]).await;
     world.programs(|programs| programs.down.push("full"));
     world.ask(SALT).await;
     world.until("(select failures = 1 from request)").await;
-    fs::write(&world.torrents()[0], "d8:announce28:https://t.exam").unwrap();
-    world.programs(|programs| programs.down.clear());
+    let kept = world.torrents().remove(0);
+    fs::rename(&kept, kept.with_extension("part")).unwrap();
+    fs::write(kept.with_file_name(format!("{}.part", hash('c'))), "d8:").unwrap();
     world.next_job().await;
-    world.until_state("downloading").await;
-    assert_eq!(world.programs(|programs| programs.count("prowlarr file")), 2);
+    world.until("(select failures = 2 from request)").await;
+    assert_eq!(world.fetches(), 2);
+    world.a_look().await;
+    assert_eq!(world.torrents(), [kept]);
 }
 
 #[tokio::test]
@@ -1384,7 +1674,7 @@ async fn the_torrent_of_what_is_given_up_does_not_stay() {
     }
 
     // No program was ever asked for it.
-    for end in ["refused", "gone from its site"] {
+    for end in ["refused", "gone from its site", "private by now"] {
         let world = World::with(&["prowlarr", "torbox"], vec![as_file("Good one")]).await;
         let id = world.ask(SALT).await;
         world.until("(select searches = 1 from request)").await;
@@ -1392,7 +1682,10 @@ async fn the_torrent_of_what_is_given_up_does_not_stay() {
         if end == "refused" {
             world.post(&format!("/requests/{id}/refuse"), json!({})).await;
         } else {
-            world.programs(|programs| programs.releases.clear());
+            world.programs(|programs| match end {
+                "private by now" => programs.is_private_now = true,
+                _ => programs.releases.clear(),
+            });
             world.change("update request set looked_at = 0").await;
             world.next_job().await;
         }
@@ -1411,6 +1704,22 @@ async fn a_file_of_somebody_else_among_the_torrents_stays() {
     let looks = format!("select 1 from job where kind = '{}'", WATCH.name);
     world.until(&format!("not exists ({looks} and state in ('queued', 'running'))")).await;
     assert_eq!(world.torrents(), [theirs]);
+}
+
+#[tokio::test]
+async fn a_torrent_that_cannot_be_removed_holds_no_other_back() {
+    let world = World::with(&["prowlarr", "torbox"], vec![as_file("Good one")]).await;
+    let id = world.ask(SALT).await;
+    world.until("(select searches = 1 from request)").await;
+    let kept = world.torrents().remove(0);
+    // A folder is not removed like a file. One of these comes before it, whatever
+    // the order of the disk.
+    let folders = ('0'..='9').chain('a'..='f').map(|letter| kept.with_file_name(hash(letter)));
+    folders.for_each(|folder| fs::create_dir(folder).unwrap());
+    world.post(&format!("/requests/{id}/refuse"), json!({})).await;
+    world.live(1).await;
+    assert!(!kept.exists());
+    assert_eq!(world.torrents().len(), 16);
 }
 
 /// Prowlarr may take a minute to give a torrent. What an administrator takes back
@@ -1451,6 +1760,846 @@ async fn a_permission_that_is_withdrawn_meanwhile_is_not_used() {
     world.programs(|programs| programs.held = "");
     world.until_reason("nothing").await;
     assert_eq!(world.adds(), 0);
+}
+
+/// The site may have become private since the search, and its magnets never say it.
+#[tokio::test]
+async fn a_site_that_is_not_public_any_more_sends_nothing_to_torbox() {
+    let private = json!({ "service": "torbox", "problem": "private_torrent" });
+    let away = json!({ "service": "prowlarr", "problem": "failed" });
+    for (case, reason, detail, tries) in [
+        ("private", "service", &private, 1),
+        ("away", "service", &away, 3),
+        // The search says it.
+        ("gone", "nothing", &Value::Null, 3),
+    ] {
+        let world = World::with(&["prowlarr", "torbox"], vec![known("Good one", 'a')]).await;
+        world.programs(|programs| programs.down.push("torbox"));
+        world.ask(SALT).await;
+        world.until("(select failures = 1 from request)").await;
+        world.programs(|programs| {
+            programs.down.clear();
+            match case {
+                "private" => programs.is_private_now = true,
+                "away" => programs.down.push("prowlarr"),
+                _ => programs.sites.clear(),
+            }
+        });
+        for _ in 0..tries {
+            world.next_job().await;
+            world.live(1).await;
+            let first = world.first().await;
+            assert_eq!((&first["reason"], &first["detail"]), (&json!(reason), detail), "{case}");
+            assert_eq!(world.adds(), 0, "{case}");
+        }
+        world.programs(|programs| {
+            programs.down.clear();
+            if case == "gone" {
+                programs.sites = vec![(1, "Harbour")];
+            }
+        });
+        world.next_job().await;
+        if case == "private" {
+            // The search knows it by now.
+            world.live(12 * HOUR).await;
+            assert_eq!(world.adds(), 0);
+        } else {
+            world.until_state("downloading").await;
+            assert_eq!(world.adds(), 1, "{case}");
+        }
+        world.no_secret_came_out().await;
+    }
+
+    // Another program may have it at once.
+    let world = World::with(&ALL_PROGRAMS, vec![known("Good one", 'a')]).await;
+    world.programs(|programs| programs.held = "/api/v1/search");
+    world.ask(SALT).await;
+    world.until_programs(|programs| programs.is_waiting).await;
+    world.programs(|programs| {
+        programs.is_private_now = true;
+        programs.held = "";
+    });
+    world.until_state("downloading").await;
+    let done = world.programs(|programs| programs.done.clone());
+    assert_eq!(done, [format!("qbittorrent add {}", hash('a'))]);
+}
+
+/// TorBox has no place, and meanwhile an administrator takes the site out of Prowlarr,
+/// or adds it again with another number. The request does not wait for the old one.
+#[tokio::test]
+async fn a_site_that_is_gone_holds_no_book_back() {
+    for (case, key) in [("another number", hash('a')), ("another site", hash('b'))] {
+        let world = World::with(&["prowlarr", "torbox"], vec![known("Good one", 'a')]).await;
+        world.programs(|programs| programs.down.push("full"));
+        world.ask(SALT).await;
+        world.until_reason("service").await;
+        world.programs(|programs| {
+            programs.sites = vec![(3, "Harbour")];
+            programs.releases = vec![Known { indexer: 3, hash: key, ..known("Good one", 'a') }];
+            programs.down.clear();
+        });
+        world.live(DAY).await;
+        let done = world.programs(|programs| programs.done.clone());
+        assert_eq!(done.len(), 1, "{case} {}", world.first().await);
+    }
+}
+
+/// The same torrent. The last ones have the most seeders.
+fn on_sites(sites: &[i64]) -> Vec<Known> {
+    let on =
+        |(seeders, site): (i64, &i64)| Known { indexer: *site, seeders, ..known("Good one", 'a') };
+    (1..).zip(sites).map(on).collect()
+}
+
+/// Numbers 2 and 4 are private, and only 4 may give its torrents to TorBox. The
+/// torrent of number 2 is still one of number 2 if another site has it too.
+#[tokio::test]
+async fn every_private_site_of_a_torrent_must_allow_torbox() {
+    let private = json!({ "service": "torbox", "problem": "private_torrent" });
+    for searches in [
+        &[&[2, 4][..]][..],
+        &[&[4, 2]],
+        &[&[2, 4, 3]],
+        &[&[2], &[4]],
+        &[&[2], &[3]],
+        &[&[4], &[2], &[4]],
+        &[&[3], &[2], &[3]],
+        // Nobody had it for a while.
+        &[&[2], &[], &[4]],
+        &[&[2], &[], &[3]],
+        &[&[2, 4], &[4], &[3], &[4]],
+    ] {
+        for (restarts, is_silent) in [(false, false), (true, false), (true, true)] {
+            let case = format!("{searches:?} {restarts} {is_silent}");
+            let sites = [(1, "Harbour"), (2, "Quiet Pier"), (3, "Lighthouse"), (4, "Deep Dock")];
+            let mut world = World::without_a_program(Vec::new(), &sites).await;
+            for (number, sites) in searches.iter().enumerate() {
+                if number == searches.len() - 1 {
+                    world.set("torbox").await;
+                    world.allow_private(4).await;
+                    let rule = json!({ "programs": ["torbox"] });
+                    world.admin(Method::PUT, "/requests/trackers/2", rule).await;
+                    if restarts {
+                        world.restart().await;
+                    }
+                }
+                let is_away = is_silent && !sites.contains(&2);
+                world.programs(|programs| {
+                    programs.silent = if is_away { vec![2] } else { Vec::new() };
+                });
+                world.search_again(sites).await;
+            }
+            assert_eq!(world.adds(), 0, "{case}");
+            assert_eq!(world.first().await["detail"], private, "{case}");
+            let id = world.first().await["id"].clone();
+            let (_, all) =
+                world.admin(Method::GET, &format!("/requests/{id}/releases"), Value::Null).await;
+            assert_eq!(all["releases"][0]["private"], true, "{case}");
+
+            world.allow_private(2).await;
+            world.next_job().await;
+            world.until_state("downloading").await;
+            assert_eq!(world.programs(|programs| programs.count("torbox add")), 1, "{case}");
+            world.stop().await;
+        }
+    }
+}
+
+/// A torrent may have several books, and each is another request.
+#[tokio::test]
+async fn what_one_request_knows_of_a_private_torrent_counts_for_the_others() {
+    let world = World::with(&["prowlarr", "torbox"], on_sites(&[2])).await;
+    world.ask(SALT).await;
+    world.until_reason("service").await;
+    world.programs(|programs| programs.releases = on_sites(&[1]));
+    let other = world.ask(TIDES).await;
+    let is_over = "searches = 1 or state = 'downloading'";
+    world.until(&format!("(select {is_over} from request where id = {other})")).await;
+    let detail: String = world.one(&format!("select detail from request where id = {other}")).await;
+    assert!(detail.contains("private_torrent"), "{detail}");
+    assert_eq!(world.adds(), 0);
+}
+
+/// The account on a private site is still there once the book is in the library, or
+/// once nobody wants it. What a search said of it counts for whoever asks later.
+#[tokio::test]
+async fn a_private_torrent_is_known_after_its_request() {
+    for end in ["done", "removed"] {
+        let world = World::with(&ALL_PROGRAMS, on_sites(&[2])).await;
+        if end == "removed" {
+            world.programs(|programs| programs.down.push("qbittorrent"));
+        }
+        let id = world.ask(SALT).await;
+        if end == "done" {
+            world.until_downloading('a').await;
+            world.programs(|programs| programs.finish('a'));
+            world.until_state("done").await;
+        } else {
+            world.until_reason("service").await;
+            world.take_back(id).await;
+            world.an_hour_passes().await;
+            world.until("not exists (select 1 from request)").await;
+        }
+        // The private site says nothing this time, and a public one has a magnet of it.
+        world.programs(|programs| {
+            programs.releases.extend(on_sites(&[1]));
+            programs.silent = vec![2];
+        });
+        world.admin(Method::DELETE, "/services/qbittorrent", Value::Null).await;
+        let other = world.ask(TIDES).await;
+        world.until(&format!("(select looked_at > 0 from request where id = {other})")).await;
+        world.live(MINUTE).await;
+        assert_eq!(world.programs(|programs| programs.count("torbox add")), 0, "{end}");
+
+        // An administrator can still allow it.
+        world.allow_private(2).await;
+        world.next_job().await;
+        world.until_programs(|programs| programs.count("torbox add") == 1).await;
+    }
+}
+
+/// qBittorrent may take a minute to say no. Another search may find meanwhile that a
+/// private site has this torrent too.
+#[tokio::test]
+async fn what_a_search_finds_meanwhile_counts_before_torbox() {
+    let world = World::with(&ALL_PROGRAMS, on_sites(&[1])).await;
+    let rule = json!({ "programs": ["qbittorrent", "torbox"] });
+    world.admin(Method::PUT, "/requests/trackers/1", rule).await;
+    world.programs(|programs| {
+        programs.down.push("full");
+        programs.held = "torrents/add";
+    });
+    world.ask(SALT).await;
+    world.until_programs(|programs| programs.is_waiting).await;
+    world.programs(|programs| programs.releases = on_sites(&[1, 2]));
+    let other = world.ask(TIDES).await;
+    world.until(&format!("(select looked_at > 0 from request where id = {other})")).await;
+    world.programs(|programs| {
+        programs.down.clear();
+        programs.held = "";
+    });
+    world.live(MINUTE).await;
+    assert_eq!(world.programs(|programs| programs.count("torbox add")), 0);
+}
+
+/// Number 1 was public when it said that it had this torrent, for another request.
+/// It is private now, and does not have it any more.
+#[tokio::test]
+async fn what_another_request_knows_of_a_site_that_is_private_now_counts() {
+    let world = World::with(&ALL_PROGRAMS, on_sites(&[1])).await;
+    world.programs(|programs| {
+        programs.sites.push((3, "Lighthouse"));
+        programs.down.extend(["torbox", "qbittorrent"]);
+    });
+    world.ask(SALT).await;
+    world.until_reason("service").await;
+    world.programs(|programs| {
+        programs.is_private_now = true;
+        programs.releases = on_sites(&[3]);
+        programs.down.clear();
+    });
+    world.ask(TIDES).await;
+    world.live(MINUTE).await;
+    assert_eq!(world.programs(|programs| programs.count("torbox add")), 0);
+}
+
+/// The private site has another name or another number in Prowlarr by now. A public one
+/// has its torrent.
+#[tokio::test]
+async fn a_permission_is_for_the_site_of_today() {
+    for (case, sites, allowed) in [
+        ("the same", &[(2, "Quiet Pier")][..], &[2][..]),
+        ("another name", &[(2, "Old Pier")], &[2]),
+        ("another number", &[(6, "Quiet Pier")], &[6]),
+        ("public now", &[(5, "Quiet Pier")], &[5]),
+        // Nobody knows which of them it is.
+        ("both", &[(6, "Quiet Pier"), (2, "Old Pier")], &[2, 6]),
+        ("gone", &[(4, "Deep Dock")], &[]),
+    ] {
+        let world = World::without_a_program(on_sites(&[2]), &[(1, "Harbour"), (2, "Quiet Pier")]);
+        let world = world.await;
+        world.programs(|programs| {
+            programs.sites = [&[(1, "Harbour")], sites].concat();
+            programs.silent = sites.iter().map(|site| site.0).collect();
+        });
+        world.set("torbox").await;
+        world.search_again(&[1]).await;
+        for site in allowed {
+            world.next_job().await;
+            world.live(1).await;
+            assert_eq!(world.adds(), 0, "{case}");
+            world.allow_private(*site).await;
+        }
+        world.next_job().await;
+        world.live(1).await;
+        assert_eq!(world.programs(|programs| programs.count("torbox add")), allowed.len().min(1));
+        if case == "gone" {
+            // TorBox gets another one, and qBittorrent may have this one.
+            let other = Known { title: "Good two", ..known("Good two", 'b') };
+            world.programs(|programs| programs.releases.push(other));
+            world.change("update request set looked_at = 0").await;
+            world.next_job().await;
+            world.until_downloading('b').await;
+            world.set("qbittorrent").await;
+            world.ask(TIDES).await;
+            world.until_downloading('a').await;
+            let done = world.programs(|programs| programs.done.clone());
+            let expected =
+                ["torbox add", "qbittorrent add"].into_iter().zip([hash('b'), hash('a')]);
+            assert_eq!(
+                done,
+                expected.map(|(add, hash)| format!("{add} {hash}")).collect::<Vec<_>>()
+            );
+        }
+        world.stop().await;
+    }
+}
+
+/// It was added again and got number 7, where an administrator says no. Then Prowlarr is
+/// installed again, and it has number 2 again, as on the day when they said yes.
+#[tokio::test]
+async fn a_permission_that_is_withdrawn_does_not_come_back_with_an_old_number() {
+    for is_forgotten in [false, true] {
+        let sites = [(1, "Harbour"), (2, "Quiet Pier")];
+        let world = World::without_a_program(on_sites(&[2]), &sites).await;
+        world.allow_private(2).await;
+        world.programs(|programs| programs.sites[1].0 = 7);
+        world.allow_private(7).await;
+        if is_forgotten {
+            world.forbid_private(7).await;
+        } else {
+            let rule = json!({ "programs": ["torbox"], "private_to_torbox": false });
+            let (status, _) = world.admin(Method::PUT, "/requests/trackers/7", rule).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+        world.programs(|programs| {
+            programs.sites[1].0 = 2;
+            programs.allowed.clear();
+        });
+        world.set("torbox").await;
+        world.search_again(&[1]).await;
+        world.next_job().await;
+        world.live(DAY).await;
+        assert_eq!(world.adds(), 0, "{is_forgotten}");
+        let (_, trackers) = world.admin(Method::GET, "/requests/trackers", Value::Null).await;
+        assert_eq!(trackers[1]["private_to_torbox"], false, "{is_forgotten}");
+        world.stop().await;
+    }
+}
+
+/// Only the content that the restore replaces knew that a private site has it too.
+#[tokio::test]
+async fn a_restore_forgets_no_private_torrent() {
+    for by_command in [false, true] {
+        let mut world = World::with(&["prowlarr", "torbox"], on_sites(&[2])).await;
+        let name = world.back_up().await;
+        world.ask(SALT).await;
+        world.until_reason("service").await;
+        if by_command {
+            world.stop().await;
+            let data = world.restore_by_command(&name, true);
+            world.server = Server::on(data, "chapiton.db");
+            only_ask(&world.server, &world.address);
+            world.wake_up();
+        } else {
+            world.restore(&name).await;
+        }
+        assert_eq!(world.one::<i64>("select count(*) from request").await, 0);
+        world.programs(|programs| {
+            programs.releases = on_sites(&[1]);
+            programs.silent = vec![2];
+        });
+        world.sign_in().await;
+        world.ask(SALT).await;
+        world.until_reason("service").await;
+        assert_eq!(world.adds(), 0, "{by_command}");
+        world.allow_private(2).await;
+        world.next_job().await;
+        world.until_downloading('a').await;
+    }
+}
+
+/// Nothing but a restore repairs a damaged database.
+#[tokio::test]
+async fn a_site_whose_name_is_damaged_stops_no_restore() {
+    let mut world = World::with(&["prowlarr", "torbox"], on_sites(&[2])).await;
+    let name = world.back_up().await;
+    world.ask(SALT).await;
+    world.until_reason("service").await;
+    world.change("insert into torrent_site values ('0', 2, cast(x'ff' as text), 1)").await;
+    let sites = "select group_concat(indexer) from torrent_site";
+    let data = world.restore_by_command(&name, true);
+    let restored = Db::connect(&data.path().join("chapiton.db")).unwrap();
+    let known: String = restored.query_row(sites, [], |row| row.get(0)).unwrap();
+    assert_eq!(known, "Quiet Pier");
+    world.restore(&name).await;
+    assert_eq!(world.one::<String>(sites).await, "Quiet Pier");
+}
+
+/// Only the search finds its new number. What waits for another site does not put it off.
+#[tokio::test]
+async fn a_limit_does_not_hide_that_another_site_is_gone() {
+    let on = |indexer| Known { indexer, ..known("Good a", 'a') };
+    let world = World::asleep(&["prowlarr", "torbox"], vec![on(3), as_file("Good b")]).await;
+    world.programs(|programs| {
+        programs.sites = vec![(1, "Harbour"), (3, "Lighthouse")];
+        programs.fetch_limit = Some((429, ""));
+        programs.down.push("full");
+    });
+    world.wake_up();
+    world.ask(SALT).await;
+    world.until_reason("service").await;
+    world.programs(|programs| {
+        programs.sites[1].0 = 5;
+        programs.releases[0].indexer = 5;
+        programs.down.clear();
+    });
+    world.next_job().await;
+    world.until_downloading('a').await;
+    assert_eq!(world.programs(|programs| programs.count("prowlarr file 1")), 1);
+}
+
+/// The first site has the most seeders and always says "too many".
+#[tokio::test]
+async fn a_site_that_is_limited_hides_no_other_site() {
+    let on = |indexer, seeders| Known { indexer, seeders, ..as_file("Good one") };
+    for says_nothing in [0, 1, 10] {
+        let world = World::asleep(&["prowlarr", "qbittorrent"], vec![on(1, 90), on(3, 1)]).await;
+        world.programs(|programs| {
+            programs.sites = vec![(1, "Harbour"), (3, "Lighthouse")];
+            programs.says_hashes = true;
+            programs.fetch_limit = Some((429, ""));
+            programs.silent = vec![3];
+        });
+        world.wake_up();
+        if says_nothing == 0 {
+            world.programs(|programs| programs.silent.clear());
+        }
+        world.ask(SALT).await;
+        world.live(says_nothing * DAY).await;
+        world.programs(|programs| programs.silent.clear());
+        // The next search may be as far away as the one before.
+        world.live((1 + 2 * says_nothing) * DAY).await;
+        assert_eq!(world.programs(|programs| programs.count("prowlarr file 3")), 1);
+        assert_eq!(world.adds(), 1, "{says_nothing}");
+    }
+}
+
+/// Numbers that look like chance, and are the same each time.
+struct Chance(u64);
+
+impl Chance {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963);
+        ((self.0 >> 33) % limit as u64) as usize
+    }
+
+    /// Once in so many times.
+    fn is_one_in(&mut self, times: usize) -> bool {
+        self.below(times) == 0
+    }
+
+    fn some<T: Clone>(&mut self, all: &[T], times: usize) -> Vec<T> {
+        all.iter().filter(|_| self.is_one_in(times)).cloned().collect()
+    }
+}
+
+/// Five sites share six torrents, and everything changes between two searches: who has
+/// what and says it, the names and the numbers, who is private, what is allowed, which
+/// programs work, and who wants a book. `Programs` knows all that the server was told.
+#[tokio::test]
+async fn no_order_of_events_sends_a_private_torrent_to_torbox() {
+    const NAMES: [&str; 7] =
+        ["Harbour", "Quiet Pier", "Lighthouse", "Deep Dock", "Far Quay", "Old Pier", "New Dock"];
+    let (mut adds, mut refusals) = (0, 0);
+    for order in 0..12 {
+        let mut chance = Chance(order);
+        let mut world = World::asleep(&["prowlarr", "torbox"], Vec::new()).await;
+        world.programs(|programs| programs.sites = (1..=5).zip(NAMES).collect());
+        world.admin(Method::PUT, "/requests/settings", json!({ "max_waiting": 100 })).await;
+        world.wake_up();
+        let mut books = 0;
+        for _ in 0..14 {
+            world.changes(&mut chance, &NAMES).await;
+            let sql = "select group_concat(id) from request where state = 'searching'";
+            let waiting = world.one::<Option<String>>(sql).await.unwrap_or_default();
+            let waiting: Vec<_> = waiting.split(',').filter(|id| !id.is_empty()).collect();
+            if waiting.is_empty() || waiting.len() < 4 && chance.is_one_in(2) {
+                books += 1;
+                world.ask(&format!("B0BOOK0{books:03}")).await;
+            } else {
+                // One at a time: only then is it known what the server knew.
+                let id = waiting[chance.below(waiting.len())];
+                if !chance.is_one_in(3) {
+                    world
+                        .change(&format!("update request set looked_at = 0 where id = {id}"))
+                        .await;
+                }
+                let sql = format!("update job set run_at = 0 where key = '{id}'");
+                world.change(&sql).await;
+            }
+            world.until_quiet().await;
+            assert_eq!(world.programs(|programs| programs.leaked.clone()), [""; 0], "{order}");
+            let private = "select count(*) from request where detail like '%private_torrent%'";
+            refusals += world.one::<i64>(private).await;
+        }
+        adds += world.adds();
+
+        // Whatever happened, no request is lost.
+        world.set("qbittorrent").await;
+        world.programs(|programs| {
+            programs.down.clear();
+            programs.silent.clear();
+            programs.releases = vec![Known { indexer: programs.sites[0].0, ..known("Good", '0') }];
+        });
+        let sites = world.programs(|programs| programs.sites.clone());
+        for (site, _) in sites {
+            world.forbid_private(site).await;
+        }
+        world.change("update request set looked_at = 0").await;
+        world.next_job().await;
+        world.until_quiet().await;
+        let waiting = "select count(*) from request where state = 'searching'";
+        assert_eq!(world.one::<i64>(waiting).await, 0, "{order} {}", world.first().await);
+        world.stop().await;
+    }
+    assert!(adds > 20 && refusals > 20, "nothing happens: {adds} {refusals}");
+}
+
+/// Two sites that do not say the info hash have two releases. Only the file of the
+/// first one tells that it is the torrent of the second one.
+#[tokio::test]
+async fn a_private_torrent_stays_private_under_another_key() {
+    let world = World::asleep(
+        &ALL_PROGRAMS,
+        vec![Known { indexer: 2, ..as_file("Good 1") }, Known { indexer: 4, ..as_file("Good 2") }],
+    )
+    .await;
+    world.programs(|programs| {
+        programs.sites = vec![(2, "Quiet Pier"), (4, "Deep Dock")];
+        programs.down.push("qbittorrent add");
+    });
+    world.allow_private(4).await;
+    world.wake_up();
+    world.ask(SALT).await;
+    world.live(DAY).await;
+    assert_eq!(world.one::<i64>("select count(*) from refused_release").await, 1);
+    assert_eq!(world.programs(|programs| programs.count("prowlarr file 4")), 1);
+    assert_eq!(world.programs(|programs| programs.count("torbox add")), 0);
+}
+
+/// Number 1 may give its private torrents to TorBox. Another request reads the same one
+/// in a file of number 2 while qBittorrent takes a minute to say no.
+#[tokio::test]
+async fn what_a_file_says_counts_before_the_turn_of_its_request() {
+    let release = |indexer| vec![Known { indexer, ..as_file("Good one") }];
+    let world = World::with(&ALL_PROGRAMS, release(1)).await;
+    let rule = json!({ "programs": ["qbittorrent", "torbox"], "private_to_torbox": true });
+    world.admin(Method::PUT, "/requests/trackers/1", rule).await;
+    world.programs(|programs| {
+        programs.down.push("full");
+        programs.held = "torrents/add";
+    });
+    world.ask(SALT).await;
+    world.until_programs(|programs| programs.is_waiting).await;
+    world.programs(|programs| programs.releases = release(2));
+    let other = world.ask(TIDES).await;
+    let known = "select info_hash is not null from found_release where request_id =";
+    world.until(&format!("coalesce(({known} {other}), false)")).await;
+    world.programs(|programs| {
+        programs.down.clear();
+        programs.held = "";
+    });
+    world.live(MINUTE).await;
+    assert_eq!(world.programs(|programs| programs.count("torbox add")), 0);
+}
+
+/// The release is on number 3 now, and number 1 has it too. Prowlarr is asked about
+/// both.
+#[tokio::test]
+async fn a_public_site_that_had_the_torrent_may_be_private_now() {
+    for (case, at_once, after_a_search) in [
+        ("public", 1, 1),
+        ("private", 0, 0),
+        ("another and private", 0, 0),
+        ("public again", 0, 0),
+        ("another", 1, 1),
+        // Nobody will ever know more: the next search forgets it.
+        ("gone", 0, 1),
+    ] {
+        let sites = [(1, "Harbour"), (3, "Lighthouse")];
+        let world = World::without_a_program(on_sites(&[1, 3]), &sites).await;
+        world.programs(|programs| {
+            programs.is_private_now = case.ends_with("private");
+            if case.starts_with("another") {
+                programs.sites[0].1 = "Other Pier";
+            }
+            if case == "gone" {
+                programs.sites.remove(0);
+            }
+            // It says nothing about what it has.
+            if case != "public again" {
+                programs.silent = vec![1];
+            }
+        });
+        if case == "public again" {
+            world.change("update torrent_site set private = 1 where indexer_id = 1").await;
+        }
+        world.set("torbox").await;
+        for expected in [at_once, after_a_search] {
+            world.next_job().await;
+            world.live(1).await;
+            assert_eq!(world.adds(), expected, "{case}");
+        }
+    }
+}
+
+/// The name, the number, the link and the pause are those of one site.
+#[tokio::test]
+async fn the_site_that_is_asked_is_the_one_that_is_named() {
+    let file = |indexer| vec![Known { indexer, ..as_file("Good one") }];
+    let sites = [(1, "Harbour"), (2, "Quiet Pier")];
+    let world = World::without_a_program(Vec::new(), &sites).await;
+    world.programs(|programs| {
+        programs.says_hashes = true;
+        programs.fetch_limit = Some((429, ""));
+        programs.releases = file(2);
+    });
+    world.change("update request set looked_at = 0").await;
+    world.next_job().await;
+    world.until_reason("service").await;
+    world.change("update found_release set limits = 9").await;
+    world.programs(|programs| programs.releases = file(1));
+    world.set("qbittorrent").await;
+    world.change("update request set looked_at = 0").await;
+    world.next_job().await;
+    world.until_reason("tracker").await;
+    assert_eq!(world.first().await["detail"], json!({ "tracker": "Harbour", "problem": "busy" }));
+    assert_eq!(world.one::<i64>("select indexer_id from tracker_pause").await, 1);
+    assert_eq!(world.one::<i64>("select limits from found_release").await, 1);
+    let done = world.programs(|programs| programs.done.clone());
+    assert_eq!(done, ["prowlarr file 1"]);
+}
+
+// ------------------------------------------------------ Limits of a site
+
+/// Ten books, each with a release of its own that only the first site has.
+async fn ten_books() -> World {
+    const TITLES: [&str; 10] = [
+        "Good book 000",
+        "Good book 001",
+        "Good book 002",
+        "Good book 003",
+        "Good book 004",
+        "Good book 005",
+        "Good book 006",
+        "Good book 007",
+        "Good book 008",
+        "Good book 009",
+    ];
+    World::start(TITLES.map(as_file).to_vec()).await
+}
+
+async fn ask_for_ten(world: &World) {
+    for number in 0..10 {
+        world.ask(&format!("B0BOOK000{number}")).await;
+    }
+}
+
+/// It is the account of the owner that is limited, and not one book.
+#[tokio::test]
+async fn a_site_that_says_too_many_is_left_alone() {
+    for (status, problem) in [(429, "busy"), (403, "refused")] {
+        let world = ten_books().await;
+        world.programs(|programs| {
+            programs.fetch_limit = Some((status, ""));
+            programs.held = "/1/download";
+        });
+        ask_for_ten(&world).await;
+        // Two of them ask at the same second, and hear of one limit.
+        world.until_programs(|programs| programs.count("prowlarr file") == 2).await;
+        world.programs(|programs| programs.held = "");
+        world.live(1).await;
+        assert_eq!(world.fetches(), 2);
+        for (hours, count) in [(1, 1), (4, 1), (12, 1), (24, 1), (24, 1), (7, 0)] {
+            let before = world.fetches();
+            world.live(hours * HOUR - MINUTE).await;
+            assert_eq!(world.fetches(), before, "{hours}");
+            world.live(MINUTE).await;
+            assert_eq!(world.fetches(), before + count, "{hours}");
+        }
+        assert_eq!(world.one::<i64>("select count(*) from refused_release").await, 0);
+        let to_do = world.to_do().await;
+        assert_eq!(to_do.len(), 10);
+        for one in to_do {
+            assert_eq!((&one["state"], &one["reason"]), (&json!("searching"), &json!("tracker")));
+            let detail = json!({ "tracker": "Harbour", "problem": problem });
+            assert_eq!(one["detail"], detail);
+        }
+
+        // The site is patient again: every book has its torrent, and the next limit
+        // starts from the beginning.
+        world.programs(|programs| {
+            programs.fetch_limit = None;
+            programs.down.push("full");
+        });
+        let before = world.fetches();
+        world.live(DAY).await;
+        assert_eq!(world.fetches(), before + 10);
+        assert_eq!(world.one::<i64>("select count(*) from tracker_pause").await, 0);
+        world.no_secret_came_out().await;
+    }
+}
+
+/// It may only refuse this one. The others ask first when the pause is over.
+#[tokio::test]
+async fn a_book_that_is_always_refused_does_not_stand_before_the_others() {
+    let world = ten_books().await;
+    world.programs(|programs| {
+        programs.fetch_limit = Some((403, ""));
+        programs.limited_title = "0";
+    });
+    world.ask("B0BOOK0000").await;
+    world.until_reason("tracker").await;
+    let other = world.ask("B0BOOK0001").await;
+    world.live(HOUR - MINUTE).await;
+    assert_eq!((world.fetches(), world.adds()), (1, 0));
+    // It may come during the turn of the other one, which is 10 minutes.
+    world.live(15 * MINUTE).await;
+    assert_eq!((world.fetches(), world.adds()), (3, 1));
+    let state: String = world.one(&format!("select state from request where id = {other}")).await;
+    assert_eq!(state, "downloading");
+    // Then it is a first limit again.
+    assert_eq!(world.one::<i64>("select refusals from tracker_pause").await, 1);
+}
+
+#[tokio::test]
+async fn a_site_says_how_long_to_wait() {
+    let day = 24 * 60;
+    for (later, minutes) in
+        [("7200", 120), ("5", 1), ("8640000", day), ("0", 60), ("", 60), ("soon", 60)]
+    {
+        let world = World::start(vec![as_file("Good one")]).await;
+        world.programs(|programs| programs.fetch_limit = Some((429, later)));
+        world.ask(SALT).await;
+        world.until_reason("tracker").await;
+        let pause = format!("select (until - {NOW} + 59999) / 60000 from tracker_pause");
+        assert_eq!(world.one::<i64>(&pause).await, minutes, "{later}");
+        // It says "in a moment" each time: it is not believed for ever.
+        world.live(3 * DAY).await;
+        assert!(world.fetches() <= 8, "{later} {}", world.fetches());
+    }
+}
+
+/// The dates of the database are all that a new server knows.
+#[tokio::test]
+async fn the_limit_of_a_site_outlives_the_server() {
+    let world = World::asleep(&["prowlarr", "qbittorrent"], vec![as_file("Good one")]).await;
+    let pause = format!("insert into tracker_pause values (1, 'busy', 2, {NOW} + {HOUR})");
+    world.change(&pause).await;
+    world.ask(SALT).await;
+    world.wake_up();
+    world.until_reason("tracker").await;
+    assert_eq!(world.fetches(), 0);
+    // A date from a clock that was ahead holds nothing back.
+    world.change("update tracker_pause set until = until + 315360000000").await;
+    world.next_job().await;
+    world.until_state("downloading").await;
+    assert_eq!(world.fetches(), 1);
+}
+
+#[tokio::test]
+async fn another_site_may_give_the_book_meanwhile() {
+    let other = Known { indexer: 2, ..known("Good two", 'b') };
+    let world = World::start(vec![as_file("Good one"), other.clone()]).await;
+    world.programs(|programs| programs.fetch_limit = Some((429, "")));
+    world.ask(SALT).await;
+    world.until_downloading('b').await;
+    assert_eq!((world.fetches(), world.adds()), (1, 1));
+    assert_eq!(world.one::<i64>("select count(*) from refused_release").await, 0);
+
+    // It only comes later, and the search has its usual dates: the end of a pause
+    // is no reason to ask every site again.
+    let world = World::start(vec![as_file("Good one")]).await;
+    world.programs(|programs| programs.fetch_limit = Some((429, "600")));
+    world.ask(SALT).await;
+    world.until_reason("tracker").await;
+    world.live(30 * MINUTE).await;
+    assert_eq!((world.fetches(), world.programs(|programs| programs.searches)), (2, 2));
+    world.programs(|programs| programs.releases.push(other));
+    world.live(30 * MINUTE).await;
+    world.until_downloading('b').await;
+    assert_eq!((world.fetches(), world.adds()), (2, 1));
+}
+
+/// A site counts the searches of an account too.
+#[tokio::test]
+async fn a_site_that_says_too_many_is_not_searched() {
+    for status in [429, 403] {
+        let world = ten_books().await;
+        world.programs(|programs| programs.search_limit = Some((status, "")));
+        ask_for_ten(&world).await;
+        world.live(HOUR - MINUTE).await;
+        let first = world.programs(|programs| programs.queries.len());
+        assert!((1..=2).contains(&first), "{first}");
+        assert_eq!(world.first().await["reason"], "tracker");
+        assert_eq!(world.first().await["detail"]["tracker"], "Harbour");
+        world.live(2 * DAY).await;
+        let searches = world.programs(|programs| programs.queries.len());
+        assert!(searches <= 10, "{searches}");
+        assert_eq!(world.fetches(), 0);
+        world.programs(|programs| {
+            programs.search_limit = None;
+            programs.down.push("full");
+        });
+        world.live(DAY).await;
+        assert_eq!(world.fetches(), 10);
+        world.no_secret_came_out().await;
+    }
+}
+
+/// While a site is left alone nobody knows whether it still has what it had.
+#[tokio::test]
+async fn what_a_limited_site_had_is_not_forgotten() {
+    // An administrator took one that nobody takes by itself.
+    let world = World::start(vec![as_file("Maybe one")]).await;
+    let id = world.ask(SALT).await;
+    world.until_reason("doubtful").await;
+    world.programs(|programs| programs.fetch_limit = Some((429, "86400")));
+    let key: String = world.one("select release_key from found_release").await;
+    world.post(&format!("/requests/{id}/releases"), json!({ "key": key })).await;
+    world.until_reason("tracker").await;
+    world.live(12 * HOUR).await;
+    assert_eq!(world.programs(|programs| programs.queries.len()), 2);
+    world.programs(|programs| programs.fetch_limit = None);
+    world.live(13 * HOUR).await;
+    world.until_state("downloading").await;
+    assert_eq!(world.fetches(), 2);
+
+    // The same torrent is on a public site now: it is still a private one.
+    let private = Known { indexer: 2, ..known("Good one", 'a') };
+    let world = World::with(&["prowlarr", "torbox"], vec![private.clone()]).await;
+    world.ask(SALT).await;
+    world.until_reason("service").await;
+    let pause = format!("insert into tracker_pause values (2, 'busy', 1, {NOW} + {DAY})");
+    world.change(&pause).await;
+    world.programs(|programs| programs.releases.push(Known { indexer: 1, ..private }));
+    world.live(12 * HOUR).await;
+    assert_eq!(world.adds(), 0);
+}
+
+/// Whatever the time that a download may stand still.
+#[tokio::test]
+async fn a_site_that_is_limited_for_three_days_is_for_an_administrator() {
+    let world = World::start(vec![as_file("Good one")]).await;
+    world.admin(Method::PUT, "/requests/settings", json!({ "stalled_hours": 720 })).await;
+    world.programs(|programs| programs.fetch_limit = Some((429, "")));
+    world.ask(SALT).await;
+    world.live(3 * DAY - MINUTE).await;
+    assert!(world.to_do().await.is_empty());
+    world.live(MINUTE).await;
+    let one = &world.to_do().await[0];
+    assert_eq!((&one["reason"], &one["detail"]["tracker"]), (&json!("tracker"), &json!("Harbour")));
 }
 
 // --------------------------------------------------------------- Search
@@ -2512,7 +3661,7 @@ async fn a_restore_never_removes_what_was_leaving_in_the_backup() {
         );
 
         // The same with the server stopped.
-        let data = world.restore_by_command(&name);
+        let data = world.restore_by_command(&name, false);
         let restored = Db::connect(&data.path().join("chapiton.db")).unwrap();
         let sql = "select stays and doubt_at is null from download where state = 'leaving'";
         assert!(restored.query_row(sql, [], |row| row.get::<_, bool>(0)).unwrap());
@@ -2566,7 +3715,7 @@ async fn a_restore_gives_no_permission_to_send_a_private_torrent_to_torbox() {
         world.change("delete from download; delete from request; delete from job").await;
         let asked = world.programs(|programs| programs.count("torbox add"));
         if by_command {
-            world.server = Server::on(world.restore_by_command(&name), "chapiton.db");
+            world.server = Server::on(world.restore_by_command(&name, false), "chapiton.db");
             only_ask(&world.server, &world.address);
             world.wake_up();
             world.sign_in().await;
@@ -3348,9 +4497,11 @@ async fn a_database_of_the_first_public_version_keeps_its_requests() {
     assert_eq!(read(&new), before);
     let version: u32 = new.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
     assert_eq!(version, db::VERSION);
-    // What the version after it added says nothing about them yet.
+    // What the versions after it added says nothing about them yet.
     let sql = "select count(*) from download where stuck_at is null";
     assert_eq!(new.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(), 2);
+    let sql = "select count(*) from tracker_pause";
+    assert_eq!(new.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(), 0);
 }
 
 #[tokio::test]
@@ -3360,7 +4511,7 @@ async fn every_list_reads_an_index() {
         (MINE, 4, "request_person_by_date"),
         (ALL, 3, "request_by_date"),
         (BY_STATE, 4, "request_by_state"),
-        (TO_DO, 5, "request_to_do"),
+        (TO_DO, 6, "request_to_do"),
         (KEPT, 2, "INTEGER PRIMARY KEY"),
         (IN_LIBRARY, 3, "item_by_match"),
         (IN_REQUESTS, 3, "request_by_match"),
