@@ -631,6 +631,9 @@ impl World {
 
     /// The jobs that wait for a date run now.
     async fn next_job(&self) {
+        // The one that runs may still add its next run.
+        let runs = "exists (select 1 from job where state = 'running' and kind <> '";
+        self.until(&format!("not {runs}{}')", WATCH.name)).await;
         self.change("update job set run_at = 0 where state = 'queued'").await;
     }
 
@@ -1242,6 +1245,27 @@ async fn what_crashes_three_times_waits_for_a_person() {
 }
 
 #[tokio::test]
+async fn a_look_that_fails_each_time_does_not_come_back_at_once() {
+    let world = World::asleep(&["prowlarr", "qbittorrent"], vec![]).await;
+    world
+        .change(
+            "insert into download (id, program, remote_id, release_key, title, state, seen_at,
+                 moved_at, created_at)
+             values (1, 'qbittorrent', 'x', 'x', 'Good one', 'active', 0, 0, 0)",
+        )
+        .await;
+    let plan = async || {
+        world.server.app.db.write(|t| requests::plan(t)).await.unwrap();
+        let sql = "select run_at - created_at from job where state = 'queued'";
+        world.one::<i64>(sql).await
+    };
+    assert_eq!(plan().await, 0);
+    let failed = "update job set state = 'failed', finished_at = created_at";
+    world.change(failed).await;
+    assert_eq!(plan().await, HOUR);
+}
+
+#[tokio::test]
 async fn a_folder_that_chapiton_does_not_see_is_named() {
     let world = World::start(vec![known("Good one", 'a')]).await;
     world.ask(SALT).await;
@@ -1387,7 +1411,8 @@ async fn a_book_that_was_lost_is_asked_for_again() {
     // qBittorrent has it still.
     assert_eq!(world.programs(|programs| programs.torrents.len()), 1);
     assert_eq!(world.one::<i64>("select count(*) from kept_files").await, 0);
-    assert_eq!(world.one::<i64>("select count(*) from request_person").await, 2);
+    // Whoever had it before did not ask again: it would count for them.
+    assert_eq!(world.one::<i64>("select count(*) from request_person").await, 1);
 }
 
 #[tokio::test]
@@ -1437,32 +1462,92 @@ async fn two_people_at_the_same_second_make_one_download() {
 
 #[tokio::test]
 async fn a_request_that_is_taken_back_ends_with_the_last_person() {
-    let world = World::start(vec![known("Good one", 'a')]).await;
+    let world = World::start(vec![]).await;
     let id = world.ask(SALT).await;
     let path = format!("/requests/{id}");
-    world.until_state("downloading").await;
+    world.until_reason("nothing").await;
     let (status, _) = world.admin(Method::DELETE, &path, Value::Null).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "it is not theirs");
     world.admin(Method::POST, "/requests", json!({ "asin": SALT })).await;
     let (status, _) = world.listener(Method::DELETE, &path, Value::Null).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(world.first().await["state"], "downloading", "the other one still waits");
-    world.admin(Method::DELETE, &path, Value::Null).await;
-    world.until("not exists (select 1 from download) and not exists (select 1 from request)").await;
-    let removed = format!("qbittorrent delete {} true", hash('a'));
-    assert_eq!(world.programs(|programs| programs.count(&removed)), 1);
-
-    // Once something is downloaded, it is for the library.
-    let id = world.ask(SALT).await;
-    world.until_state("downloading").await;
-    world.programs(|programs| programs.row(&hash('a'))["progress"] = json!(0.1));
-    world.until("exists (select 1 from download where progress > 0)").await;
-    let (status, _) = world.listener(Method::DELETE, &format!("/requests/{id}"), Value::Null).await;
+    assert_eq!(world.first().await["state"], "searching", "the other one still waits");
+    let (status, _) = world.admin(Method::DELETE, &path, Value::Null).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let (_, mine) = world.listener(Method::GET, "/requests", Value::Null).await;
-    assert_eq!(mine["items"], json!([]));
+    assert_eq!(world.one::<i64>("select count(*) from request").await, 0);
+}
+
+#[tokio::test]
+async fn a_book_that_is_on_its_way_cannot_be_taken_back() {
+    let world = World::start(vec![known("Good one", 'a')]).await;
+    world.admin(Method::PUT, "/requests/settings", json!({ "max_waiting": 1 })).await;
+    let full = world.server.dir.path().join("full");
+    fs::write(&full, "").unwrap();
+    let id = world.ask(SALT).await;
+    let path = format!("/requests/{id}");
+    // Another person asks for the same book. It counts for both.
+    world.admin(Method::POST, "/requests", json!({ "asin": SALT })).await;
+    let cannot = async |step: &str| {
+        for token in [&world.server.listener, &world.server.admin] {
+            let (status, body) = world.call(token, Method::DELETE, &path, Value::Null).await;
+            assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("on_its_way")));
+            let other = json!({ "asin": "B0BOOK0001" });
+            let (status, body) = world.call(token, Method::POST, "/requests", other).await;
+            assert_eq!((status, &body["reason"]), (StatusCode::CONFLICT, &json!("too_many")));
+            let (_, mine) = world.call(token, Method::GET, "/requests", Value::Null).await;
+            assert_eq!(mine["items"][0]["state"], step);
+        }
+    };
+    world.until_state("downloading").await;
+    cannot("downloading").await;
     world.programs(|programs| programs.finish('a'));
+    world.until_reason("disk_full").await;
+    cannot("shelving").await;
+    world.change("update request set failures = 28").await;
+    world.next_job().await;
+    world.until_state("stopped").await;
+    cannot("stopped").await;
+
+    // An administrator ends it, or it comes to its end. It counts no more.
+    let (status, _) = world.admin(Method::POST, &format!("{path}/refuse"), json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = world.listener(Method::DELETE, &path, Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = world.admin(Method::POST, &format!("{path}/accept"), Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    fs::remove_file(full).unwrap();
     world.until_state("done").await;
+    let (status, _) = world.admin(Method::DELETE, &path, Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(world.one::<i64>("select count(*) from request").await, 1, "the book remains");
+}
+
+#[tokio::test]
+async fn nobody_goes_around_the_limit() {
+    let world = World::start(vec![]).await;
+    world.admin(Method::PUT, "/requests/settings", json!({ "max_waiting": 2 })).await;
+    let ask = async |asin: &str| {
+        world.listener(Method::POST, "/requests", json!({ "asin": asin })).await.0
+    };
+    // From several devices at the same second.
+    let (a, b, c, d) =
+        tokio::join!(ask("B0BOOK0001"), ask("B0BOOK0002"), ask("B0BOOK0003"), ask("B0BOOK0004"));
+    let created = [a, b, c, d].iter().filter(|status| **status == StatusCode::CREATED).count();
+    assert_eq!(created, 2);
+    assert_eq!(world.one::<i64>("select count(*) from request").await, 2);
+
+    // With the request of somebody else.
+    world.admin(Method::POST, "/requests", json!({ "asin": "B0BOOK0005" })).await;
+    assert_eq!(ask("B0BOOK0005").await, StatusCode::CONFLICT);
+
+    // After a refusal, that an administrator takes back.
+    let first = world.one::<i64>("select min(request_id) from request_person").await;
+    world.post(&format!("/requests/{first}/refuse"), json!({})).await;
+    assert_eq!(ask("B0BOOK0005").await, StatusCode::OK);
+    world.post(&format!("/requests/{first}/accept"), Value::Null).await;
+    let asin: String = world.one(&format!("select asin from request where id = {first}")).await;
+    assert_eq!(ask(&asin).await, StatusCode::OK, "it is theirs already");
+    assert_eq!(ask("B0BOOK0006").await, StatusCode::CONFLICT);
 }
 
 #[tokio::test]
@@ -1506,7 +1591,7 @@ async fn what_two_requests_need_stays_for_the_second_one() {
     let first = world.ask("B0BOOK0001").await;
     let second = world.ask("B0BOOK0002").await;
     world.until("(select count(*) = 2 from download where state = 'active')").await;
-    world.listener(Method::DELETE, &format!("/requests/{first}"), Value::Null).await;
+    world.post(&format!("/requests/{first}/refuse"), json!({})).await;
     world.until("(select count(*) = 1 from download)").await;
     assert_eq!(world.programs(|programs| programs.count("qbittorrent delete")), 0);
     world.programs(|programs| programs.finish('a'));

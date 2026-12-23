@@ -175,7 +175,8 @@ fn check_limit(t: &Transaction, user: i64) -> Result<()> {
         )?
         .query_row([user], |row| row.get(0))?;
     if waiting > settings::read(t)?.max_waiting {
-        return Err(Error::Conflict("too many of your requests wait already"));
+        let text = "too many of your requests wait already";
+        return Err(Error::Blocked { reason: "too_many", text });
     }
     Ok(())
 }
@@ -224,9 +225,8 @@ fn add(
             ],
             |row| row.get(0),
         )?;
-    // It is a new wish of this person, even if they had the book before.
-    let sql = "delete from request_person where user_id = ?1 and request_id = ?2";
-    t.prepare_cached(sql)?.execute([user, id])?;
+    // Whoever had the book before did not ask again, and it would count for them.
+    t.prepare_cached("delete from request_person where request_id = ?1")?.execute([id])?;
     flow::let_go(t, id, false)?;
     if state == State::Searching {
         flow::go(t, id, state)?;
@@ -311,9 +311,9 @@ fn find_asked(connection: &Connection, user: i64, asins: &[String]) -> Result<Ve
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The request itself ends when nobody asks any more, unless something of it is
-/// downloaded already: a private tracker counts what is taken and not given
-/// back, and others may like the book.
+/// The request itself ends when nobody asks any more. Not once a download has
+/// begun: it fills the disk, so it counts for this person until its end.
+/// Otherwise someone could ask for one book after the other.
 pub async fn take_back(
     AppState(app): AppState<App>,
     user: User,
@@ -325,15 +325,22 @@ pub async fn take_back(
             if t.execute(sql, [user.id, id])? == 0 {
                 return Err(Error::NotFound);
             }
-            let has_begun = t.prepare_cached(
-                "select 1 from request where id = ?1 and (state in ('done', 'refused', 'shelving')
-                     or exists (select 1 from download where request_id = ?1 and progress > 0))",
-            )?
-            .exists([id])?;
-            if !has_begun && !flow::has_people(t, id)? {
-                flow::remove(t, id)?;
+            let (is_over, is_on_its_way) = t.query_row(
+                "select state in ('done', 'refused'), exists (select 1 from download
+                     where request_id = ?1 and state in ('active', 'done'))
+                 from request where id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            match (is_over, is_on_its_way) {
+                (true, _) => Ok(()),
+                (false, true) => {
+                    let text = "this book is already on its way";
+                    Err(Error::Blocked { reason: "on_its_way", text })
+                }
+                (false, false) if flow::has_people(t, id)? => Ok(()),
+                (false, false) => flow::remove(t, id),
             }
-            Ok(())
         })
         .await?;
     app.jobs.wake();

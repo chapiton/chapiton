@@ -106,7 +106,14 @@ pub fn plan(t: &Transaction) -> Result<()> {
         )?
         .query_row([WATCH.name], |row| row.get(0))?;
     if !is_followed {
-        jobs::enqueue(t, &WATCH, "", &Value::Null, Duration::from_secs(60))?;
+        // One that failed again and again may take the server down each time.
+        let has_failed = t
+            .prepare_cached(
+                "select 1 from job where state = 'failed' and finished_at > ?2 and kind = ?1",
+            )?
+            .exists(params![WATCH.name, now_ms() - HOUR])?;
+        let delay = Duration::from_secs(if has_failed { 60 * 60 } else { 0 });
+        jobs::enqueue(t, &WATCH, "", &Value::Null, delay)?;
     }
     for (state, kind) in [(State::Searching, &SEARCH), (State::Shelving, &SHELVE)] {
         let mut statement = t.prepare_cached(
