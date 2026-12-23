@@ -9,6 +9,7 @@ import {
 	invite,
 	password,
 	prove,
+	sayProof,
 	setUp,
 	test
 } from './chapiton.ts';
@@ -101,6 +102,7 @@ test('a passkey is offered once after a password', async ({ page, chapiton, visi
 test('the offer makes a passkey', async ({ page, chapiton, visitor }) => {
 	await setUp(page, chapiton);
 	const device = await addAuthenticator(visitor);
+	await sayProof(visitor, 10);
 	await visitor.goto('/sign-in');
 	await visitor.getByLabel('Votre nom').fill('Zoé');
 	await visitor.getByLabel('Mot de passe', { exact: true }).fill(password);
@@ -113,6 +115,7 @@ test('the offer makes a passkey', async ({ page, chapiton, visitor }) => {
 test('long after the sign-in, the proof comes before the passkey', async ({ page, chapiton }) => {
 	const device = await addAuthenticator(page);
 	await setUp(page, chapiton);
+	await sayProof(page, 0);
 	await page.goto('/passkey');
 	await expect(page.getByText(/seulement à cette adresse.+localhost:\d+\./)).toBeVisible();
 	const create = page.getByRole('button', { name: 'Créer une clé d’accès' });
@@ -129,11 +132,97 @@ test('long after the sign-in, the proof comes before the passkey', async ({ page
 	expect(await device.names()).toEqual(['Zoé']);
 	expect(await call(page, 'GET', '/me/passkeys')).toHaveLength(1);
 
-	// Not twice in a row, even after the page was loaded again.
+	// Not twice in a row, but again when it may end before the passkey is made.
 	await page.goto('/account');
-	await page.getByRole('button', { name: 'Ajouter une clé d’accès' }).click();
+	const add = page.getByRole('button', { name: 'Ajouter une clé d’accès' });
+	await add.click();
 	await expect(page.getByText('Cet appareil a déjà une clé d’accès pour vous')).toBeVisible();
 	await expect(proofOf(page)).toBeHidden();
+	await sayProof(page, 4);
+	await add.click();
+	await expect(proofOf(page)).toBeVisible();
+});
+
+test('a server that does not say whether it needs a proof', async ({ page, chapiton }) => {
+	const device = await addAuthenticator(page);
+	await setUp(page, chapiton);
+	await page.goto('/account');
+	const add = page.getByRole('button', { name: 'Ajouter une clé d’accès' });
+	const answers = [{ status: 405 }, { status: 404, json: { error: 'not found' } }];
+	for (const answer of answers) {
+		await page.route('**/api/v1/me/proof', (route) =>
+			route.request().method() === 'GET' ? route.fulfill(answer) : route.fallback()
+		);
+		await add.click();
+		await expect(proofOf(page)).toBeVisible();
+		expect(await device.names()).toEqual([]);
+		await proofOf(page).getByRole('button', { name: 'Annuler' }).click();
+	}
+	await add.click();
+	await prove(page);
+	await expect(page.getByRole('button', { name: /^Retirer/ })).toBeVisible();
+
+	// A silence is not an answer.
+	await page.route('**/api/v1/me/proof', (route) => route.abort());
+	await add.click();
+	await expect(page.getByText('Chapiton ne répond pas')).toBeVisible();
+	await expect(proofOf(page)).toBeHidden();
+});
+
+test('a server that has enough passkeys, or this one already', async ({
+	page,
+	chapiton,
+	visitor
+}) => {
+	const device = await addAuthenticator(page);
+	await setUp(page, chapiton);
+	await sayProof(page, 10);
+	await page.goto('/account');
+	const add = page.getByRole('button', { name: 'Ajouter une clé d’accès' });
+	const known = page.getByText('Cette clé d’accès ouvre déjà un compte');
+	await expect(add).toBeVisible();
+	await page.route(
+		'**/api/v1/me/passkeys',
+		(route) => route.fulfill({ status: 409, json: { error: 'full', reason: 'too_many' } }),
+		{ times: 1 }
+	);
+	await add.click();
+	await expect(page.getByText('Vous avez déjà 20 clés d’accès')).toBeVisible();
+	await expect(page.getByText('vous pouvez l’y supprimer')).toBeVisible();
+	await expect.poll(device.names).toEqual([]);
+
+	// The server gets it twice, and says so itself. It opens the account: it stays.
+	await page.route(
+		'**/api/v1/me/passkeys',
+		async (route) => {
+			await page.evaluate(
+				(body) =>
+					fetch('/api/v1/me/passkeys', {
+						method: 'POST',
+						headers: { 'content-type': 'application/json' },
+						body
+					}).then((answer) => answer.text()),
+				route.request().postData()
+			);
+			await route.continue();
+		},
+		{ times: 1 }
+	);
+	await add.click();
+	await expect(known).toBeVisible();
+	await expect(page.getByText('vous pouvez l’y supprimer')).toBeHidden();
+	expect(await device.names()).toEqual(['Zoé']);
+
+	// This is not a name that is taken.
+	const hers = await addAuthenticator(visitor);
+	await visitor.goto(`/invitation#${await invite(page, { name: 'Jeanne' })}`);
+	await visitor.route('**/api/v1/invitation', (route) =>
+		route.fulfill({ status: 409, json: { error: 'already here', reason: 'known' } })
+	);
+	await visitor.getByRole('button', { name: 'Créer une clé d’accès' }).click();
+	await expect(visitor.getByText('Cette clé d’accès ouvre déjà un compte')).toBeVisible();
+	await expect(visitor.getByText('Quelqu’un porte déjà ce nom')).toBeHidden();
+	expect(await hers.names()).toEqual(['Jeanne']);
 });
 
 test('each name opens its own account', async ({ page, chapiton }) => {
@@ -151,7 +240,7 @@ test('each name opens its own account', async ({ page, chapiton }) => {
 		await expect(page).toHaveURL('/');
 		// Nor does the device offer the passkey of the other one for a proof.
 		await page.goto('/account');
-		await page.evaluate(() => localStorage.removeItem('chapiton.proved'));
+		await sayProof(page, 0);
 		await page.getByRole('button', { name: 'Ajouter une clé d’accès' }).click();
 		await proofOf(page).getByRole('button', { name: 'Utiliser ma clé d’accès' }).click();
 		await expect(page.getByText('Cet appareil a déjà une clé d’accès pour vous')).toBeVisible();
@@ -184,6 +273,7 @@ test('a passkey that was removed leads to the password', async ({ page, chapiton
 test('a proof that the server asks for all the same', async ({ page, chapiton }) => {
 	const device = await addAuthenticator(page);
 	await setUp(page, chapiton);
+	await sayProof(page, 0);
 	await page.goto('/account');
 	await refuseOnce(page, '/me/passkeys');
 	const add = page.getByRole('button', { name: 'Ajouter une clé d’accès' });
@@ -270,6 +360,7 @@ test('no proof is asked on the page that comes next', async ({ page, chapiton, v
 test('a proof without a passkey for this address', async ({ page, chapiton }) => {
 	await addAuthenticator(page);
 	await setUp(page, chapiton);
+	await sayProof(page, 0);
 	await page.goto('/account');
 	const ask = page.getByRole('button', { name: 'Ajouter une clé d’accès' });
 	const byPasskey = proofOf(page).getByRole('button', { name: 'Utiliser ma clé d’accès' });
@@ -386,6 +477,7 @@ test('a passkey that the server refuses does not stay', async ({ page, chapiton 
 	await expect(page.getByRole('heading', { name: 'Accueil' })).toBeVisible();
 
 	// The same in the page of the account.
+	await sayProof(page, 10);
 	await refuse(page, '/me/passkeys');
 	await call(page, 'POST', '/me/password', { new: password });
 	await page.goto('/account');
@@ -468,6 +560,15 @@ test('whoever has a single passkey prepares a second way in', async ({
 	await page.route('**/api/v1/me', (route) =>
 		route.fulfill({ json: { id: 1, name: 'Zoé', role: 'admin', has_password: false } })
 	);
+	await page.reload();
+	await expect(alone).toBeVisible();
+
+	// Another administrator could, unless their account is closed.
+	const { id } = await call<{ id: number }>(visitor, 'GET', '/me');
+	await call(page, 'PATCH', `/users/${id}`, { role: 'admin' });
+	await page.reload();
+	await expect(page.getByText('il faudra demander un nouveau lien')).toBeVisible();
+	await call(page, 'PATCH', `/users/${id}`, { disabled: true });
 	await page.reload();
 	await expect(alone).toBeVisible();
 });

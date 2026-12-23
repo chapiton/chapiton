@@ -89,6 +89,18 @@ test('the link goes to another app, or is copied', async ({ page, chapiton }) =>
 	await page.getByRole('button', { name: 'Copier le lien' }).click();
 	await expect(page.getByText('Lien copié')).toBeVisible();
 	expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(link);
+
+	// Without https, and in a browser that copies nothing: the sentence comes again, so
+	// it is read again.
+	await page.evaluate(() => {
+		Object.defineProperty(navigator, 'clipboard', { value: undefined });
+		document.execCommand = () => false;
+	});
+	await page.getByRole('button', { name: 'Copier le lien' }).click();
+	const problem = page.getByRole('alert').getByText('Votre navigateur ne copie pas');
+	await problem.evaluate((sentence) => (sentence.dataset.old = 'yes'));
+	await page.getByRole('button', { name: 'Copier le lien' }).click();
+	await expect(problem).not.toHaveAttribute('data-old');
 });
 
 test('a link that was used', async ({ page, chapiton, visitor }) => {
@@ -204,4 +216,21 @@ test('a new way in for the account that is open here', async ({ page, chapiton, 
 	// Zoé leaves her account by opening it.
 	await page.goto(linkOf(code));
 	await expect(page.getByText('Cet appareil est connecté au compte de Zoé.')).toBeVisible();
+});
+
+test('too many invitations', async ({ page, chapiton, visitor }) => {
+	await setUp(page, chapiton);
+	await addJeanne(page, visitor);
+	for (let waiting = 0; waiting < 200; waiting++) await invite(page, { name: 'Marcel' });
+	const full = page.getByText('Il y a déjà 200 invitations en attente');
+	await page.goto('/settings/people');
+	await page.getByRole('button', { name: 'Inviter quelqu’un' }).click();
+	await page.getByLabel('Son nom').fill('Marcel');
+	await page.getByRole('button', { name: 'Créer le lien' }).click();
+	await expect(full).toBeVisible();
+
+	await page.goto('/settings/people');
+	await page.getByRole('link', { name: /Jeanne/ }).click();
+	await page.getByRole('button', { name: 'Créer un nouveau lien' }).click();
+	await expect(full).toBeVisible();
 });

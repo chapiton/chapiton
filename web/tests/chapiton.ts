@@ -166,10 +166,23 @@ export async function prove(page: Page) {
 	await proof.getByRole('button', { name: 'Continuer' }).click();
 }
 
-/** In the page of the account, long after the sign-in. */
+/** Says for the server how long it still takes the last proof. A new one is good for
+ * ten minutes. */
+export async function sayProof(page: Page, minutes: number) {
+	const inSeconds = (minutes: number) => Math.floor(Date.now() / 1000) + 60 * minutes;
+	let until = minutes ? inSeconds(minutes) : null;
+	await page.route('**/api/v1/me/proof', async (route) => {
+		if (route.request().method() === 'GET') return route.fulfill({ json: { until } });
+		await route.continue();
+		const response = await route.request().response();
+		if (response?.ok()) until = inSeconds(10);
+	});
+}
+
+/** In the page of the account, soon after the sign-in. */
 export async function addPasskey(page: Page) {
+	await sayProof(page, 10);
 	await page.getByRole('button', { name: 'Ajouter une clé d’accès' }).click();
-	await prove(page);
 	await expect(page.getByRole('button', { name: /^Retirer/ })).toBeVisible();
 }
 

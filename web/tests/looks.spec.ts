@@ -8,7 +8,7 @@ import {
 	expect,
 	invite,
 	password,
-	prove,
+	sayProof,
 	setUp,
 	test,
 	type Chapiton
@@ -194,8 +194,8 @@ const screens: Record<string, Screen> = {
 					? route.fallback()
 					: route.fulfill({ status: 400, json: { error: 'too late' } })
 			);
+			await sayProof(page, 10);
 			await press(page, 'Ajouter une clé d’accès');
-			await prove(page);
 			await expect(page.getByText('vous pouvez l’y supprimer')).toBeVisible();
 		}
 	},
