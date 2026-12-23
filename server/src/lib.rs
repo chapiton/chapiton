@@ -13,6 +13,7 @@ pub mod import;
 pub mod jobs;
 pub mod listen;
 pub mod metadata;
+pub mod requests;
 pub mod scan;
 pub mod services;
 pub mod settings;
