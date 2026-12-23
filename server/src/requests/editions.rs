@@ -92,7 +92,7 @@ fn same_book(there: &Wanted, book: &Wanted, title: &str) -> bool {
 
 fn same_author(one: &Metadata, other: &Metadata) -> bool {
     // The catalogue also names the translator, who may have a book of this title too.
-    let [one, other] = [one, other].map(|book| writers(book.authors.clone()));
+    let [one, other] = [one, other].map(|book| writers(&book.authors));
     one.iter().any(|name| other.iter().any(|other| same_name(name, other)))
 }
 

@@ -328,7 +328,7 @@ fn describe(book: &Book, mut metadata: Metadata, tags: Metadata, title: String) 
     {
         series.number = number;
     }
-    metadata.authors = names::writers(metadata.authors);
+    metadata.authors = names::writers(&metadata.authors);
     if metadata.title.is_empty() {
         // Its folder is named with spaces only.
         metadata.title = "?".to_owned();

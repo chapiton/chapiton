@@ -38,6 +38,27 @@ const ROLES: [&str; 25] = [
     "contributeur",
     "contributor",
 ];
+/// Before the name of somebody else, these are the work of that person: "préface de
+/// Zoé Petit", "translated by Zoé Petit".
+const WORKS: [&str; 17] = [
+    "traduction",
+    "traduit",
+    "translation",
+    "translated",
+    "illustration",
+    "illustre",
+    "illustrated",
+    "adaptation",
+    "adapte",
+    "adapted",
+    "edite",
+    "edited",
+    "preface",
+    "postface",
+    "foreword",
+    "afterword",
+    "introduction",
+];
 
 const DISCS: [&str; 4] = ["cd", "disc", "disk", "disque"];
 /// With numbers and no other word, these only count: "Track 3 of 12", "cd1_12".
@@ -63,13 +84,14 @@ pub fn year(date: &str) -> Option<i32> {
 /// The names in "A. Durand; B. Petit" or "A. Durand, B. Petit & C. Martin".
 pub fn people(list: &str) -> Vec<String> {
     let mut people = Vec::new();
+    let parts: Vec<_> = list.split([';', '\0']).flat_map(|part| part.split(" / ")).collect();
     // The comma is then inside a name: "Durand, Anne; Petit, Zoé Marie - traductrice".
-    let has_marks = list.contains([';', '\0']);
-    for part in list.split([';', '\0']).flat_map(|part| part.split(" / ")) {
+    let has_marks = parts.len() > 1;
+    for part in parts {
         // "Durand, Anne" is one person: a list has first names everywhere, or says
         // what somebody did, as in "Molière, Zoé Petit - traductrice".
         let names: Vec<_> = part.split(',').map(str::trim).collect();
-        let has_role = |name: &&str| without_role(name).is_some_and(|name| name.contains(' '));
+        let has_role = |name: &&str| role(name).is_some_and(|(name, _)| name.contains(' '));
         let is_list = !has_marks && names.iter().any(has_role);
         if is_list || names.iter().all(|name| name.contains(' ')) {
             people.extend(names.iter().flat_map(|names| names.split(" & ")).map(clip_name));
@@ -85,26 +107,34 @@ fn clip_name(name: &str) -> String {
     clip(name, MAX_NAME)
 }
 
-/// The name in "Zoé Petit - traductrice" or "Zoé Petit (translator)". `None` if
-/// nothing says what this person did.
-pub fn without_role(name: &str) -> Option<&str> {
-    let is_role = |text: &str| {
-        let key = text::key(text);
-        let word = key.split(' ').next().unwrap_or_default();
-        ROLES.contains(&word.trim_end_matches('s'))
+/// The name in "Zoé Petit - traductrice" or "Anne Durand (préface de Zoé Petit)", and
+/// whether this person wrote the book, as in the second one. `None` without a role.
+fn role(name: &str) -> Option<(&str, bool)> {
+    let has_written = |role: &str| {
+        let key = text::key(role);
+        let words: Vec<_> = key.split(' ').collect();
+        let first = words[0].trim_end_matches('s');
+        // "traduction de l'anglais" names nobody.
+        let names_another = words.windows(2).any(|pair| match pair[0] {
+            "par" | "by" => true,
+            "de" | "d" => pair[1] != "l",
+            _ => false,
+        });
+        let is_of_another = names_another && WORKS.contains(&first);
+        (is_of_another || ROLES.contains(&first)).then_some(is_of_another)
     };
     let mut parts = DASHES.iter().chain(&[" ("]).filter_map(|mark| name.rsplit_once(mark));
-    let (name, _) = parts.find(|(_, role)| is_role(role))?;
-    Some(name.trim()).filter(|name| !name.is_empty())
+    let (name, has_written) = parts.find_map(|(name, role)| Some((name, has_written(role)?)))?;
+    Some((name.trim(), has_written)).filter(|(name, _)| !name.is_empty())
 }
 
 /// Only those who wrote: catalogues put everybody who worked on a book in the list
-/// of its authors. If none of them wrote it, all stay, without their role.
-pub fn writers(mut authors: Vec<String>) -> Vec<String> {
-    if authors.iter().any(|name| without_role(name).is_none()) {
-        authors.retain(|name| without_role(name).is_none());
-    }
-    authors.iter().map(|name| without_role(name).unwrap_or(name).to_owned()).collect()
+/// of its authors. If none of them wrote it, all stay. The roles leave the names.
+pub fn writers(authors: &[String]) -> Vec<String> {
+    let people: Vec<_> = authors.iter().map(|name| role(name).unwrap_or((name, true))).collect();
+    let has_writer = people.iter().any(|(_, has_written)| *has_written);
+    let writers = people.iter().filter(|(_, has_written)| *has_written || !has_writer);
+    writers.map(|(name, _)| (*name).to_owned()).collect()
 }
 
 /// "Saga #2" is volume 2 of Saga.
@@ -318,6 +348,10 @@ mod tests {
                 "Durand, Anne; Petit, Zoé Marie - traductrice",
                 vec!["Durand, Anne", "Petit, Zoé Marie - traductrice"],
             ),
+            (
+                "Durand, Anne / Petit, Zoé Marie - traductrice",
+                vec!["Durand, Anne", "Petit, Zoé Marie - traductrice"],
+            ),
             (" ; ", vec![]),
         ] {
             assert_eq!(people(list), names, "{list}");
@@ -326,12 +360,17 @@ mod tests {
 
     #[test]
     fn only_those_who_wrote_are_authors() {
-        let writers = |list: &[&str]| writers(list.iter().map(|name| (*name).to_owned()).collect());
+        let writers = |list: &[&str]| -> Vec<String> {
+            let list: Vec<_> = list.iter().map(|name| (*name).to_owned()).collect();
+            super::writers(&list)
+        };
         for name in [
             "Zoé Petit - traductrice",
             "Zoé Petit — Translator",
             "Zoé Petit – éditeurs",
             "Zoé Petit - traducteur Durand",
+            "Zoé Petit - traductrice de Paul Roy",
+            "Zoé Petit - traduction de l'anglais",
             "Zoé Petit (illustratrice)",
             "Zoé Petit - préface",
         ] {
@@ -343,6 +382,18 @@ mod tests {
             assert_eq!(writers(&[name, "Anne Durand"]), [name, "Anne Durand"]);
         }
         assert!(writers(&[]).is_empty());
+        // The role is the one of somebody else.
+        for name in [
+            "Anne Durand - préface de Zoé Petit",
+            "Anne Durand - préface et notes d’Hélène Petit",
+            "Anne Durand (traduit par Zoé Petit)",
+            "Anne Durand — traduit de l'anglais par Zoé Petit",
+            "Anne Durand - Translated by Zoé Petit",
+        ] {
+            assert_eq!(writers(&["Paul Roy", name]), ["Paul Roy", "Anne Durand"], "{name}");
+            assert_eq!(writers(&[name, "Zoé Petit - traductrice"]), ["Anne Durand"], "{name}");
+        }
+        assert_eq!(writers(&["Anne Durand - traduit", "Paul"]), ["Anne Durand - traduit", "Paul"]);
     }
 
     #[test]

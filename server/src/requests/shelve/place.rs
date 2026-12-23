@@ -49,7 +49,7 @@ pub struct Place {
 impl Place {
     /// `Author/Series/02 - Title` or `Author/Title`, as `names::read` understands them.
     pub fn new(root: &Path, book: &Metadata) -> Result<Self> {
-        let authors = names::writers(book.authors.clone());
+        let authors = names::writers(&book.authors);
         let author = authors.iter().find_map(|name| folder_name(name));
         let series = book.series.first().filter(|_| author.is_some());
         let series = series.and_then(|series| Some((folder_name(&series.name)?, &series.number)));

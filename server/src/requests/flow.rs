@@ -803,7 +803,7 @@ fn queries(book: &Metadata) -> Vec<String> {
     };
     let short = book.title.split([':', '(', '[']).next().unwrap_or_default();
     let title = words(if short.trim().is_empty() { &book.title } else { short });
-    let authors = writers(book.authors.clone());
+    let authors = writers(&book.authors);
     let author = authors.first().map(|name| words(name)).unwrap_or_default();
     if author.is_empty() { vec![title] } else { vec![format!("{title} {author}"), title] }
 }

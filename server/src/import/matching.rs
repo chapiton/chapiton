@@ -386,9 +386,10 @@ fn with_title(connection: &Connection, book: &source::Book) -> Result<Vec<Candid
 }
 
 fn authors(names: &str) -> HashSet<String> {
-    let names = names.split([',', ';', '&']).filter(|name| !key(name).is_empty());
+    let names = names.split([',', ';', '&']).map(str::trim).filter(|name| !name.is_empty());
+    let names: Vec<_> = names.map(str::to_owned).collect();
     // The other server also names the translator, who may have a book of this title here.
-    writers(names.map(str::to_owned).collect()).iter().map(|name| key(name)).collect()
+    writers(&names).iter().map(|name| key(name)).collect()
 }
 
 /// Whether both servers put the book in the same series, with another number.
