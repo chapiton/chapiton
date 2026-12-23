@@ -32,7 +32,7 @@ mod settings;
 pub mod torbox;
 pub mod torrent;
 
-pub use download::{Download, File, PrivateToTorbox, Program, State};
+pub use download::{Download, File, PrivateToTorbox, Program, Removed, State};
 pub use prowlarr::Release;
 pub use settings::is_set;
 pub use torrent::{Link, Place, Torrent};

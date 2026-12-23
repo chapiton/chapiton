@@ -9,7 +9,7 @@ use reqwest::{
 use serde::{Deserialize, de::DeserializeOwned};
 
 use super::{
-    Answer, Download, File, Problem, Service, State, Torrent, call,
+    Answer, Download, File, Problem, Removed, Service, State, Torrent, call,
     settings::{Access, access, numbers},
     short,
     torrent::{Source, check_hash},
@@ -357,36 +357,53 @@ pub(super) async fn files(app: &App, id: &str) -> Result<Vec<File>> {
     Ok(files.map(file).collect())
 }
 
-pub(super) async fn remove(app: &App, id: &str, with_files: bool) -> Result<bool> {
+pub(super) async fn remove(app: &App, id: &str, with_files: bool) -> Result<Removed> {
     let hashes = hashes_of(id);
     let mut rows = ours(app).await?;
     rows.retain(|row| row.is_one_of(&hashes));
     let access = access(app, SERVICE).await?;
+    let mut removed = Removed::Nothing;
     for row in &rows {
-        let with_files = with_files && is_alone(app, row, &hashes).await?;
-        let form = [("hashes", row.hash.as_str()), ("deleteFiles", &with_files.to_string())];
+        let is_alone = with_files && is_alone(app, row, &hashes).await?;
+        let form = [("hashes", row.hash.as_str()), ("deleteFiles", &is_alone.to_string())];
         let fill = |request: RequestBuilder| Ok(request.form(&form));
         check(ask(app, &access, Method::POST, "torrents/delete", fill).await?)?;
+        if with_files && !is_alone {
+            tracing::warn!("the files of a removed torrent stay: something else may need them");
+            removed = Removed::FilesKept(row.save_path.clone());
+        } else if removed == Removed::Nothing {
+            removed = Removed::Done;
+        }
     }
-    Ok(!rows.is_empty())
+    Ok(removed)
 }
 
 /// Whether the files of a torrent of ours serve nobody else. Somebody may have
 /// moved it since, or gives the same files to another site. In doubt they do.
 async fn is_alone(app: &App, row: &Row, hashes: &[String]) -> Result<bool> {
+    if !is_own_folder(&row.save_path, hashes) {
+        return Ok(false);
+    }
+    // One list may miss a torrent that takes its second number while another one
+    // leaves: the end of each page is where it should be. Two lists that are the
+    // same prove that nothing moved.
+    let (Some(first), Some(second)) = (places(app).await?, places(app).await?) else {
+        return Ok(false);
+    };
     // Some systems do not tell "A" from "a", nor "/" from "\".
     let path = |folder: &str| {
         folder.to_lowercase().replace('\\', "/").trim_end_matches('/').to_owned() + "/"
     };
     let folder = path(&row.save_path);
     let is_inside =
-        |other: &Row| other.hash != row.hash && path(&other.save_path).starts_with(&folder);
-    let is_alone = is_own_folder(&row.save_path, hashes)
-        && list(app, None).await?.is_some_and(|all| !all.iter().any(is_inside));
-    if !is_alone {
-        tracing::warn!("the files of a removed torrent stay: something else may need them");
-    }
-    Ok(is_alone)
+        |(hash, place): &(String, String)| *hash != row.hash && path(place).starts_with(&folder);
+    Ok(first == second && !second.iter().any(is_inside))
+}
+
+/// The number of every torrent, and where its files are.
+async fn places(app: &App) -> Result<Option<Vec<(String, String)>>> {
+    let place = |row: Row| (row.hash, row.save_path);
+    Ok(list(app, None).await?.map(|all| all.into_iter().map(place).collect()))
 }
 
 #[cfg(test)]

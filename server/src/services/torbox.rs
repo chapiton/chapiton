@@ -48,7 +48,7 @@ use tokio::{
 };
 
 use super::{
-    Download, File, PrivateToTorbox, Problem, Service, State, Torrent,
+    Download, File, PrivateToTorbox, Problem, Removed, Service, State, Torrent,
     download::all_apart,
     lost,
     prowlarr::Release,
@@ -522,12 +522,12 @@ pub(super) async fn files(app: &App, id: &str) -> Result<Vec<File>> {
     files.collect::<Option<_>>().ok_or(problem(Problem::Failed))
 }
 
-pub(super) async fn remove(app: &App, id: &str) -> Result<bool> {
-    let Some(id) = number(id) else { return Ok(false) };
+pub(super) async fn remove(app: &App, id: &str) -> Result<Removed> {
+    let Some(id) = number(id) else { return Ok(Removed::Nothing) };
     let api = Api::of(app).await?;
     match api.torrent(id, false).await {
-        Ok(torrent) if is_ours(&torrent) => api.delete(id).await.map(|()| true),
-        Ok(_) | Err(Error::Outside(_, Problem::Gone)) => Ok(false),
+        Ok(torrent) if is_ours(&torrent) => api.delete(id).await.map(|()| Removed::Done),
+        Ok(_) | Err(Error::Outside(_, Problem::Gone)) => Ok(Removed::Nothing),
         Err(error) => Err(error),
     }
 }
