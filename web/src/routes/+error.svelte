@@ -1,13 +1,6 @@
 <script lang="ts">
-	import { page } from '$app/state';
-	import { text } from '#lib/messages.ts';
+	import Failure from '#lib/Failure.svelte';
+	import Arrival from './(open)/+layout.svelte';
 </script>
 
-<h1>{page.status === 404 ? text.notFound : text.failed}</h1>
-<p><a href="/">{text.back}</a></p>
-
-<style>
-	p {
-		margin-block-start: 1rem;
-	}
-</style>
+<Arrival><Failure /></Arrival>

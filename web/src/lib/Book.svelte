@@ -1,7 +1,7 @@
 <script lang="ts">
-	import type { Item } from '#lib/api.ts';
+	import type { Item } from '#lib/api/library.ts';
 	import Cover from '#lib/Cover.svelte';
-	import { duration } from '#lib/messages.ts';
+	import { duration } from '#lib/text/library.ts';
 
 	let { item }: { item: Item } = $props();
 </script>
