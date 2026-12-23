@@ -586,7 +586,7 @@ impl<'a> Scan<'a> {
                     None => store::at_other_name(c, folder, &book)?,
                 };
                 let Some(known) = known else { return Ok((book, None)) };
-                let is_unchanged = known.is(&fingerprint);
+                let is_unchanged = known.is(&fingerprint) && known.is_current();
                 let tracks = if is_unchanged { Vec::new() } else { store::tracks(c, &known)? };
                 Ok((book, Some((known, tracks))))
             })
@@ -594,7 +594,10 @@ impl<'a> Scan<'a> {
         if let Some((known, _)) = &known
             && known.is(&fingerprint)
         {
-            return self.unchanged(known, &book).await;
+            if known.is_current() {
+                return self.unchanged(known, &book).await;
+            }
+            self.repeat_problems(&book);
         }
 
         // The files say which book it is, more than their folder: two volumes
@@ -766,7 +769,10 @@ fn read_files(
     found: Found,
     stop: &Stop,
 ) -> Result<(Content, bool, Option<Cover>)> {
-    let again = found.known.is_some_and(|known| known.fingerprint.is_none());
+    let known = found.known.as_ref();
+    let again = known.is_some_and(|known| known.fingerprint.is_none());
+    // Only the rules are new, and the cover does not depend on them.
+    let has_same_files = known.is_some_and(|known| known.is(&book.fingerprint()));
     let duration_ms = found.tracks.iter().map(|track| track.duration_ms).sum();
     let mut content = book::read(root, book, found.tracks, again, stop)?;
     let is_another = match found.replaced {
@@ -778,8 +784,8 @@ fn read_files(
         Some(before) => content.is_another(&before, duration_ms),
         None => false,
     };
-    let is_kept = !content.tracks.is_empty();
-    let cover = if is_kept { store_cover(data_dir, &mut content, root) } else { None };
+    let has_new_cover = !content.tracks.is_empty() && !has_same_files;
+    let cover = if has_new_cover { store_cover(data_dir, &mut content, root) } else { None };
     Ok((content, is_another, cover))
 }
 

@@ -743,7 +743,7 @@ async fn books_are_recognised_by_their_best_proof() {
             there(
                 "title",
                 "l’ete, CINQ",
-                elsewhere("5", json!({ "authorName": "Paul Durand, Ada MOREL" })),
+                elsewhere("5", json!({ "authorName": "Paul Durand, Ada MOREL - traductrice" })),
             ),
             there("six", "Six", elsewhere("6", json!({ "asin": "B0CCCCCCCC" }))),
             there(

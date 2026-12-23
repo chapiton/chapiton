@@ -1,0 +1,304 @@
+//! The chapters of a book and their names. The files of a book often have its
+//! title in their tags, and only their own names say which chapter each one is.
+
+use super::{
+    book::Track,
+    names::{self, DASHES, MAX_NAME},
+};
+use crate::text::key;
+
+/// What the page writes before the number of a chapter without a name.
+const CHAPTERS: [&str; 2] = ["chapter", "chapitre"];
+/// Between the number of a file and the rest of its name.
+const MARKS: [char; 6] = ['-', '–', '—', '.', '_', ')'];
+/// How far a duration in a title may be from the one of the chapter.
+const TOLERANCE_MS: u64 = 2000;
+
+/// The first one starts with the book, none after its end. `known` are those of
+/// the file beside the book: the best ones, if it has any.
+pub fn of(tracks: &[Track], known: Vec<(i64, String)>, book: &str) -> Vec<(i64, String)> {
+    let end: i64 = tracks.iter().map(|track| track.duration_ms).sum();
+    let mut chapters: Vec<_> = known.into_iter().filter(|(start, _)| *start < end).collect();
+    if chapters.is_empty() {
+        let mut start = 0;
+        for (track, title) in tracks.iter().zip(titles(tracks, book)) {
+            let inside = track.chapters.as_deref().unwrap_or_default();
+            if inside.is_empty() && tracks.len() > 1 {
+                chapters.push((start, title));
+            }
+            let inside = inside.iter().filter(|(at, _)| *at < track.duration_ms);
+            chapters.extend(inside.map(|(at, title)| (start + at, title.clone())));
+            start += track.duration_ms;
+        }
+    }
+    chapters.sort_by_key(|(start, _)| *start);
+    if let Some(first) = chapters.first_mut() {
+        first.0 = 0;
+    }
+    chapters.dedup_by_key(|(start, _)| *start);
+    let ends: Vec<_> = chapters.iter().skip(1).map(|(start, _)| *start).chain([end]).collect();
+    for (index, ((start, title), end)) in chapters.iter_mut().zip(ends).enumerate() {
+        let shorter = without_duration(title, end - *start, index + 1);
+        *title = names::clip(shorter.as_deref().unwrap_or(title), MAX_NAME);
+        if names::is_only_a_number(title) {
+            // The page counts them in the language of the person.
+            title.clear();
+        }
+    }
+    chapters
+}
+
+/// Of the chapters that are a whole file: its tag, or its name if the tag says
+/// nothing that the title of the book does not say.
+fn titles(tracks: &[Track], book: &str) -> Vec<String> {
+    let tags = own(tracks.iter().map(|track| track.title.as_str()), book);
+    let files = own(tracks.iter().map(|track| stem(&track.path)), book);
+    let titles = tracks.iter().zip(tags).zip(files).map(|((track, tag), file)| {
+        let is_own = !tag.is_empty() && key(&track.title) != key(book);
+        if is_own { track.title.clone() } else { file }
+    });
+    titles.collect()
+}
+
+fn stem(path: &str) -> &str {
+    let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+    name.rsplit_once('.').map_or(name, |(stem, _)| stem)
+}
+
+/// What each of these names says alone, without the number of its place and what
+/// all of them repeat, such as the title of the book. Empty if it only counts.
+fn own<'a>(names: impl Iterator<Item = &'a str>, book: &str) -> Vec<String> {
+    // "02_la_lampe" has no other space.
+    let spaced =
+        |name: &str| if name.contains(' ') { name.to_owned() } else { name.replace('_', " ") };
+    let names: Vec<_> = names.map(spaced).collect();
+    let names = names.iter().map(|name| name.trim()).collect();
+    // The number is before the title or after it. It leaves only once: the chapter
+    // in "02 - 13 jours" is "13 jours".
+    let names = without_repeated(without_number(without_repeated(names, book)), book);
+    let own = |name: &str| if names::is_only_a_number(name) { "" } else { name }.to_owned();
+    names.into_iter().map(own).collect()
+}
+
+fn without_repeated<'a>(mut names: Vec<&'a str>, book: &str) -> Vec<&'a str> {
+    // "Le Phare: Les Marées 2" is often "Le Phare" in the names of its files.
+    let short = book.split([':', '(']).next().unwrap_or_default();
+    let titles = [key(book), key(short)];
+    while let Some(shorter) = shorten(&names, &titles) {
+        names = shorter;
+    }
+    names
+}
+
+/// Without the first thing that all of them repeat.
+fn shorten<'a>(names: &[&'a str], titles: &[String]) -> Option<Vec<&'a str>> {
+    let first = *names.first().filter(|name| !name.is_empty())?;
+    let whole = key(first);
+    all(names, |name| (key(name) == whole).then_some(""))
+        .or_else(|| {
+            let same = key(first_part(first)?.0);
+            all(names, |name| Some(first_part(name).filter(|(part, _)| key(part) == same)?.1))
+        })
+        .or_else(|| {
+            let same = key(last_part(first)?.1);
+            all(names, |name| Some(last_part(name).filter(|(_, part)| key(part) == same)?.0))
+        })
+        .or_else(|| titles.iter().find_map(|title| all(names, |name| after_title(name, title))))
+}
+
+/// What `rest` leaves of each name, if it finds something to take from all of them.
+fn all<'a>(names: &[&'a str], rest: impl Fn(&'a str) -> Option<&'a str>) -> Option<Vec<&'a str>> {
+    names.iter().map(|name| rest(name)).collect()
+}
+
+/// "Le Phare" and the rest in "Le Phare - 01 - La mer".
+fn first_part(name: &str) -> Option<(&str, &str)> {
+    let parts = DASHES.iter().filter_map(|dash| name.split_once(dash));
+    parts.min_by_key(|(part, _)| part.len())
+}
+
+fn last_part(name: &str) -> Option<(&str, &str)> {
+    let parts = DASHES.iter().filter_map(|dash| name.rsplit_once(dash));
+    parts.min_by_key(|(_, part)| part.len())
+}
+
+/// "03" in "Le Phare 03", but nothing in "Le Phare du nord": that is another title.
+fn after_title<'a>(name: &'a str, title: &str) -> Option<&'a str> {
+    let ends = name.char_indices().filter(|(_, c)| !c.is_alphanumeric()).map(|(at, _)| at);
+    let end = ends.chain([name.len()]).find(|end| key(&name[..*end]) == title)?;
+    let rest = name[end..].trim_start_matches([' ', ',', ':']);
+    let rest = rest.trim_start_matches(MARKS).trim_start();
+    (!title.is_empty() && !rest.starts_with(char::is_alphabetic)).then_some(rest)
+}
+
+/// Without the number that puts the files in order: "03 - La mer", "1-03 La mer".
+/// A space alone after it says nothing, as in "12 hommes", unless all of them have
+/// a number and the first one is 1.
+fn without_number(names: Vec<&str>) -> Vec<&str> {
+    let skip = |rest| str::trim_start_matches(rest, |c| c == ' ' || MARKS.contains(&c));
+    let of_disc = |name| {
+        let (_, rest) = number(name)?;
+        Some(skip(number(rest.strip_prefix(['-', '.'])?)?.1))
+    };
+    let simple = |name| Some(skip(number(name)?.1));
+    let marked = |name| {
+        let mut rest = number(name)?.1.trim_start().chars();
+        // "20.000 pas" is not number 20.
+        let is_mark = rest.next().is_none_or(|c| MARKS.contains(&c))
+            && !rest.next().is_some_and(|c| c.is_ascii_digit());
+        if is_mark { simple(name) } else { None }
+    };
+    let is_first = |name: &&str| number(name).is_some_and(|(number, _)| number <= 1);
+    let are_in_order = names.first().is_some_and(is_first);
+    all(&names, of_disc)
+        .or_else(|| all(&names, simple).filter(|_| are_in_order))
+        .unwrap_or_else(|| names.iter().map(|name| marked(name).unwrap_or(name)).collect())
+}
+
+/// The number at the start of a name, and the rest. A year is no number.
+fn number(name: &str) -> Option<(u32, &str)> {
+    let end = name.find(|c: char| !c.is_ascii_digit()).unwrap_or(name.len());
+    let (digits, rest) = name.split_at(end);
+    let number = digits.parse().ok()?;
+    let is_year = digits.len() == 4 && (1800..=2099).contains(&number);
+    (!is_year && !rest.starts_with(char::is_alphabetic)).then_some((number, rest))
+}
+
+/// "Chapter 001 - 00:06:44" is a number and the duration, written by a program. It
+/// becomes "Chapter 1", or nothing at that place of the book: the page writes the
+/// same. `None` for any other title, also one with another time: "Jour 3 - 08:15".
+fn without_duration(title: &str, duration_ms: i64, place: usize) -> Option<String> {
+    let title = title.trim_end_matches([' ', ')', ']']);
+    let (before, time) = title.rsplit_once(|c: char| !c.is_ascii_digit() && c != ':')?;
+    let mut seconds: i64 = 0;
+    for part in time.split(':') {
+        seconds = seconds.checked_mul(60)?.checked_add(part.parse().ok()?)?;
+    }
+    let before = before.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let (word, number) = before.split_at(before.find(|c: char| c.is_ascii_digit())?);
+    let (word, number) = (word.trim_end(), number.parse::<usize>().ok()?);
+    let is_duration = time.contains(':')
+        && seconds.checked_mul(1000)?.abs_diff(duration_ms) <= TOLERANCE_MS
+        && word.chars().all(char::is_alphabetic);
+    let is_on_the_page = number == place && CHAPTERS.contains(&key(word).as_str());
+    is_duration.then(|| if is_on_the_page { String::new() } else { format!("{word} {number}") })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINUTE: i64 = 60 * 1000;
+
+    /// The names of the chapters of a book whose files have these tags and names.
+    fn named(book: &str, files: &[(&str, &str)]) -> Vec<String> {
+        let track = |(title, path): &(&str, &str)| Track {
+            title: (*title).to_owned(),
+            path: format!("Zoé Durand/{path}.mp3"),
+            duration_ms: MINUTE,
+            chapters: Some(Vec::new()),
+            ..Track::default()
+        };
+        let tracks: Vec<_> = files.iter().map(track).collect();
+        of(&tracks, Vec::new(), book).into_iter().map(|(_, title)| title).collect()
+    }
+
+    /// The same for files whose tags only have the title of the book.
+    fn named_by_files<const N: usize>(files: [&str; N]) -> Vec<String> {
+        named("Le Phare", &files.map(|file| ("Le Phare", file)))
+    }
+
+    #[test]
+    fn a_file_names_its_chapter_without_its_number() {
+        for (files, chapters) in [
+            (["01 - Le départ", "02 - 13 jours"], ["Le départ", "13 jours"]),
+            (["CD1/001 – Chapitre 1", "CD2/001 – Chapitre 2"], ["Chapitre 1", "Chapitre 2"]),
+            (["1. Le départ", "2. M. Petit (1 sur 3)"], ["Le départ", "M. Petit (1 sur 3)"]),
+            (["01_le_départ", "02_la_mer"], ["le départ", "la mer"]),
+            (["01 Le départ", "02 La mer"], ["Le départ", "La mer"]),
+            (["1-01 Le départ", "2-01 La mer"], ["Le départ", "La mer"]),
+            // One of them has no number.
+            (["02 - La mer", "Bonus"], ["La mer", "Bonus"]),
+            // These are not the places of the files.
+            (["12 hommes", "13 femmes"], ["12 hommes", "13 femmes"]),
+            (["1er départ", "2e départ"], ["1er départ", "2e départ"]),
+            (["1914 - La guerre", "1918 - La paix"], ["1914 - La guerre", "1918 - La paix"]),
+            (["20.000 pas", "La mer"], ["20.000 pas", "La mer"]),
+        ] {
+            assert_eq!(named_by_files(files), chapters, "{files:?}");
+        }
+    }
+
+    #[test]
+    fn what_all_the_files_repeat_names_no_chapter() {
+        for (files, chapters) in [
+            (["Le Phare - 0001 - Un", "Le Phare - 0002 - Deux"], ["Un", "Deux"]),
+            (["01 LE PHARE - Un", "02 Le phare - Deux"], ["Un", "Deux"]),
+            (["Zoé Durand - Saga 2 - 01 - Un", "Zoe Durand - Saga 2 - 02 - Deux"], ["Un", "Deux"]),
+            (["1 - Un - Le Phare - Zoé", "2 - Deux - Le Phare - Zoé"], ["Un", "Deux"]),
+            (["Le Phare (Un)", "Le Phare (Deux)"], ["(Un)", "(Deux)"]),
+            // Only one of them has the title of the book, or it is a longer title.
+            (["01 - Le Phare", "02 - La Mer"], ["Le Phare", "La Mer"]),
+            (["Le Phare du nord", "Le Phare du sud"], ["Le Phare du nord", "Le Phare du sud"]),
+        ] {
+            assert_eq!(named_by_files(files), chapters, "{files:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_only_counts_stays_empty() {
+        for files in [
+            ["01", "02"],
+            ["track 07", "track 08"],
+            ["01 - Piste 1", "02 - Piste 2"],
+            ["cd1_12", "cd2_01"],
+            ["Le Phare 01", "Le Phare 02"],
+            ["01 - Le Phare", "02 - Le Phare"],
+            ["Le Phare--0001", "Le Phare--0002"],
+            ["01 - Saga - 1", "02 - Saga - 2"],
+            ["Le Phare (1 sur 2)", "Le Phare (2 sur 2)"],
+        ] {
+            assert_eq!(named_by_files(files), ["", ""], "{files:?}");
+        }
+        let book = "Le Phare: Les Marées 2";
+        assert_eq!(named(book, &[(book, "Le Phare 01"), (book, "Le Phare 02")]), ["", ""]);
+    }
+
+    #[test]
+    fn a_tag_comes_before_the_name_of_its_file() {
+        let files = [("3. Le port", "01 - a"), ("Le Phare", "02 - b"), ("Track 03", "03 - c")];
+        assert_eq!(named("Le Phare", &files), ["3. Le port", "b", "c"]);
+        // The title of the book and a number is no name either.
+        let files = [("Le Phare 1", "01 - a"), ("Le Phare 2", "02 - b")];
+        assert_eq!(named("Le Phare", &files), ["a", "b"]);
+        // Nobody knows the title of this one, but all the files have it.
+        assert_eq!(named("", &[("Le Phare", "01 - a"), ("Le Phare", "02 - b")]), ["a", "b"]);
+        assert_eq!(named("", &[("", "01 - a"), ("", "02 - b")]), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_number_and_the_duration_are_no_title() {
+        let chapters = |titles: &[&str]| -> Vec<String> {
+            let inside = titles.iter().zip(0..).map(|(title, at)| (at * MINUTE, (*title).into()));
+            let duration_ms = titles.len() as i64 * MINUTE;
+            let chapters = Some(inside.collect());
+            let track = Track { duration_ms, chapters, ..Track::default() };
+            of(&[track], Vec::new(), "Le Phare").into_iter().map(|(_, title)| title).collect()
+        };
+        // The page writes the number of the chapter itself.
+        let titles = ["Chapter 001 - 00:01:00", "Chapitre 2 (1:01)", "003 - 00:00:59"];
+        assert_eq!(chapters(&titles), ["", "", ""]);
+        // It would write another one.
+        let titles = ["Prologue", "Chapter 001 - 00:01:00", "Partie 03 - 00:01:00"];
+        assert_eq!(chapters(&titles), ["Prologue", "Chapter 1", "Partie 3"]);
+        // These times say something else.
+        let titles = [
+            "Jour 1 - 08:15",
+            "Le train de 1:00",
+            "Minuit, 00:01:00",
+            "Partie 4 - 60",
+            "Le train 5 - 1:00",
+        ];
+        assert_eq!(chapters(&titles), titles);
+    }
+}

@@ -16,6 +16,7 @@ use crate::{
     Error, Result,
     app::App,
     jobs::{self, Task},
+    scan::names::without_role,
     text::key,
 };
 
@@ -385,7 +386,9 @@ fn with_title(connection: &Connection, book: &source::Book) -> Result<Vec<Candid
 }
 
 fn authors(names: &str) -> HashSet<String> {
-    names.split([',', ';', '&']).map(key).filter(|name| !name.is_empty()).collect()
+    // The other server says what each one did, and the names here do not.
+    let name = |name| key(without_role(name).unwrap_or(name));
+    names.split([',', ';', '&']).map(name).filter(|name| !name.is_empty()).collect()
 }
 
 /// Whether both servers put the book in the same series, with another number.

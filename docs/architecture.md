@@ -155,6 +155,15 @@ library, and that a small home machine does not notice.
 - A request to read a book again stays until all its files were read, even if it comes while a scan reads them. Until
   then the book keeps its order and what is known of it.
 - A cover is named after its content. Its address never shows another picture, and a browser asks for it once.
+- **The name of a chapter** comes from a correction, then `metadata.json`, the chapters inside the files, the tag of
+  each file, and the name of the file. A tag that has nothing but the title of the book and a number says nothing. The
+  name of a file loses its number and what all the files repeat. What only counts stays empty: the page writes "Chapter
+  N" in the language of the person. All of it is in `scan/chapters.rs`.
+- **An author wrote the book.** "Name - translator" is left out of the authors, unless nobody else is there
+  (`names::writers`). The table of the people only knows authors and narrators, so the others are not kept yet.
+- **`RULES` in `scan/store.rs` is the version of what the scan makes of names and tags.** It is in the fingerprint of
+  each book, beside the hash of its files. Add one after a change of these rules: the scan at the next start reads every
+  book again, opens one file of each, and keeps the positions, the corrections and the covers.
 
 ## Background jobs
 

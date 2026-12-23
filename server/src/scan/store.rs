@@ -17,6 +17,10 @@ use crate::{Error, Result, app::now_ms, catalog::mime, metadata};
 const PAGE: i64 = 200;
 /// Of a file: disc, track, and whether its tags describe the book.
 const NUMBERS: usize = 5;
+/// Of what the scan makes of the names and the tags of the files. With another
+/// number, every book is read again once: only the file that describes it is opened.
+/// It is below 128, and 0 is before the first change.
+const RULES: u8 = 1;
 
 /// The books of a folder that are not missing yet, in the order of their paths.
 pub const PRESENT: &str = "select id, path from item
@@ -46,6 +50,12 @@ pub struct Known {
 impl Known {
     pub fn is(&self, fingerprint: &[u8; 32]) -> bool {
         self.fingerprint.as_deref().is_some_and(|known| known.starts_with(fingerprint))
+    }
+
+    /// Whether it was read with the rules of today.
+    pub fn is_current(&self) -> bool {
+        self.fingerprint.as_deref().and_then(|known| known.get(32)).map(|byte| byte >> 1)
+            == Some(RULES)
     }
 
     fn read(row: &Row) -> rusqlite::Result<Self> {
@@ -112,7 +122,8 @@ pub fn tracks(c: &Connection, item: &Known) -> Result<Vec<Track>> {
         .query_map([item.id], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let after = item.fingerprint.as_deref().unwrap_or_default().get(32..).unwrap_or_default();
-    let (&has_outer_chapters, numbers) = after.split_first().unwrap_or((&1, &[]));
+    let (&first, numbers) = after.split_first().unwrap_or((&1, &[]));
+    let has_outer_chapters = first & 1 == 1;
     let mut numbers = numbers.as_chunks::<NUMBERS>().0.iter();
     let mut tracks = Vec::new();
     let mut statement = c.prepare_cached(
@@ -145,7 +156,7 @@ pub fn tracks(c: &Connection, item: &Known) -> Result<Vec<Track>> {
             disc: number([a, b]),
             track: number([c, d]),
             describes: describes == 1,
-            chapters: (has_outer_chapters == 0).then_some(inside),
+            chapters: (!has_outer_chapters).then_some(inside),
         });
     }
     Ok(tracks)
@@ -155,7 +166,7 @@ pub fn tracks(c: &Connection, item: &Known) -> Result<Vec<Track>> {
 /// needs to know, so that adding a file does not open the others.
 fn with_numbers(fingerprint: &[u8; 32], content: &Content) -> Vec<u8> {
     let mut all = fingerprint.to_vec();
-    all.push(content.has_outer_chapters.into());
+    all.push(RULES << 1 | u8::from(content.has_outer_chapters));
     for track in &content.tracks {
         for number in [track.disc, track.track] {
             all.extend(number.unwrap_or(u16::MAX).to_le_bytes());
