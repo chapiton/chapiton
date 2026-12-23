@@ -396,7 +396,7 @@ async fn remove(State(app): State<App>, Address(name): Address<String>) -> Resul
 /// one here, or the next cleaning could delete what a person has just brought.
 async fn bring(
     State(app): State<App>,
-    _: Proven,
+    Proven(admin): Proven,
     Address(name): Address<String>,
     request: Request,
 ) -> Result<Response> {
@@ -411,9 +411,12 @@ async fn bring(
     let part = blocking(move || copy::Part::new(&place)).await?;
     receive(request.into_body(), part.path()).await?;
     let turn = Arc::clone(&app.backups.copy).lock_owned().await;
+    let place = folder.clone();
+    let (turn, whole) = blocking(move || Ok((turn, copy::rebuild(part.path(), &place)?))).await?;
+    // It took its time, and may have waited for other copies.
+    app.db.read(move |connection| accounts::still_admin(connection, admin.session)).await?;
     let backup = blocking(move || {
         let _turn = turn;
-        let whole = copy::rebuild(part.path(), &folder)?;
         // Another request may have brought the same one meanwhile.
         if target.exists() {
             return Err(TAKEN);

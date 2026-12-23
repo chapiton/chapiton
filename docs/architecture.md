@@ -67,7 +67,8 @@ library, and that a small home machine does not notice.
 - **The file of a backup is worth as much as the server.** It holds the hashes of the passwords and the keys of the
   services, and one that comes back brings its accounts. So a download, a file that is sent and a restore need the
   same proof, and so does an import. It is asked before the body is read (`Proven`).
-- A restore may wait behind another one, so it looks again at who asked once it is alone.
+- A restore and a file that was sent may wait behind other copies, so they look again at who asked before they change
+  anything.
 - **One device has one session.** Whoever comes in where somebody is signed in ends that session, in the same
   transaction. The new cookie takes the place of the old one, and nobody could end that session from there any more.
 - A key that could never sign in is refused when it is made. Later is too late: the person already relies on it. One

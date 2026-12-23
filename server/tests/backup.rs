@@ -253,6 +253,28 @@ async fn a_backup_only_moves_with_a_recent_proof() {
     assert_eq!(restore(&server, BROUGHT).await.0, StatusCode::OK);
 }
 
+/// It is read for a long time, and before that it may wait for other copies.
+#[tokio::test]
+async fn a_backup_is_only_kept_for_an_administrator() {
+    let server = library().await;
+    let name = back_up(&server).await;
+    let long = "with recursive n (i) as (select 1 union all select i + 1 from n where i < 200000)
+                insert into setting select 'long ' || i, i from n";
+    let file = forged(&server, &name, long);
+    let lose = async {
+        // The file that was sent, then the one that is made of it.
+        while files(&server).iter().filter(|name| name.ends_with(".part")).count() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // The proof only has to be recent when it starts.
+        change(&server, "update session set proved_at = 0").await;
+        change(&server, "update user set role = 'listener' where id = 1").await;
+    };
+    let (answer, ()) = tokio::join!(put(&server, BROUGHT, file.clone()), lose);
+    assert_eq!(answer, (StatusCode::FORBIDDEN, json!({ "error": "not allowed" })));
+    assert_eq!(files(&server), [name.as_str()]);
+}
+
 /// It may wait for a long time behind another one, which brought other accounts.
 #[tokio::test]
 async fn a_restore_that_waited_looks_again_at_who_asked() {
