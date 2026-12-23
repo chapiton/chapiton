@@ -15,6 +15,9 @@ pub fn refused(wish: &str, path: &Path, error: &io::Error) -> String {
             ". Mount the folder there: see \"volumes\" in the compose file".to_owned()
         }
         io::ErrorKind::PermissionDenied => rights(path),
+        io::ErrorKind::ReadOnlyFilesystem => {
+            ". Mount a folder there that is not read-only".to_owned()
+        }
         _ => String::new(),
     };
     format!("cannot {wish} {}: {error}{advice}", path.display())
