@@ -32,7 +32,7 @@ use crate::{
     app::{App, now_ms},
     backup,
     catalog::MAX_PAGE,
-    import, scan,
+    import, requests, scan,
 };
 
 mod runner;
@@ -40,7 +40,15 @@ mod runner;
 pub use runner::{Jobs, Rules, start, start_with};
 
 /// Every kind of work that the server knows.
-pub const KINDS: &[&Kind] = &[&backup::DAILY, &import::KIND, &scan::LIBRARY, &scan::BOOK];
+pub const KINDS: &[&Kind] = &[
+    &backup::DAILY,
+    &import::KIND,
+    &requests::SEARCH,
+    &requests::WATCH,
+    &requests::SHELVE,
+    &scan::LIBRARY,
+    &scan::BOOK,
+];
 
 /// Makes sure that the next run of all that happens again and again waits in the
 /// queue. Each line is one `enqueue`, with the time between two runs.
@@ -50,6 +58,7 @@ pub const KINDS: &[&Kind] = &[&backup::DAILY, &import::KIND, &scan::LIBRARY, &sc
 /// date that was written while the clock was ahead is corrected too.
 pub fn plan(t: &Transaction) -> Result<()> {
     backup::plan(t)?;
+    requests::plan(t)?;
     scan::plan(t)
 }
 

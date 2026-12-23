@@ -9,7 +9,7 @@ use reqwest::{
 use serde::{Deserialize, de::DeserializeOwned};
 
 use super::{
-    Answer, Download, File, Problem, Service, State, Torrent, call,
+    Answer, Download, File, Problem, Removed, Said, Service, State, Torrent, call,
     settings::{Access, access, numbers},
     short,
     torrent::{Source, check_hash},
@@ -174,6 +174,8 @@ struct Row {
     size: i64,
     eta: i64,
     save_path: String,
+    /// Its one file, or the folder that has the name of the torrent.
+    content_path: Option<String>,
 }
 
 impl Row {
@@ -232,12 +234,12 @@ async fn ours(app: &App) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
-pub(super) async fn states(app: &App, ids: &[String]) -> Result<Vec<Download>> {
+pub(super) async fn states(app: &App, ids: &[String]) -> Result<Vec<Said>> {
     let rows = ours(app).await?;
     let download = |id: &String| {
         let hashes = hashes_of(id);
         let row = rows.iter().find(|row| row.is_one_of(&hashes));
-        row.map_or_else(|| Download::gone(id), |row| describe(id, row))
+        Ok(row.map_or_else(|| Download::gone(id), |row| describe(id, row)))
     };
     Ok(ids.iter().map(download).collect())
 }
@@ -269,14 +271,18 @@ fn state(name: &str) -> State {
     }
 }
 
+pub(super) fn id_of(torrent: &Torrent) -> String {
+    torrent.hashes().join("-")
+}
+
 pub(super) async fn add(app: &App, torrent: &Torrent) -> Result<String> {
-    let id = torrent.hashes().join("-");
+    let id = id_of(torrent);
     let all = list(app, None).await?.ok_or(problem(Problem::Failed))?;
-    let mut same = all.iter().filter(|row| row.is_one_of(torrent.hashes())).peekable();
-    if same.peek().is_some() {
+    let same: Vec<_> = all.iter().filter(|row| row.is_one_of(torrent.hashes())).collect();
+    if !same.is_empty() {
         // With another category it belongs to somebody: adding it again would
         // change it.
-        let is_ours = same.all(|row| row.category == CATEGORY);
+        let is_ours = same.iter().all(|row| row.category == CATEGORY);
         return if is_ours { Ok(id) } else { Err(problem(Problem::Taken)) };
     }
     let access = access(app, SERVICE).await?;
@@ -357,36 +363,85 @@ pub(super) async fn files(app: &App, id: &str) -> Result<Vec<File>> {
     Ok(files.map(file).collect())
 }
 
-pub(super) async fn remove(app: &App, id: &str, with_files: bool) -> Result<bool> {
+pub(super) async fn remove(app: &App, id: &str, with_files: bool) -> Result<Removed> {
     let hashes = hashes_of(id);
     let mut rows = ours(app).await?;
     rows.retain(|row| row.is_one_of(&hashes));
     let access = access(app, SERVICE).await?;
+    let mut removed = Removed::Nothing;
     for row in &rows {
-        let with_files = with_files && is_alone(app, row, &hashes).await?;
-        let form = [("hashes", row.hash.as_str()), ("deleteFiles", &with_files.to_string())];
+        // Chapiton adds nothing elsewhere: it was there before, in our category by
+        // mistake, or somebody moved it. It is theirs now.
+        if !is_own_folder(&row.save_path, &hashes) {
+            tracing::warn!("a torrent outside of its own folder stays in qBittorrent");
+            removed = Removed::FilesKept(row.save_path.clone());
+            continue;
+        }
+        let is_alone = with_files && is_alone(app, row).await?;
+        let form = [("hashes", row.hash.as_str()), ("deleteFiles", &is_alone.to_string())];
         let fill = |request: RequestBuilder| Ok(request.form(&form));
         check(ask(app, &access, Method::POST, "torrents/delete", fill).await?)?;
+        if with_files && !is_alone {
+            tracing::warn!("the files of a removed torrent stay: something else may need them");
+            removed = Removed::FilesKept(row.save_path.clone());
+        } else if removed == Removed::Nothing {
+            removed = Removed::Done;
+        }
     }
-    Ok(!rows.is_empty())
+    Ok(removed)
 }
 
-/// Whether the files of a torrent of ours serve nobody else. Somebody may have
-/// moved it since, or gives the same files to another site. In doubt they do.
-async fn is_alone(app: &App, row: &Row, hashes: &[String]) -> Result<bool> {
-    // Some systems do not tell "A" from "a", nor "/" from "\".
-    let path = |folder: &str| {
-        folder.to_lowercase().replace('\\', "/").trim_end_matches('/').to_owned() + "/"
+/// Whether the files in the own folder of a torrent serve nobody else. Somebody
+/// may give the same files to another site. In doubt they do.
+async fn is_alone(app: &App, row: &Row) -> Result<bool> {
+    // One list may miss a torrent that takes its second number while another one
+    // leaves: the end of each page is where it should be. Two lists that are the
+    // same prove that nothing moved.
+    let (Some(first), Some(second)) = (places(app).await?, places(app).await?) else {
+        return Ok(false);
     };
     let folder = path(&row.save_path);
-    let is_inside =
-        |other: &Row| other.hash != row.hash && path(&other.save_path).starts_with(&folder);
-    let is_alone = is_own_folder(&row.save_path, hashes)
-        && list(app, None).await?.is_some_and(|all| !all.iter().any(is_inside));
-    if !is_alone {
-        tracing::warn!("the files of a removed torrent stay: something else may need them");
+    // A torrent that was made of our folder is one level above it, like all those
+    // of the usual folder: only its content tells it.
+    let is_near = |(hash, place, content): &(String, String, String)| {
+        let (place, content) = (path(place), path(content));
+        let holds_ours = content != place && content != "/" && folder.starts_with(&content);
+        *hash != row.hash
+            && (place.starts_with(&folder) || content.starts_with(&folder) || holds_ours)
+    };
+    if first != second || second.iter().any(is_near) {
+        return Ok(false);
     }
-    Ok(is_alone)
+    for (hash, place, content) in &second {
+        let is_above = path(content) == path(place) && folder.starts_with(&path(place));
+        if *hash != row.hash && is_above && may_hold(app, hash, place, &folder).await {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether a torrent has files in this folder. One without a folder of its own
+/// only says that they are somewhere below its place.
+async fn may_hold(app: &App, hash: &str, place: &str, folder: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Raw {
+        name: String,
+    }
+    let files: Result<Vec<Raw>> = read(app, "torrents/files", &[("hash", hash)]).await;
+    let is_inside = |file: &Raw| path(&(path(place) + &file.name)).starts_with(folder);
+    files.map_or(true, |files| files.iter().any(is_inside))
+}
+
+/// Some systems do not tell "A" from "a", nor "/" from "\".
+fn path(folder: &str) -> String {
+    folder.to_lowercase().replace('\\', "/").trim_end_matches('/').to_owned() + "/"
+}
+
+/// The number of every torrent, where it is, and where its content is.
+async fn places(app: &App) -> Result<Option<Vec<(String, String, String)>>> {
+    let place = |row: Row| (row.hash, row.save_path, row.content_path.unwrap_or_default());
+    Ok(list(app, None).await?.map(|all| all.into_iter().map(place).collect()))
 }
 
 #[cfg(test)]
