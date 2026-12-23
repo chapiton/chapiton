@@ -33,6 +33,8 @@ const MAX_PIXELS: usize = 40_000_000;
 const MAX_VALUES: usize = 3 * MAX_PIXELS;
 /// A colour profile has no more, and each one takes its place in a list.
 const MAX_PARTS: usize = 255;
+/// The decoder takes no more either.
+const MAX_COLORS: usize = 4;
 /// A file that no book names may be the one that a request is adding.
 const UNUSED: Duration = Duration::from_secs(60 * 60);
 
@@ -323,7 +325,7 @@ fn weigh_jpeg(file: &mut impl Read) -> io::Result<(usize, usize)> {
             0xe1 | 0xe2 | 0xed => (parts, profiles) = (parts + 1, profiles + part.len()),
             _ => {}
         }
-        if parts > MAX_PARTS {
+        if parts > MAX_PARTS || planes.len() > MAX_COLORS {
             return Err(io::ErrorKind::InvalidData.into());
         }
     }

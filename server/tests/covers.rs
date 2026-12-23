@@ -10,6 +10,7 @@ use std::{
         Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use chapiton::{
@@ -241,6 +242,20 @@ fn a_picture_in_thousands_of_parts_has_the_same_limit() {
         let (start, end) = large.split_at(large.len() - 2);
         assert_eq!(is_reduced(name, dir.path(), &[start, &parts, end].concat()), reduced, "{name}");
     }
+}
+
+/// The header has room for thousands of colours, and a scan for thousands of names.
+/// To look for each name among all the colours took 44 seconds.
+#[test]
+fn a_picture_in_thousands_of_colours_is_refused_at_once() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let frame = [&[8, 0, 8, 0, 8, 255][..], &[1, 0x11, 0].repeat(21_800)].concat();
+    let scan = [&[255][..], &[2, 0].repeat(32_700), &[0, 63, 0]].concat();
+    let parts = [part(0xc0, &frame), part(0xda, &scan).repeat(150)].concat();
+    let file = [&[0xff, 0xd8][..], &parts, &[0xff, 0xd9]].concat();
+    let start = Instant::now();
+    assert!(!is_reduced("many colours", TempDir::new().unwrap().path(), &file));
+    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
 }
 
 fn png(width: u32, other: usize) -> Vec<u8> {
