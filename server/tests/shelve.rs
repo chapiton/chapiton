@@ -140,9 +140,19 @@ impl Home {
     }
 
     async fn accept(&self, folder: &Path) -> StatusCode {
+        self.try_accept(folder).await.0
+    }
+
+    async fn try_accept(&self, folder: &Path) -> (StatusCode, Value) {
         let uri = format!("/api/v1/libraries/{}/accept", self.id);
         let body = Some(json!({ "folder": folder }));
-        self.server.call(&self.server.admin, Method::POST, &uri, body).await.0
+        self.server.call(&self.server.admin, Method::POST, &uri, body).await
+    }
+
+    /// As if Chapiton never wrote there.
+    async fn forget(&self) {
+        fs::remove_file(self.library.join(IDENTITY)).unwrap();
+        self.write("delete from setting where key like 'folder.%'").await;
     }
 
     async fn has_cover(&self, item: i64) -> bool {
@@ -1041,7 +1051,7 @@ async fn what_may_pass_is_an_error_and_not_a_refusal() {
     assert!(matches!(home.try_shelve("c.wav", &wanted("Le Vent", 1)).await, Err(Error::Io(_))));
     fs::create_dir(&home.library).unwrap();
     let answer = home.try_shelve("c.wav", &wanted("Le Vent", 1)).await;
-    assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}");
+    assert!(matches!(answer, Err(Error::OtherFolder { .. })), "{answer:?}");
     assert_eq!(home.names(), [""; 0]);
     fs::remove_dir(&home.library).unwrap();
     fs::rename(&away, &home.library).unwrap();
@@ -1112,7 +1122,7 @@ async fn another_folder_in_the_place_of_the_library_changes_nothing() {
         assert_eq!(home.state().await, (vec![reason.to_owned()], 0));
         assert_eq!(home.count("select count(*) from item").await, 2);
         let answer = home.try_shelve("c.wav", &book).await;
-        assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}");
+        assert!(matches!(answer, Err(Error::OtherFolder { .. })), "{answer:?}");
         assert_eq!(states(&home.library), before);
 
         fs::remove_dir_all(&home.library).unwrap();
@@ -1135,8 +1145,7 @@ async fn another_folder_in_the_place_of_the_library_changes_nothing() {
 #[tokio::test]
 async fn a_number_without_books_is_not_learned() {
     let home = two_books().await;
-    fs::remove_file(home.library.join(IDENTITY)).unwrap();
-    home.write("delete from setting where key like 'folder.%'").await;
+    home.forget().await;
     home.scan().await;
     assert_eq!(home.state().await, (vec![], 0));
     let away = home.library.with_extension("away");
@@ -1145,11 +1154,72 @@ async fn a_number_without_books_is_not_learned() {
     home.scan().await;
     assert_eq!(home.state().await, (vec![UNKNOWN.to_owned()], 0));
     let answer = home.try_shelve("c.wav", &wanted("La Pluie", 3)).await;
-    assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}");
+    assert!(matches!(answer, Err(Error::OtherFolder { .. })), "{answer:?}");
     fs::remove_dir_all(&home.library).unwrap();
     fs::rename(&away, &home.library).unwrap();
     home.scan().await;
     assert_eq!((home.state().await, home.count(NUMBERS).await), ((vec![], 0), 0));
+}
+
+/// It has books with the same names, and Chapiton knows no number for its own folder.
+#[tokio::test]
+async fn the_disk_of_another_server_is_not_learned() {
+    let home = two_books().await;
+    home.forget().await;
+    let book = home.names().remove(0);
+    let away = home.library.with_extension("away");
+    for files in [&["Autre/1.mp3"][..], &["Autre/1.mp3", &book]] {
+        fs::rename(&home.library, &away).unwrap();
+        files.iter().for_each(|file| add(&home.library.join(file), PLAIN));
+        add(&home.library.join(IDENTITY), "8\n");
+        settle(&home.library);
+        let before = states(&home.library);
+        home.scan().await;
+        assert_eq!(home.state().await, (vec![UNKNOWN.to_owned()], 0));
+        assert!(home.try_shelve("c.wav", &wanted("La Pluie", 3)).await.is_err());
+        assert_eq!((states(&home.library), home.count(NUMBERS).await), (before, 0));
+        fs::remove_dir_all(&home.library).unwrap();
+        fs::rename(&away, &home.library).unwrap();
+        home.scan().await;
+        assert_eq!((home.state().await, home.count(NUMBERS).await), ((vec![], 0), 0));
+    }
+
+    // Somebody arranged the folders since the last scan: the new book tells the number.
+    fs::rename(home.library.join("Zoé Durand"), home.library.join("Durand")).unwrap();
+    home.shelve("c.wav", &wanted("La Pluie", 3)).await;
+    assert_eq!(home.count(NUMBERS).await, 1);
+    home.scan().await;
+    assert_eq!(home.state().await, (vec![], 0));
+    assert_eq!(home.count("select count(*) from item").await, 3);
+}
+
+/// Only an administrator says that a file by which nothing is recognised may go.
+#[tokio::test]
+async fn a_hidden_file_without_a_number_stays_until_somebody_accepts() {
+    let home = two_books().await;
+    let file = home.library.join(IDENTITY);
+    for (source, title, content) in [("c.wav", "La Pluie", "12"), ("d.wav", "La Brume", "")] {
+        home.forget().await;
+        fs::write(&file, content).unwrap();
+        home.shelve(source, &wanted(title, 3)).await;
+        home.scan().await;
+        assert_eq!(fs::read_to_string(&file).unwrap(), content);
+        assert_eq!((home.state().await, home.count(NUMBERS).await), ((vec![], 0), 0));
+        assert_eq!(home.accept(&home.library).await, StatusCode::NO_CONTENT);
+        assert_ne!(fs::read_to_string(&file).unwrap(), content);
+        assert_eq!(home.count(NUMBERS).await, 1);
+    }
+}
+
+#[tokio::test]
+async fn the_error_names_the_library_and_its_folder() {
+    let home = two_books().await;
+    fs::remove_dir_all(&home.library).unwrap();
+    fs::create_dir(&home.library).unwrap();
+    let error = home.try_shelve("c.wav", &wanted("La Pluie", 3)).await.unwrap_err().to_string();
+    for word in ["Livres", home.library.to_str().unwrap(), "bring its disk back", "accept"] {
+        assert!(error.contains(word), "{error}");
+    }
 }
 
 #[tokio::test]
@@ -1267,7 +1337,11 @@ async fn a_library_that_cannot_be_written_has_no_number() {
     set(0o555);
     home.scan().await;
     assert_eq!(home.state().await, (vec![EMPTY.to_owned()], 0));
-    assert_eq!(home.accept(&home.library).await, StatusCode::CONFLICT);
+    let (status, answer) = home.try_accept(&home.library).await;
+    let words = answer["error"].as_str().unwrap();
+    assert_eq!(status, StatusCode::CONFLICT);
+    // The two ways out, and the second one is taken below.
+    assert!(words.contains("bring the disk back") && words.contains("let Chapiton write"));
     set(0o755);
     assert_eq!(home.accept(&home.library).await, StatusCode::NO_CONTENT);
     home.scan().await;

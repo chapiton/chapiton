@@ -31,6 +31,12 @@ pub enum Error {
     /// The same, with a word that the page turns into a sentence.
     #[error("{text}")]
     Blocked { reason: &'static str, text: &'static str },
+    /// Its disk is away, or is another one. An administrator reads this text.
+    #[error(
+        "the folder {folder} of the library \"{library}\" is not the one that was there: bring its \
+         disk back, or accept the folder as it is"
+    )]
+    OtherFolder { library: String, folder: String },
     #[error("unknown host name: declare it in CHAPITON_HOSTS")]
     UnknownHost,
     /// Another program refused, or did not answer. The client reads this text:
@@ -107,7 +113,9 @@ impl IntoResponse for Error {
             Self::Unauthorized | Self::WrongPassword => StatusCode::UNAUTHORIZED,
             Self::TooManyTries => StatusCode::TOO_MANY_REQUESTS,
             Self::Forbidden | Self::UnknownHost => StatusCode::FORBIDDEN,
-            Self::Conflict(_) | Self::Blocked { .. } => StatusCode::CONFLICT,
+            Self::Conflict(_) | Self::Blocked { .. } | Self::OtherFolder { .. } => {
+                StatusCode::CONFLICT
+            }
             Self::Service(_) | Self::Outside(..) => StatusCode::BAD_GATEWAY,
             Self::DiskFull => {
                 tracing::error!("the disk is full");

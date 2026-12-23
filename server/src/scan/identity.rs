@@ -9,21 +9,23 @@ use std::{
     path::Path,
 };
 
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, Transaction, params};
 
 use super::{Reason, walk};
 use crate::{Error, Result, settings};
 
 pub const NAME: &str = ".chapiton-library";
 const MAX_SIZE: u64 = 1024;
+/// Enough to find one, even if somebody moved many of them.
+const MAX_BOOKS: usize = 100;
 
 /// What the database knows about a folder.
 #[derive(Debug, Default)]
 pub struct Known {
     /// `None` if Chapiton never wrote there.
     pub number: Option<u64>,
-    /// Some are not missing.
-    pub has_books: bool,
+    /// The first file of some books that are not missing, and its size. Only read without a number.
+    pub books: Vec<(String, i64)>,
 }
 
 fn setting(folder: i64) -> String {
@@ -31,9 +33,17 @@ fn setting(folder: i64) -> String {
 }
 
 pub fn known(c: &Connection, folder: i64) -> Result<Known> {
-    let sql = "select exists (select 1 from item where folder_id = ?1 and missing_at is null)";
-    let has_books = c.prepare_cached(sql)?.query_row([folder], |row| row.get(0))?;
-    Ok(Known { number: settings::get(c, &setting(folder))?, has_books })
+    let number = settings::get(c, &setting(folder))?;
+    if number.is_some() {
+        return Ok(Known { number, books: Vec::new() });
+    }
+    let sql = "select coalesce(file.path, ''), coalesce(file.size, -1) from item
+         left join file on file.item_id = item.id and file.position = 0
+         where folder_id = ?1 and missing_at is null limit ?2";
+    let mut statement = c.prepare_cached(sql)?;
+    let books = statement
+        .query_map(params![folder, MAX_BOOKS as i64], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(Known { number, books: books.collect::<rusqlite::Result<_>>()? })
 }
 
 /// Only after the file is written: a number without a file is a disk that left.
@@ -50,12 +60,18 @@ pub fn remember(t: &Transaction, folder: i64, number: Option<u64>) -> Result<()>
 /// The number that is in this folder, or why it may not be the one that is known.
 pub fn look(root: &Path, known: &Known) -> io::Result<std::result::Result<Option<u64>, Reason>> {
     let number = read(root)?;
-    let is_right = match known.number {
-        Some(known) => number == Some(known),
-        // A number that is not known yet is learned: an old backup of the database came back, or
-        // the folder left its library and returned. Alone where books were, it may be under a disk
-        // that left.
-        None => !known.has_books || walk::has_files(root)?,
+    let is_there = |(path, size): &(String, i64)| {
+        let found = walk::size_and_date(&root.join(path));
+        found.is_ok_and(|found| found.is_some_and(|(found, _)| found == *size))
+    };
+    let is_right = match (known.number, number) {
+        (Some(known), number) => number == Some(known),
+        (None, _) if known.books.is_empty() => true,
+        // It is learned beside a book that is known: an old backup of the database came back, or
+        // the folder left its library and returned. Without one it may be the number of another
+        // server, or be under a disk that left.
+        (None, Some(_)) => known.books.iter().any(is_there),
+        (None, None) => walk::has_files(root)?,
     };
     Ok(match is_right {
         true => Ok(number),
@@ -70,11 +86,21 @@ pub fn accept(root: &Path) -> Result<Option<u64>> {
     if let Some(number) = read(root)? {
         return Ok(Some(number));
     }
-    match write(root) {
+    let path = root.join(NAME);
+    let written = match fs::remove_file(&path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
+        _ => write(root),
+    };
+    match written {
         Err(Error::Io(error)) if is_refused(&error) => match walk::has_files(root)? {
             true => Ok(None),
+            false if path.is_dir() => Err(Error::Conflict(
+                "a folder has the name .chapiton-library here, which Chapiton needs for a file: \
+                 remove it, then accept this folder again",
+            )),
             false => Err(Error::Conflict(
-                "this folder is empty and nothing can be written in it: its disk may be away",
+                "this folder is empty and Chapiton cannot write in it, so its disk may be away: \
+                 bring the disk back, or let Chapiton write in this folder and accept it again",
             )),
         },
         number => number.map(Some),
@@ -100,22 +126,20 @@ fn read(root: &Path) -> io::Result<Option<u64>> {
     }
 }
 
-/// In place of one that says nothing.
+/// Never in place of a file that is there.
 pub fn write(root: &Path) -> Result<u64> {
     let mut bytes = [0; 8];
     getrandom::fill(&mut bytes).map_err(|_| Error::Interrupted)?;
     let number = u64::from_le_bytes(bytes);
     let path = root.join(NAME);
-    match fs::remove_file(&path) {
-        Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
-        _ => {}
+    let mut file = File::create_new(&path)?;
+    let words = "Chapiton recognises this library by this file. Please leave it here.";
+    let written = writeln!(file, "{number}\n{words}").and_then(|()| file.sync_all());
+    if let Err(error) = written {
+        // The start of a number would stay until somebody accepts the folder.
+        let _ = fs::remove_file(path);
+        return Err(error.into());
     }
-    let mut file = File::create_new(path)?;
-    writeln!(
-        file,
-        "{number}\nChapiton recognises this library by this file. Please leave it here."
-    )?;
-    file.sync_all()?;
     // Some shares cannot, and the name is there all the same.
     let _ = File::open(root).and_then(|folder| folder.sync_all());
     Ok(number)
@@ -161,8 +185,10 @@ mod tests {
             folder("cut", "7", true),
             folder("not text", "seven\n", false),
         ];
-        let look =
-            |root: &Path, number, has_books| look(root, &Known { number, has_books }).unwrap();
+        let look = |root: &Path, number, has_books| {
+            let books = if has_books { vec![("1.mp3".to_owned(), 3)] } else { Vec::new() };
+            look(root, &Known { number, books }).unwrap()
+        };
         for has_books in [false, true] {
             // Nothing but the number counts, once there is one.
             for (root, expected) in [
@@ -177,20 +203,27 @@ mod tests {
             ] {
                 assert_eq!(look(root, Some(7), has_books), expected, "{}", root.display());
             }
-            for (root, number) in [(&plain, None), (&cut, None), (&other, Some(8))] {
-                assert_eq!(look(root, None, has_books), Ok(number), "{}", root.display());
+            for root in [&plain, &cut] {
+                assert_eq!(look(root, None, has_books), Ok(None), "{}", root.display());
             }
         }
-        // Alone, it does not say that the books left.
-        assert_eq!(look(&other_empty, None, false), Ok(Some(8)));
-        assert_eq!(look(&other_empty, None, true), Err(Reason::FolderUnknown));
+        // A number is learned beside a known book, or if there is none.
+        for root in [&other, &other_empty] {
+            assert_eq!(look(root, None, false), Ok(Some(8)));
+            assert_eq!(look(root, None, true), Err(Reason::FolderUnknown));
+        }
+        fs::write(other.join("1.mp3"), "four").unwrap();
+        assert_eq!(look(&other, None, true), Err(Reason::FolderUnknown));
+        fs::write(other.join("1.mp3"), "two").unwrap();
+        assert_eq!(look(&other, None, true), Ok(Some(8)));
         // Chapiton never wrote there: an empty folder is the only sign.
         assert_eq!(look(&empty, None, false), Ok(None));
         assert_eq!(look(&empty, None, true), Err(Reason::FolderEmpty));
         assert!(super::look(&home.path().join("nowhere"), &Known::default()).unwrap().is_ok());
-        for known in
-            [Known { number: Some(7), has_books: false }, Known { number: None, has_books: true }]
-        {
+        for known in [
+            Known { number: Some(7), books: Vec::new() },
+            Known { number: None, books: vec![("1.mp3".to_owned(), 3)] },
+        ] {
             super::look(&home.path().join("nowhere"), &known).unwrap_err();
         }
     }
@@ -201,6 +234,8 @@ mod tests {
         let first = write(home.path()).unwrap();
         assert_eq!(read(home.path()).unwrap(), Some(first));
         assert_eq!(accept(home.path()).unwrap(), Some(first));
+        assert!(write(home.path()).is_err());
+        assert_eq!(read(home.path()).unwrap(), Some(first));
         // What a power cut left is replaced.
         for left in [&b""[..], b"12", b"\0\0\0\0", b"\n", b"\xff\xfe7\n"] {
             fs::write(home.path().join(NAME), left).unwrap();
@@ -229,5 +264,12 @@ mod tests {
         fs::create_dir(&path).unwrap();
         assert_eq!(accept(home.path()).unwrap(), None);
         assert!(path.is_dir());
+        // The disk is there: only this folder has to go.
+        fs::remove_file(home.path().join("number")).unwrap();
+        let error = accept(home.path()).unwrap_err().to_string();
+        assert!(error.contains(NAME) && error.contains("remove"), "{error}");
+        assert!(!error.contains("away"), "{error}");
+        fs::remove_dir(&path).unwrap();
+        assert!(accept(home.path()).unwrap().is_some());
     }
 }
