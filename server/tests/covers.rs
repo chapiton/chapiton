@@ -162,21 +162,22 @@ fn no_picture_takes_more_than_its_limit() {
         ("baseline, profile", true, Crafted { profile: 9_000_000, ..BASELINE }),
         ("four colours", false, Crafted { colors: &[(1, 1); 4], ..BASELINE }),
         ("lossless", false, Crafted { kind: 0xc3, scans: &[(1, 0)], ..BASELINE }),
+        // Each scan goes over all the points.
         (
-            "100 scans",
+            "nine scans",
             true,
-            Crafted { size: (80, 80), scans: &[(0, 63); 100], colors: GREY, ..BASELINE },
+            Crafted { size: square(3648), colors: GREY, scans: &[(0, 63); 9], ..BASELINE },
         ),
         (
-            "101 scans",
+            "nine scans, too large",
             false,
-            Crafted { size: (80, 80), scans: &[(0, 63); 101], colors: GREY, ..BASELINE },
+            Crafted { size: square(3656), colors: GREY, scans: &[(0, 63); 9], ..BASELINE },
         ),
-        ("progressive", true, Crafted { size: square(2700), colors: REDUCED, ..PROGRESSIVE }),
-        ("too large", false, Crafted { size: square(2900), colors: REDUCED, ..PROGRESSIVE }),
-        ("all colours", true, Crafted { size: square(1900), ..PROGRESSIVE }),
-        ("all colours, too large", false, Crafted { size: square(2100), ..PROGRESSIVE }),
-        ("grey", true, Crafted { size: square(3400), colors: GREY, ..PROGRESSIVE }),
+        ("progressive", true, Crafted { size: square(2704), colors: REDUCED, ..PROGRESSIVE }),
+        ("too large", false, Crafted { size: square(2720), colors: REDUCED, ..PROGRESSIVE }),
+        ("all colours", true, Crafted { size: square(1976), ..PROGRESSIVE }),
+        ("all colours, too large", false, Crafted { size: square(1984), ..PROGRESSIVE }),
+        ("grey", true, Crafted { size: square(3504), colors: GREY, ..PROGRESSIVE }),
         // The decoder copies what is not finished.
         (
             "unfinished",
@@ -217,6 +218,28 @@ fn no_picture_takes_more_than_its_limit() {
         ("png, large part", false, 98_000, 9_000_000),
     ] {
         assert_eq!(is_reduced(name, dir.path(), &png(width, other)), reduced, "{name}");
+    }
+}
+
+/// Some parts of a file cost much more than their few bytes.
+#[test]
+fn a_picture_in_thousands_of_parts_has_the_same_limit() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let dir = TempDir::new().unwrap();
+    let many = |part: Vec<u8>, count: usize| part.repeat(count);
+    let profile = part(0xe2, b"ICC_PROFILE\0\x01\x01a");
+    let large = Crafted { size: (2000, 2000), colors: REDUCED, ..PROGRESSIVE }.file();
+    // Without points, the decoder makes some up.
+    let scan = part(0xda, &[1, 1, 0, 1, 63, 0x10]);
+    for (name, reduced, parts) in [
+        ("parts of a profile", true, many(profile.clone(), 255)),
+        ("too many parts of a profile", false, many(profile, 500_000)),
+        ("comments", true, many(part(0xfe, b""), 500_000)),
+        ("tables", true, many(part(0xdb, &[&[0][..], &[1; 64]].concat()), 100_000)),
+        ("scans without points", false, many(scan, 5_000)),
+    ] {
+        let (start, end) = large.split_at(large.len() - 2);
+        assert_eq!(is_reduced(name, dir.path(), &[start, &parts, end].concat()), reduced, "{name}");
     }
 }
 

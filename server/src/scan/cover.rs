@@ -27,10 +27,12 @@ const QUALITY: u8 = 82;
 /// What one picture may take, to read it or to decode it. Beyond it, the page gets
 /// the original, or the book has no cover if it is inside a sound file.
 pub const MAX_MEMORY: usize = 24 * 1024 * 1024;
-/// A file of a few kB may hold a picture of any size, or one that is drawn
-/// again and again.
+/// A file of a few kB may hold a picture of any size.
 const MAX_PIXELS: usize = 40_000_000;
-const MAX_SCANS: usize = 100;
+/// Or one that is drawn again and again. The largest one has these, in three colours.
+const MAX_VALUES: usize = 3 * MAX_PIXELS;
+/// A colour profile has no more, and each one takes its place in a list.
+const MAX_PARTS: usize = 255;
 /// A file that no book names may be the one that a request is adding.
 const UNUSED: Duration = Duration::from_secs(60 * 60);
 
@@ -244,7 +246,11 @@ impl Shrink {
 
 fn read_jpeg(file: File) -> Option<Pixels> {
     let mut file = BufReader::new(file);
-    let (scans, kept) = weigh_jpeg(&mut file).ok()?;
+    let (drawn, kept) = weigh_jpeg(&mut file).ok()?;
+    // The decoder already keeps what it meets before the size of the picture.
+    if drawn > MAX_VALUES || kept > MAX_MEMORY {
+        return None;
+    }
     file.rewind().ok()?;
     let mut decoder = jpeg_decoder::Decoder::new(file);
     decoder.read_info().ok()?;
@@ -254,8 +260,7 @@ fn read_jpeg(file: File) -> Option<Pixels> {
         PixelFormat::RGB24 => 3,
         _ => return None,
     };
-    let is_large = usize::from(info.width) * usize::from(info.height) > MAX_PIXELS;
-    if scans > MAX_SCANS || is_large || info.coding_process == CodingProcess::Lossless {
+    if info.coding_process == CodingProcess::Lossless {
         return None;
     }
     // It only decodes the detail that this size needs.
@@ -269,6 +274,8 @@ fn read_jpeg(file: File) -> Option<Pixels> {
     // that one never ends.
     let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().ok()?;
     let bytes = pool.install(|| decoder.decode()).ok()?;
+    // It still has all that it kept.
+    drop(decoder);
     let mut shrink = Shrink::new(width, height)?;
     for row in bytes.chunks_exact(width * depth) {
         shrink.add(row.chunks_exact(depth).map(|point| match point {
@@ -285,15 +292,15 @@ struct Plane {
     /// In bytes, two for each value.
     row: usize,
     whole: usize,
+    scans: usize,
     /// One bit for each of the 64 details that have come.
     details: u64,
 }
 
-/// How many times a JPEG picture goes over its points, and how many bytes the
-/// decoder keeps before it has a picture. The parts of the file are found in the
-/// same way as the decoder does.
+/// How many values the decoder draws, and how many bytes it keeps before it has a
+/// picture. The parts of the file are found in the same way as it does.
 fn weigh_jpeg(file: &mut impl Read) -> io::Result<(usize, usize)> {
-    let (mut scans, mut profiles) = (0, 0);
+    let (mut parts, mut profiles) = (0, 0);
     let (mut planes, mut is_progressive) = (Vec::new(), false);
     loop {
         let name = next_part(file)?;
@@ -311,13 +318,13 @@ fn weigh_jpeg(file: &mut impl Read) -> io::Result<(usize, usize)> {
             0xc0..=0xc2 if planes.is_empty() => {
                 (planes, is_progressive) = (read_planes(&part), name == 0xc2);
             }
-            0xda => {
-                scans += 1;
-                add_details(&mut planes, &part);
-            }
+            0xda => add_scan(&mut planes, &part),
             // Of the camera, of the colours, and of Photoshop.
-            0xe1 | 0xe2 | 0xed => profiles += part.len(),
+            0xe1 | 0xe2 | 0xed => (parts, profiles) = (parts + 1, profiles + part.len()),
             _ => {}
+        }
+        if parts > MAX_PARTS {
+            return Err(io::ErrorKind::InvalidData.into());
         }
     }
     // While a row is decoded, the next one is read.
@@ -328,7 +335,8 @@ fn weigh_jpeg(file: &mut impl Read) -> io::Result<(usize, usize)> {
         kept += planes.iter().map(|plane| plane.whole).sum::<usize>();
         kept += missing.map(|plane| plane.whole).max().unwrap_or_default();
     }
-    Ok((scans, kept))
+    // A scan without points counts too: the decoder makes some up.
+    Ok((planes.iter().map(|plane| plane.scans * plane.whole / 2).sum(), kept))
 }
 
 /// Whatever stands between two parts is skipped, like the points of the picture.
@@ -356,21 +364,20 @@ fn read_planes(frame: &[u8]) -> Vec<Plane> {
         // A row holds whole squares of eight points by eight for every colour.
         let row =
             2 * 64 * width.div_ceil(8 * usize::from(across)) * usize::from(h) * usize::from(v);
-        Plane { name, row, whole: row * height.div_ceil(8 * usize::from(down)), details: 0 }
+        let whole = row * height.div_ceil(8 * usize::from(down));
+        Plane { name, row, whole, scans: 0, details: 0 }
     };
     colors.map(plane).collect()
 }
 
 /// A scan brings some details of some colours, and may leave them inexact.
-fn add_details(planes: &mut [Plane], scan: &[u8]) {
+fn add_scan(planes: &mut [Plane], scan: &[u8]) {
     let Some((names, &[first, last, exact])) = scan.split_last_chunk() else { return };
-    if exact & 15 != 0 {
-        return;
-    }
     let details = (first..=last.min(63)).fold(0, |details, one| details | 1 << one);
     for [name, _] in names.get(1..).unwrap_or_default().as_chunks::<2>().0 {
         if let Some(plane) = planes.iter_mut().find(|plane| plane.name == *name) {
-            plane.details |= details;
+            plane.scans += 1;
+            plane.details |= if exact & 15 == 0 { details } else { 0 };
         }
     }
 }
