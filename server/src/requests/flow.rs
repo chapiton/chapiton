@@ -165,12 +165,14 @@ pub fn plan(t: &Transaction) -> Result<()> {
 
 /// Goes on from a state that has work of its own, now.
 pub fn go(t: &Transaction, id: i64, state: State) -> Result<()> {
+    // Only one book comes into the library at a time: it waits for its turn.
+    let reason = if state == State::Shelving { "queued" } else { "" };
     t.prepare_cached(
-        "update request set state = ?2, reason = '', detail = 'null', word = '', failures = 0,
+        "update request set state = ?2, reason = ?4, detail = 'null', word = '', failures = 0,
              next_at = null, updated_at = ?3, moved_at = ?3
          where id = ?1",
     )?
-    .execute(params![id, state, now_ms()])?;
+    .execute(params![id, state, now_ms(), reason])?;
     let (kind, key) = match state {
         State::Searching => (&SEARCH, id.to_string()),
         State::Shelving => (&SHELVE, id.to_string()),

@@ -2667,6 +2667,43 @@ async fn a_book_that_never_reaches_the_library_is_for_an_administrator() {
     assert!(world.to_do().await.is_empty());
 }
 
+/// Only one of them comes in at a time, and a scan may keep that place.
+#[tokio::test]
+async fn a_book_that_waits_for_its_turn_too_long_is_for_an_administrator() {
+    let world = World::start(vec![known("Good one", 'a')]).await;
+    world.programs(|programs| programs.held = "torrents/files");
+    world.ask(SALT).await;
+    world.until_downloading('a').await;
+    world.programs(|programs| programs.finish('a'));
+    let is = |asin, state| format!("(select state = '{state}' from request where asin = '{asin}')");
+    world.until(&is(SALT, "shelving")).await;
+    world.until_programs(|programs| programs.is_waiting).await;
+    world.ask(ATLAS).await;
+    world.until(&is(ATLAS, "shelving")).await;
+    assert!(world.to_do().await.is_empty());
+    world.a_day_passes().await;
+    // The first one may need hours: a job works on it.
+    let to_do = world.to_do().await;
+    assert_eq!(to_do.len(), 1);
+    assert_eq!((&to_do[0]["asin"], &to_do[0]["reason"]), (&json!(ATLAS), &json!("queued")));
+    // A job that was cut waits for its turn like the others.
+    let job = "select id from job where state = 'running' and kind = 'request.shelve'";
+    let path = format!("/jobs/{}", world.one::<i64>(job).await);
+    world.admin(Method::DELETE, &path, Value::Null).await;
+    let key = |asin| format!("(select cast(id as text) from request where asin = '{asin}')");
+    let is_job = |asin, state| {
+        format!("exists (select 1 from job where state = '{state}' and key = {})", key(asin))
+    };
+    world.until(&is_job(ATLAS, "running")).await;
+    world.until(&is_job(SALT, "queued")).await;
+    let to_do = world.to_do().await;
+    assert_eq!((to_do.len(), &to_do[0]["asin"]), (1, &json!(SALT)));
+    world.programs(|programs| programs.held = "");
+    world.until("(select count(*) = 2 from request where state = 'done')").await;
+    world.a_day_passes().await;
+    assert!(world.to_do().await.is_empty());
+}
+
 /// Trackers punish the person whose account searches all the time.
 #[tokio::test]
 async fn asking_and_taking_back_does_not_search_again() {
