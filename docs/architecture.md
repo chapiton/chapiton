@@ -54,8 +54,8 @@ library, and that a small home machine does not notice.
 
 - **The number of what was removed never comes back.** SQLite gives the last number again, and a phone that was offline,
   a page that stayed open or a scan that runs would change what came after. So accounts, sessions, libraries, their
-  folders, books, files, bookmarks, lists, jobs, requests, downloads and kept files have `autoincrement`. People, series and
-  sittings do not: nothing is changed by their number. A test asks for this choice for each new table.
+  folders, books, files, bookmarks, lists, jobs, requests, downloads and kept files have `autoincrement`. People,
+  series and sittings do not: nothing is changed by their number. A test asks for this choice for each new table.
 - **After a restore the next numbers start above the date**, in milliseconds, times 16. The backup does not know what
   was given after it, and the database that knows may be lost. On average the server gives far less than 16 numbers in a
   millisecond, so they stay below the date. Inside one large transaction it may give more.
@@ -171,7 +171,8 @@ the rest of the server needs from it:
 - `Torrent`: what `prowlarr::torrent` makes of a link, with its info hash. It is private if the release or the file says
   so.
 - `Program`: qBittorrent or TorBox. `add` gives an id, then `states`, `files` and `remove` take it. No trait: there are
-  two of them. `files` is an error while nobody knows them. `remove` gives `false` if nothing of ours was there.
+  two of them. `files` is an error while nobody knows them. `remove` says whether it is done, whether nothing of ours
+  was there, or in which folder the files stay.
 - `Download`: where one is. `State` is `waiting`, `running`, `done`, `stuck`, `failed` or `gone`.
 - `Problem`: why a program did not do what was asked. `is_of_the_release` tells a bad release from a program that is
   away for a while: only the first one is worth another release.
@@ -184,7 +185,8 @@ What must stay true:
 - **Only what Chapiton added is changed.** In qBittorrent it has the category `chapiton`, in TorBox the tag `chapiton`.
   Both are checked again on our side before each removal. A torrent that qBittorrent already has elsewhere is not added.
 - **Each download of qBittorrent has a folder of its own**, `chapiton/{info hash}` in its usual folder. The files are
-  only removed with the torrent if it is still there, and if no other torrent has its files in it. Else they stay.
+  only removed with the torrent if it is still there, and if no other torrent has its files in it. The list of all the
+  torrents comes in pages, so it is read twice: if the two are not the same, the files stay.
 - **A private torrent does not go to TorBox**, whose servers would use the account of the person on the tracker. The
   caller of `add` has to say that an administrator allowed it, for the tracker of this very torrent.
 - **What TorBox receives gets its tag, or is taken back**, whatever fails in between and even if nobody waits any more.
@@ -237,6 +239,35 @@ only `Good` is taken without a person.
 - What exists in the library is never written over: the book gets another name beside it, "Title (2)". No book goes
   inside the folder of another one.
 
+## Requests
+
+`requests/flow.rs` leads a wish to the library, with three jobs: a search, one look at all the downloads, and the way
+into the library. `people.rs` and `admin.rs` are the addresses.
+
+- **A state changes in one transaction with the job that goes on from there.** So a server that stops anywhere goes on.
+  `flow::plan` adds the job that is missing all the same, and stops a request whose job crashed three times.
+- **The row of a download is there before the program is asked.** After a stop in between, the same program is asked for
+  the same release, and gives back the download that it has.
+- **A book of the library is never fetched**: this is asked with the wish, before each search, and before a download
+  goes into the library. Another edition is the same book if the title and an author are the same. If only a short form of
+  the title is the same, or if there is no author, the durations must agree too.
+- **A release that proved to be bad stays in `refused_release`**, even when the request is gone. A program that is away,
+  a full disk or a folder that is not mounted say nothing about a release: the request waits, longer each time.
+- **One answer proves nothing.** A download that failed or is gone must be so for a while. An error counts against a
+  release only if the program answers well otherwise.
+- **What nobody wants leaves its program, except what qBittorrent has whole**: it goes on giving it to others, and
+  `kept_files` tells the administrator where it is. Only an administrator has it removed, by naming the release that
+  they saw. A page that stayed open cannot speak about the one that came after.
+- **The folder of qBittorrent is found by its end**, because another container names it in another way (`folders.rs`).
+  The own folder of a torrent needs both of its names. If somebody moved a torrent, only its own files are taken. A folder
+  that others share, or two that match, need a person.
+- **The files decide, then a person.** If it is not certain that they are the book, the request stops, and nothing is
+  removed or refused. An administrator who looked at them can say that they are. Taking a release by hand does not say
+  it: they only saw its name.
+- **A book that is on its way cannot be taken back.** It counts for each person who asked until its end. Else someone
+  could fill the disk with one book after the other.
+- `reason` is a word that the page turns into a sentence. `detail` is only for an administrator.
+
 ## Moving in from Audiobookshelf
 
 - `import/` reads a running server, with GET only. There is no API compatible with its apps.
@@ -257,7 +288,6 @@ only `Good` is taken without a person.
 
 - **Audio files.** Write a new file next to the old one, check it (duration, chapters), then replace the old one by a
   rename. Do not start ffmpeg to change a tag.
-- **Requests and library share the database.** Whether a book is already there is one query, made before any search.
 
 ## Why Rust and Svelte
 
