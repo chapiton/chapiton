@@ -197,7 +197,7 @@ the rest of the server needs from it:
   next. Its `link` may name an account of a tracker: store it, never send it to a client. It also keeps whether the
   release is private: a magnet never tells it.
 - `Torrent`: what `prowlarr::torrent` makes of a link, with its info hash. It is private if the release or the file says
-  so.
+  so. Instead of it there may be a `Pause`: its site is left alone for now.
 - `Program`: qBittorrent or TorBox. `add` gives an id, then `states`, `files` and `remove` take it. No trait: there are
   two of them. `files` is an error while nobody knows them. `remove` says whether it is done, whether nothing of ours
   was there, or in which folder the files stay.
@@ -229,6 +229,14 @@ What must stay true:
   the address that an administrator typed may be private, and no link leads back to it.
 - **A path from outside is checked** by `Program::files`, and again before a file is written.
 - After a wrong password nothing tries it again by itself: qBittorrent would ban the server.
+- **A site that says "too many" (429) or refuses the account (403) is left alone** (`limits.rs`): nothing is fetched
+  or searched there before the end of its pause, whoever asks, because it is the account of the owner that is limited.
+  The site says how long, up to a day, else it is 1 hour, 4, 12, then 24 hours for all the others. If it says less
+  again and again, it is not believed: the pause is at least the one before in this list. A torrent that it gives ends
+  all of it. A pause is a row of `tracker_pause`, so it outlives a restart, but a restore may forget the last one. A
+  person cannot end it: another fetch is what the site does not want.
+- **After a pause one book asks, and the others wait for its answer.** A release that was refused asks a few minutes
+  after the others, because the site may always refuse that one only.
 - Each indexer is asked apart, because Prowlarr answers once the slowest one has.
 - A file of TorBox grows as `.chapiton-{id}` in its folder, and gets its name once it is whole. Another call goes on
   from there. What comes without its length may be an error: until its end it is in `.chapiton-{id}.doubtful`, which no
@@ -336,13 +344,22 @@ into the library. `people.rs` and `admin.rs` are the addresses.
   if the release is private and only TorBox is left without the permission. TorBox does not say how many places are
   free, and takes a torrent that it knows already even if there are none: only an attempt tells it, with the file that
   was kept.
+- **A limited site says nothing about a release.** It is not refused, and it stays in the list while its site is not
+  searched. Another one may be taken meanwhile, with the usual dates of the searches: the end of a pause alone is no
+  reason to search every site again. The reason is `tracker`, its detail names the site, and after three days it is in
+  `to_do` even if an administrator chose a longer time.
 - **A kept file holds the passkey of the owner**: it is in `torrents/` of the data folder (0600), and not in the
   database, because a backup is a copy of the database. Its name is made of the release, its tracker and whether it is
   private, so that the rule of another tracker never serves for it. The look at the downloads removes those that no
-  search needs any more.
+  search needs any more. It is synced before it gets its name, and what is read again must have the info hash of the
+  release: what its site said, or the one of the torrent that came.
 - **The rule of a tracker is read just before TorBox is asked**, not before Prowlarr gave the torrent or while
   qBittorrent says no, which may take minutes: a permission that is withdrawn meanwhile is not used. Accepted: one that
   is withdrawn while Chapiton already talks to TorBox comes too late.
+- **Prowlarr is asked just before TorBox gets a torrent of a public site**: the site may be private since the search,
+  and a magnet never tells it. Another name for the same number counts as private too. If nobody knows it now, because
+  Prowlarr does not answer or the site is gone from it, the request waits. A torrent that was on a private site stays
+  private for its request, even if another site has it later.
 - **Accepted: one release may be in both programs** if the server dies between the answer of TorBox and the database,
   and the permission for TorBox goes at that moment: qBittorrent is asked next. The one in TorBox stays there
   until the owner of the account removes it.
