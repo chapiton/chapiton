@@ -13,7 +13,7 @@ database, while using as little memory as possible. It is written in Rust, not i
 
 > [!WARNING]
 > This is the very beginning, and the page cannot sign in yet: only the API can be used. Do not expose it to the
-> internet.
+> internet. [The board](https://github.com/orgs/chapiton/projects/1) shows what works and what comes next.
 
 ## Install
 
@@ -63,7 +63,7 @@ they lose their password: `chapiton reset-password NAME`.
 | [`server/`](server) | The server, in Rust: axum and SQLite |
 | [`web/`](web) | The page, in Svelte 5, built to static files |
 | [`bench/`](bench) | Starts the real server on 10,000 books and fails if it uses too much memory |
-| [`docs/`](docs) | [Docker](docs/docker.md), [roadmap](docs/roadmap.md), [design rules](docs/architecture.md) and [problems to avoid](docs/lessons.md) |
+| [`docs/`](docs) | [Docker](docs/docker.md), [roadmap](docs/roadmap.md), [design rules](docs/architecture.md), [problems to avoid](docs/lessons.md) and [known limits](docs/limits.md) |
 
 ```bash
 cargo test                                    # server
