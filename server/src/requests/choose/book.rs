@@ -180,7 +180,7 @@ impl Book {
                 || (range.start == 0
                     && range.clone().any(|at| text.role(at).is_some_and(Role::is_technical)))
         };
-        let mut names: Vec<_> = segments.into_iter().filter(is_name).collect();
+        let mut names: Vec<_> = segments.iter().filter(|range| is_name(range)).cloned().collect();
         let mut title_series = None;
         if names.is_empty() {
             // The series explains all of the title. "Lantern Saga" has no article,
@@ -230,12 +230,22 @@ impl Book {
         }
         self.title = phrases.into_iter().map(|words| self.phrase(words)).collect();
         self.title_series = self.find_title_series().or(title_series);
+        // "Les Marées, tome 2" and "(Tome 2 des Marées)", but not "2" in "Le Phare 2
+        // (Les Marées)".
+        let is_of_series = |mark: &Mark| {
+            let is_series = |at: usize| text.series(at).is_some();
+            let has_only_series = |part: &Range<usize>| {
+                part.contains(&mark.at) && part.clone().any(is_series) && !part.clone().any(is_kept)
+            };
+            (mark.at > 0 && is_series(mark.at - 1)) || segments.iter().any(has_only_series)
+        };
         if !is_number {
             for mark in text.marks.iter().filter(|mark| !is_kept(mark.at)) {
                 let is_beside = mark.at > 0 && is_kept(mark.at - 1);
                 let is_needed = match (mark.series, self.title_series) {
-                    // Without it, "Le Phare 2" is the first volume.
-                    _ if mark.number != 100 => true,
+                    // Without it, "Le Phare 2" is the first volume. But "Le Jour de sel
+                    // (Les Royaumes 2)" has a title that no other volume has.
+                    (_, series) if mark.number != 100 => series.is_some() || !is_of_series(mark),
                     // "Cendre, tome 1", but not "Cendre (Le cycle de Cendre 1)".
                     (Some(_), series) => series.is_some() && is_beside,
                     (None, Some(_)) => true,
@@ -286,9 +296,12 @@ impl Book {
         }
         let first = names.first().and_then(|name| text.series(name.start));
         names.retain(|name| text.series(name.start) == first);
+        let length = |name: &Range<usize>| {
+            name.len() - usize::from(ARTICLES.contains(&text.text(name.start)))
+        };
         // In "Lantern 1 - The Lantern", the first one is only the series.
         let has_number = |name: &Range<usize>| text.role(name.end) == Some(Role::Number);
-        names.into_iter().min_by_key(|name| (name.len(), has_number(name)))
+        names.into_iter().min_by_key(|name| (length(name), has_number(name)))
     }
 
     fn find_title_series(&self) -> Option<usize> {

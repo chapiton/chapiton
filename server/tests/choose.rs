@@ -347,7 +347,8 @@ fn titles_that_only_differ_by_a_number() {
     assert_eq!(verdict(&yearly, "Anne Durand - Contes de sel (2020)"), Doubtful);
 }
 
-/// "Le Phare" alone is the ordinary name of the first volume.
+/// "Le Phare" alone is the ordinary name of the first volume, but "Le Jour de sel" is
+/// only one of them.
 #[test]
 fn a_volume_that_is_not_the_first_must_say_its_number() {
     for (title, series) in [
@@ -357,13 +358,40 @@ fn a_volume_that_is_not_the_first_must_say_its_number() {
         ("Le Phare 2", "Les Marées#5"),
         ("Le Phare 2", "Le Phare#2"),
         ("Le Phare 2", ""),
-        ("Le Phare (Les Marées 2)", "Les Marées#2"),
+        ("Le Phare, tome 2", "Les Marées#2"),
+        ("Le Phare 2 (Les Marées)", "Les Marées#2"),
+        ("Les Marées : Le Phare 2", "Les Marées#2"),
+        ("Le Phare : La Trilogie du Phare 2", "La Trilogie du Phare#2"),
+        ("La Trilogie du Phare, tome 2 : Le Phare", "La Trilogie du Phare#2"),
     ] {
         let second = book("fr", title, "Zoé Durand", series);
         check(&second, &[("Zoé Durand - Le Phare [MP3] FRENCH", Doubtful, "volume_missing")]);
         if title != "Le Phare" {
             assert_eq!(verdict(&second, &format!("Zoé Durand - {title} [MP3]")), Good, "{title}");
         }
+    }
+    for title in [
+        "Le Jour de sel : Les Marées 2",
+        "Le Jour de sel (Les Marées, tome 2)",
+        "Le Jour de sel (Tome 2 des Marées)",
+        "Les Marées, tome 2 : Le Jour de sel",
+        "Le Jour de sel des Marées : Le Cycle des Marées 2",
+    ] {
+        let second = book("fr", title, "Zoé Durand", "Le Cycle des Marées#2");
+        let own = if title.contains("sel des Marées") { " des Marées" } else { "" };
+        check(
+            &second,
+            &[
+                (&format!("Zoé Durand - Le Jour de sel{own} [MP3]"), Good, ""),
+                ("Zoé Durand - Les Marées 2", Doubtful, "title_missing"),
+                (
+                    &format!("Zoé Durand - Les Marées 1 - Le Jour de sel{own}"),
+                    Wrong,
+                    "other_volume",
+                ),
+                ("Zoé Durand - Les Marées", Wrong, "other_title"),
+            ],
+        );
     }
     // Here it is no volume.
     let sector = book("en", "Sector 51", "Ada Fields", "");
@@ -626,12 +654,12 @@ fn what_the_catalogue_adds_to_a_title() {
         book.metadata.subtitle = subtitle.to_owned();
         book
     };
-    // Without the number that is in its title, it may be the first volume.
+    // Only the number that is beside the title is a part of its name.
     for (book, verdict, reason) in [
         (with("Le Jour de sel", ""), Good, ""),
-        (with("Le Jour de sel : Les Royaumes 2", ""), Doubtful, "volume_missing"),
-        (with("Le Jour de sel (Les Royaumes, tome 2)", ""), Doubtful, "volume_missing"),
-        (with("Les Royaumes 2 : Le Jour de sel", ""), Doubtful, "volume_missing"),
+        (with("Le Jour de sel : Les Royaumes 2", ""), Good, ""),
+        (with("Le Jour de sel (Les Royaumes, tome 2)", ""), Good, ""),
+        (with("Les Royaumes 2 : Le Jour de sel", ""), Good, ""),
         (with("Le Jour de sel, livre 2", "Les Royaumes 2"), Doubtful, "volume_missing"),
         (with("Le Jour de sel", "Une enquête, tome 2"), Good, ""),
     ] {
