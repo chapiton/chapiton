@@ -153,6 +153,12 @@ struct Programs {
     silent: Vec<i64>,
     /// The sites say the info hash of what they have as a file.
     says_hashes: bool,
+    /// All that the server was told: this site has this torrent, and is private.
+    told: Vec<(String, (i64, &'static str), bool)>,
+    /// An administrator allowed that TorBox gets the private torrents of these.
+    allowed: Vec<(i64, &'static str)>,
+    /// What TorBox got and must not have.
+    leaked: Vec<String>,
     /// These programs answer with an error of their own.
     down: Vec<&'static str>,
     /// The answer to this address waits as long as it is written here.
@@ -215,6 +221,30 @@ impl Programs {
 
     fn is_private(&self, site: i64) -> bool {
         site % 2 == 0 || site == 1 && self.is_private_now
+    }
+
+    fn tell(&mut self, hash: &str, site: i64, is_private: bool) {
+        let name = self.sites.iter().find(|one| one.0 == site).unwrap().1;
+        let fact = (hash.to_owned(), (site, name), is_private || self.is_private(site));
+        if !self.told.contains(&fact) {
+            self.told.push(fact);
+        }
+    }
+
+    /// Whether TorBox may have this torrent, by the rules that people read. The site is
+    /// the one of today with this number, or else with this name.
+    fn is_leak(&self, hash: &str) -> bool {
+        let of_it = self.told.iter().filter(|(other, ..)| other == hash);
+        let mut facts = of_it.map(|(_, site, private)| {
+            let today = self.sites.iter().find(|one| one.0 == site.0);
+            let today = today.or_else(|| self.sites.iter().find(|one| one.1 == site.1));
+            match today {
+                Some(today) if *private || self.is_private(today.0) => self.allowed.contains(today),
+                Some(_) => true,
+                None => !private,
+            }
+        });
+        !facts.all(|may| may)
     }
 
     fn count(&self, done: &str) -> usize {
@@ -315,6 +345,11 @@ fn prowlarr(state: &mut Programs, path: &str, seen: &Seen) -> Response {
             };
             let there = state.releases.iter().filter(|known| known.indexer == indexer);
             let there: Vec<_> = there.filter(is_asked_for).cloned().collect();
+            for known in &there {
+                if known.hash != INFO_HASH || state.says_hashes {
+                    state.tell(&known.hash, indexer, false);
+                }
+            }
             let release = |known: &Known| {
                 let magnet =
                     format!("magnet:?xt=urn:btih:{}&tr=https://t.example/hush/a", known.hash);
@@ -345,6 +380,7 @@ fn prowlarr(state: &mut Programs, path: &str, seen: &Seen) -> Response {
             }) {
                 return limited(limit);
             }
+            state.tell(INFO_HASH, path[1..2].parse().unwrap(), true);
             format!("d8:announce28:https://t.example/hush/a/b/c4:infod{INFO}ee").into_response()
         }
         other => panic!("{other}"),
@@ -450,6 +486,9 @@ fn torbox(state: &mut Programs, path: &str, seen: &Seen) -> Response {
         "torrents/createtorrent" => {
             let hash = hash_in(&seen.text());
             state.done.push(format!("torbox add {hash}"));
+            if state.is_leak(&hash) {
+                state.leaked.push(hash.clone());
+            }
             if state.down.contains(&"torbox add") {
                 return refused(500);
             }
@@ -712,6 +751,82 @@ impl World {
         let rule = json!({ "programs": ["torbox"], "private_to_torbox": true });
         let path = format!("/requests/trackers/{site}");
         assert_eq!(self.admin(Method::PUT, &path, rule).await.0, StatusCode::NO_CONTENT);
+        self.programs(|programs| {
+            let site = *programs.sites.iter().find(|one| one.0 == site).unwrap();
+            programs.allowed.retain(|one| one.0 != site.0);
+            programs.allowed.push(site);
+        });
+    }
+
+    async fn forbid_private(&self, site: i64) {
+        let path = format!("/requests/trackers/{site}");
+        assert_eq!(self.admin(Method::DELETE, &path, Value::Null).await.0, StatusCode::NO_CONTENT);
+        self.programs(|programs| programs.allowed.retain(|one| one.0 != site));
+    }
+
+    /// No search runs, and none has to.
+    async fn until_quiet(&self) {
+        let sql = format!(
+            "not exists (select 1 from job where kind = '{}'
+                 and (state = 'running' or state = 'queued' and run_at <= {NOW}))",
+            SEARCH.name
+        );
+        self.until(&sql).await;
+    }
+
+    /// Some of what may change while a book is looked for.
+    async fn changes(&mut self, chance: &mut Chance, names: &[&'static str]) {
+        const TITLES: [&str; 6] =
+            ["Good one", "Good two", "Good three", "Good four", "Good five", "Good six"];
+        self.programs(|programs| {
+            // The number of a public site is odd.
+            if chance.is_one_in(4) {
+                let at = chance.below(programs.sites.len());
+                let is_known = |sites: &[(i64, _)], name| sites.iter().any(|one| one.1 == name);
+                let name = names[chance.below(names.len())];
+                if !is_known(&programs.sites, name) {
+                    programs.sites[at].1 = name;
+                }
+            }
+            if chance.is_one_in(4) {
+                let at = chance.below(programs.sites.len());
+                let number = 1 + chance.below(9) as i64;
+                if programs.sites.iter().all(|one| one.0 != number) {
+                    programs.sites[at].0 = number;
+                }
+            }
+            programs.is_private_now = chance.is_one_in(4);
+            programs.says_hashes = chance.is_one_in(2);
+            programs.down = chance.some(&["full", "torbox add", "prowlarr"], 6);
+            let sites: Vec<_> = programs.sites.iter().map(|one| one.0).collect();
+            programs.silent = chance.some(&sites, 4);
+            programs.releases.clear();
+            for letter in 'a'..='f' {
+                let title = TITLES[chance.below(TITLES.len())];
+                for site in chance.some(&sites, 3) {
+                    let seeders = chance.below(9) as i64;
+                    let it = if letter == 'f' { as_file(title) } else { known(title, letter) };
+                    programs.releases.push(Known { indexer: site, seeders, ..it });
+                }
+            }
+        });
+        let sites = self.programs(|programs| programs.sites.clone());
+        let is_down = self.programs(|programs| programs.down.contains(&"prowlarr"));
+        let site = sites[chance.below(sites.len())].0;
+        match chance.below(3) {
+            0 if !is_down => self.allow_private(site).await,
+            1 => self.forbid_private(site).await,
+            _ => {}
+        }
+        // Nobody wants one of them any more.
+        if chance.is_one_in(3) {
+            self.change("update request set left_at = 1 where id = (select max(id) from request)")
+                .await;
+            self.an_hour_passes().await;
+        }
+        if chance.is_one_in(12) {
+            self.restart().await;
+        }
     }
 
     /// Nobody has a session after a restore.
@@ -2019,6 +2134,87 @@ async fn a_site_that_is_limited_hides_no_other_site() {
         assert_eq!(world.programs(|programs| programs.count("prowlarr file 3")), 1);
         assert_eq!(world.adds(), 1, "{says_nothing}");
     }
+}
+
+/// Numbers that look like chance, and are the same each time.
+struct Chance(u64);
+
+impl Chance {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963);
+        ((self.0 >> 33) % limit as u64) as usize
+    }
+
+    /// Once in so many times.
+    fn is_one_in(&mut self, times: usize) -> bool {
+        self.below(times) == 0
+    }
+
+    fn some<T: Clone>(&mut self, all: &[T], times: usize) -> Vec<T> {
+        all.iter().filter(|_| self.is_one_in(times)).cloned().collect()
+    }
+}
+
+/// Five sites share six torrents, and everything changes between two searches: who has
+/// what and says it, the names and the numbers, who is private, what is allowed, which
+/// programs work, and who wants a book. `Programs` knows all that the server was told.
+#[tokio::test]
+async fn no_order_of_events_sends_a_private_torrent_to_torbox() {
+    const NAMES: [&str; 7] =
+        ["Harbour", "Quiet Pier", "Lighthouse", "Deep Dock", "Far Quay", "Old Pier", "New Dock"];
+    let (mut adds, mut refusals) = (0, 0);
+    for order in 0..12 {
+        let mut chance = Chance(order);
+        let mut world = World::asleep(&["prowlarr", "torbox"], Vec::new()).await;
+        world.programs(|programs| programs.sites = (1..=5).zip(NAMES).collect());
+        world.admin(Method::PUT, "/requests/settings", json!({ "max_waiting": 100 })).await;
+        world.wake_up();
+        let mut books = 0;
+        for _ in 0..14 {
+            world.changes(&mut chance, &NAMES).await;
+            let sql = "select group_concat(id) from request where state = 'searching'";
+            let waiting = world.one::<Option<String>>(sql).await.unwrap_or_default();
+            let waiting: Vec<_> = waiting.split(',').filter(|id| !id.is_empty()).collect();
+            if waiting.is_empty() || waiting.len() < 4 && chance.is_one_in(2) {
+                books += 1;
+                world.ask(&format!("B0BOOK0{books:03}")).await;
+            } else {
+                // One at a time: only then is it known what the server knew.
+                let id = waiting[chance.below(waiting.len())];
+                if !chance.is_one_in(3) {
+                    world
+                        .change(&format!("update request set looked_at = 0 where id = {id}"))
+                        .await;
+                }
+                let sql = format!("update job set run_at = 0 where key = '{id}'");
+                world.change(&sql).await;
+            }
+            world.until_quiet().await;
+            assert_eq!(world.programs(|programs| programs.leaked.clone()), [""; 0], "{order}");
+            let private = "select count(*) from request where detail like '%private_torrent%'";
+            refusals += world.one::<i64>(private).await;
+        }
+        adds += world.adds();
+
+        // Whatever happened, no request is lost.
+        world.set("qbittorrent").await;
+        world.programs(|programs| {
+            programs.down.clear();
+            programs.silent.clear();
+            programs.releases = vec![Known { indexer: programs.sites[0].0, ..known("Good", '0') }];
+        });
+        let sites = world.programs(|programs| programs.sites.clone());
+        for (site, _) in sites {
+            world.forbid_private(site).await;
+        }
+        world.change("update request set looked_at = 0").await;
+        world.next_job().await;
+        world.until_quiet().await;
+        let waiting = "select count(*) from request where state = 'searching'";
+        assert_eq!(world.one::<i64>(waiting).await, 0, "{order} {}", world.first().await);
+        world.stop().await;
+    }
+    assert!(adds > 20 && refusals > 20, "nothing happens: {adds} {refusals}");
 }
 
 /// Two sites that do not say the info hash have two releases. Only the file of the
