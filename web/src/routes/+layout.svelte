@@ -33,7 +33,7 @@
 		// It sent them to where they were: this press of Back would show nothing. But it
 		// does not lead out of Chapiton by itself.
 		const isSame = done.from?.url.href === done.to?.url.href;
-		if (isSame && done.delta < 0 && window.navigation?.canGoBack) history.back();
+		if (isSame && done.delta === -1 && window.navigation?.canGoBack) history.back();
 	});
 
 	/** A page that the browser kept whole may belong to somebody who has left since. */

@@ -289,6 +289,31 @@ test('Back does not lead out of Chapiton by itself', async ({ page, chapiton }) 
 	await expect(tab.locator('body')).not.toHaveAttribute('data-left');
 });
 
+test('a longer way back ends at the page that was chosen', async ({ page, chapiton }) => {
+	await setUp(page, chapiton);
+	await page.goto('/');
+	await signOut(page, 'Zoé');
+	await page.getByRole('button', { name: 'Zoé' }).click();
+	await page.getByLabel('Mot de passe', { exact: true }).fill(password);
+	await page.getByRole('button', { name: 'Se connecter' }).click();
+	const title = page.locator('h1');
+	await expect(title).toHaveText('Accueil');
+	await page.getByRole('link', { name: 'Demandes' }).click();
+	await expect(title).toHaveText('Demandes');
+	await page.getByRole('link', { name: 'Accueil' }).click();
+	await expect(title).toHaveText('Accueil');
+	// To the names, from the list that the browser shows when Back is held down.
+	await page.evaluate(() => {
+		history.back = () => (document.body.dataset.further = 'yes');
+		(document.activeElement as HTMLElement).blur();
+		history.go(-3);
+	});
+	await expect(title).toBeFocused();
+	await expect(title).toHaveText('Accueil');
+	await expect(page).toHaveURL('/');
+	await expect(page.locator('body')).not.toHaveAttribute('data-further');
+});
+
 test('a name is taken off this device, and nothing else', async ({ page, chapiton }) => {
 	await setUp(page, chapiton);
 	await page.goto('/requests');
