@@ -180,11 +180,13 @@ fn has_right_sum(frame: &[u8]) -> bool {
 mod tests {
     use std::io::Write;
 
-    use super::*;
+    use super::{super::source::Source, *};
 
     const SILENCE: &[u8] = include_bytes!("../../tests/fixtures/silence.flac");
     /// Where its sixteen frames start. Each one has 11 bytes and 64 ms, except the last one.
     const START: usize = 8256;
+    /// The start of a frame that is one hour later.
+    const FALSE: &[u8] = b"\xff\xf8\xa5\x08\xf0\x90\x80\x80\x5a";
 
     fn read(content: &[u8]) -> Option<Flac> {
         let mut file = tempfile::tempfile().unwrap();
@@ -238,9 +240,15 @@ mod tests {
             // Much more than a tag: nobody looks before it.
             ([SILENCE, &zeros(40_000_000)].concat(), 1000, true),
             // It looks like a frame that is one hour later.
-            ([SILENCE, b"\xff\xf8\xa5\x08\xf0\x90\x80\x80\x5a"].concat(), 1000, false),
+            ([SILENCE, FALSE].concat(), 1000, false),
             // Even more so if the start says nothing, but here the sum is wrong.
             (silent([SILENCE, b"\xff\xf8\xa5\x08\xf0\x90\x80\x80\x5b"].concat()), 1000, false),
+            // The same in a large last frame, when the start does not say how long one can be.
+            (
+                [&SILENCE[..15], &[0; 3], &SILENCE[18..], &zeros(100_000), FALSE].concat(),
+                1000,
+                false,
+            ),
             // Frames of any length count samples: these are at 0 and at 2048.
             (
                 [&frames(0, 0), &b"\xff\xf9\xa5\x08\0\xbc\xff\xf9\xa5\x08\xe0\xa0\x80\xec"[..]]
@@ -258,6 +266,31 @@ mod tests {
         }
     }
 
+    /// Each one is the third of its sound, whose frames have 1000 samples.
+    #[test]
+    fn how_a_frame_says_its_length_and_its_rate() {
+        for (bytes, samples) in [
+            (&b"\xff\xf8\x15\x08\x02\x4e"[..], 192),
+            (b"\xff\xf8\x25\x08\x02\xaf", 576),
+            (b"\xff\xf8\x55\x08\x02\xc8", 4608),
+            (b"\xff\xf8\x85\x08\x02\xe7", 256),
+            (b"\xff\xf8\xf5\x08\x02\x80", 32768),
+            // The length, less one, on one or two more bytes.
+            (b"\xff\xf8\x65\x08\x02\x0f\xf2", 16),
+            (b"\xff\xf8\x75\x08\x02\x12\x33\xc5", 0x1234),
+            // The rate too.
+            (b"\xff\xf8\xac\x08\x02\x08\xeb", 1024),
+            (b"\xff\xf8\xad\x08\x02\x1f\x40\x06", 1024),
+            (b"\xff\xf8\xae\x08\x02\x03\x20\x2c", 1024),
+            // Both.
+            (b"\xff\xf8\x7c\x08\x02\x12\x33\x08\x0b", 0x1234),
+            (b"\xff\xf8\x6d\x08\x02\x0f\x1f\x40\x22", 16),
+        ] {
+            assert_eq!(frame(bytes, 1000), Some((2000, 2000 + samples)), "{bytes:x?}");
+            assert_eq!(frame(&bytes[..bytes.len() - 1], 1000), None, "{bytes:x?}");
+        }
+    }
+
     #[test]
     fn nobody_reads_a_crafted_file_for_hours() {
         let blocks = [&SILENCE[..42], &[2, 0, 0, 0].repeat(2 * MAX_BLOCKS)].concat();
@@ -266,8 +299,11 @@ mod tests {
         assert!(flac.is_cut() && flac.comments == u32::MAX);
         assert_eq!(read(SILENCE).unwrap().comments, 0);
         let (stop, mut file) = (Stop::default(), tempfile::tempfile().unwrap());
-        file.write_all(SILENCE).unwrap();
+        file.write_all(&blocks).unwrap();
         stop.now();
+        let file = Source::from(file);
         assert!(matches!(Flac::read(&file, 0, &stop), Err(crate::Error::Interrupted)));
+        // It stops at the first block.
+        assert!(usize::MAX - file.answers.get() < 5);
     }
 }
