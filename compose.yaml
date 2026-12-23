@@ -1,0 +1,32 @@
+# Copy this file into an empty folder, change the line of the books, then: docker compose up -d
+services:
+  chapiton:
+    image: ghcr.io/chapiton/chapiton:0.1.0
+    # The user who owns the books on this machine: the numbers that "id" gives.
+    user: "1000:1000"
+    ports:
+      # Open to your whole network, where everybody needs an account. "127.0.0.1:7733:7733" keeps it for this machine.
+      - "7733:7733"
+    volumes:
+      - data:/data
+      - type: bind
+        # The folder of your books.
+        source: /srv/audiobooks
+        target: /books
+        # Chapiton never changes a book. Take this line out if it has to add those that people ask for.
+        read_only: true
+        bind:
+          # A wrong name is an error, not a new empty folder.
+          create_host_path: false
+    environment:
+      # The names that you type in the browser, such as "nas.local, books.example.org". An address needs nothing here.
+      CHAPITON_HOSTS: ""
+    restart: unless-stopped
+    # It takes about 15 MB. The rest is for large pictures, and for the files that the system keeps at hand.
+    mem_limit: 128m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  data:

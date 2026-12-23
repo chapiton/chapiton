@@ -25,7 +25,8 @@ RUN dpkg --add-architecture $TARGETARCH && apt-get update \
 WORKDIR /src
 # The dependencies first, for an empty program: a change in the code does not compile them again.
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
-RUN grep "\"$RUST_VERSION\"" rust-toolchain.toml || (echo "Rust $RUST_VERSION is not the version of rust-toolchain.toml" && false)
+RUN grep "\"$RUST_VERSION\"" rust-toolchain.toml \
+    || (echo "Rust $RUST_VERSION is not the version of rust-toolchain.toml" && false)
 COPY server/Cargo.toml server/
 COPY bench/Cargo.toml bench/
 RUN mkdir server/src bench/src && touch server/src/lib.rs \
@@ -45,5 +46,7 @@ COPY --from=server --chmod=777 /image/data /data
 ENV CHAPITON_DATA=/data CHAPITON_BOOKS=/books CHAPITON_LISTEN=0.0.0.0:7733 SQLITE_TMPDIR=/data
 EXPOSE 7733
 VOLUME /data
+# For "restore backups/NAME". The folder of the base image is closed to most users.
+WORKDIR /data
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --start-interval=1s CMD ["/chapiton", "healthcheck"]
 ENTRYPOINT ["/chapiton"]
