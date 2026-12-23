@@ -58,7 +58,10 @@
 	{#if data.first.items.length > 0}
 		<nav class="sorts" aria-label={text.sort}>
 			{#each sorts as { value, label } (value)}
-				<a href="?sort={value}" aria-current={value === data.sort ? 'true' : undefined}>{label}</a>
+				<a
+					href="/library/{data.library.id}?sort={value}"
+					aria-current={value === data.sort ? 'true' : undefined}>{label}</a
+				>
 			{/each}
 		</nav>
 	{/if}

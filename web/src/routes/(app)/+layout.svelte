@@ -255,24 +255,23 @@
 		}
 	}
 
+	/* Each tab has the place that its word needs: a very large text fits whole. */
 	nav a {
 		position: relative;
-		flex: 1 1 0;
+		flex: 1 1 auto;
 		display: flex;
 		flex-direction: column;
 		align-items: center;
 		justify-content: flex-end;
 		gap: 0.25rem;
 		box-sizing: border-box;
-		min-inline-size: 0;
 		min-block-size: 5.75rem;
 		padding: 1.75rem 0 0.75rem;
 		color: var(--quiet);
-		font-size: 0.9375rem;
+		font-size: min(0.9375rem, 6.25vw);
 		font-weight: 600;
 		text-align: center;
 		text-decoration: none;
-		overflow-wrap: anywhere;
 	}
 
 	nav a:hover {
