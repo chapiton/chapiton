@@ -40,7 +40,8 @@ Cases that were found by trying to break the server, and that are still there. M
 - A stranger who tries hundreds of names at once prevents the sign-ins with a password, as long as it lasts. Passkeys
   and the devices that are signed in still work.
 - Somebody who is signed in can keep the places of the others who are, with their own right password: no proof, no new
-  password and no invitation with a password meanwhile. An administrator closes this account, which asks for no password.
+  password and no invitation with a password meanwhile. An administrator closes this account, which asks for no
+  password.
 - Whoever is signed out hears what their player has already, and a minute more. A backup that is on its way to them is
   sent to its end.
 
