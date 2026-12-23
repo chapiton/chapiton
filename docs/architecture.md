@@ -157,9 +157,9 @@ library, and that a small home machine does not notice.
 - A cover is named after its content. Its address never shows another picture, and a browser asks for it once.
 - **The name of a chapter** comes from a correction, then `metadata.json`, the chapters inside the files, the tag of
   each file, and the name of the file. A tag that has nothing but the title of the book and a number says nothing. The
-  name of a file loses its number and what all the files repeat. What only counts stays empty, also with a word that is
-  not "chapter" or "part": the page writes "Chapter N" in the language of the person. All of it is in
-  `scan/chapters.rs`.
+  name of a file loses its number and what all the files repeat. What only counts stays empty: the page writes "Chapter
+  N" in the language of the person. "PH-01" and "Le Phare T1 01" only count, when the book is "Le Phare". "Day 1" is a
+  name that somebody gave. All of it is in `scan/chapters.rs`.
 - **An author wrote the book.** "Name - translator" is left out of the authors, unless nobody else is there
   (`names::writers`). In "Name - preface by Another", the role leaves and the name stays. The table of the people only
   knows authors and narrators, so the others are not kept yet.
