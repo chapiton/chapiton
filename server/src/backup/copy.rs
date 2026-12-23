@@ -395,12 +395,25 @@ pub fn restore_file(database: &Path, file: &Path) -> Result<Vec<PathBuf>> {
     Ok([vec![copy], moved].concat())
 }
 
+/// Writes what only the content that is replaced knows in the one that takes its
+/// place. A database of an older version does not know it.
+pub fn carry_over(before: &Connection, ready: &Path) -> Result<()> {
+    if !has_table(before, "torrent_site")? {
+        return Ok(());
+    }
+    let mut ready = open(ready)?;
+    let t = ready.transaction()?;
+    requests::keep_the_sites(before, &t)?;
+    Ok(t.commit()?)
+}
+
 fn replace(database: &Path, ready: &Path) -> Result<()> {
     db::protect(database)?;
     let mut live = Connection::open(database)?;
     // As in the server. By default the log is synced once the whole change is in
     // it: if that fails there is an error, and a change that comes back later.
     live.pragma_update(None, "synchronous", "normal")?;
+    carry_over(&live, ready)?;
     db::replace_content(&mut live, ready)
 }
 

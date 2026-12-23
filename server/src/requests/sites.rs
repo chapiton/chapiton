@@ -75,6 +75,19 @@ pub fn add(t: &Transaction, hash: &str, site: &Site) -> Result<()> {
     Ok(())
 }
 
+/// For a backup that takes the place of this content. It does not know what was
+/// learned since.
+pub fn keep(before: &Connection, t: &Transaction) -> Result<()> {
+    let mut statement =
+        before.prepare("select info_hash, indexer_id, indexer, private from torrent_site")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let site = Site { id: row.get(1)?, name: row.get(2)?, private: row.get(3)? };
+        add(t, row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?, &site)?;
+    }
+    Ok(())
+}
+
 /// The one place that decides whether TorBox may have a torrent that `here` gives. If
 /// a site that has it is private, or was, an administrator said so for each of these.
 /// `None` if it may not. A doubt is private: so is a site that nobody can ask about.

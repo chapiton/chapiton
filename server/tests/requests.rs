@@ -39,7 +39,7 @@ use chapiton::{
     services::{Fixed, prowlarr::Release},
     text,
 };
-use common::{ADMIN, Server};
+use common::{ADMIN, LISTENER, Server};
 use http_body_util::BodyExt;
 use rusqlite::{Connection, params, types::FromSql};
 use serde_json::{Value, json};
@@ -648,9 +648,15 @@ impl World {
         self.sign_in().await;
     }
 
-    /// With the server stopped: the data of another one, made of this backup.
-    fn restore_by_command(&self, name: &str) -> TempDir {
+    /// With the server stopped: the data of another one, made of this backup. It may
+    /// have the same content as this one before.
+    fn restore_by_command(&self, name: &str, is_in_place: bool) -> TempDir {
         let data = TempDir::new().unwrap();
+        if is_in_place {
+            let live = Connection::open(self.server.dir.path().join("test.db")).unwrap();
+            let copy = data.path().join("chapiton.db").to_str().unwrap().to_owned();
+            live.execute("vacuum into ?1", [copy]).unwrap();
+        }
         let output = Command::new(env!("CARGO_BIN_EXE_chapiton"))
             .arg("restore")
             .arg(self.server.dir.path().join("backups").join(name))
@@ -710,8 +716,10 @@ impl World {
 
     /// Nobody has a session after a restore.
     async fn sign_in(&mut self) {
-        let session = self.server.app.db.write(|t| accounts::create_session(t, ADMIN, "test"));
-        self.server.admin = session.await.unwrap();
+        let session =
+            |person| self.server.app.db.write(move |t| accounts::create_session(t, person, "test"));
+        let (admin, listener) = (session(ADMIN).await.unwrap(), session(LISTENER).await.unwrap());
+        (self.server.admin, self.server.listener) = (admin, listener);
     }
 
     async fn with(services: &[&'static str], releases: Vec<Known>) -> Self {
@@ -1929,6 +1937,38 @@ async fn a_permission_is_for_the_site_of_today() {
             );
         }
         world.stop().await;
+    }
+}
+
+/// Only the content that the restore replaces knew that a private site has it too.
+#[tokio::test]
+async fn a_restore_forgets_no_private_torrent() {
+    for by_command in [false, true] {
+        let mut world = World::with(&["prowlarr", "torbox"], on_sites(&[2])).await;
+        let name = world.back_up().await;
+        world.ask(SALT).await;
+        world.until_reason("service").await;
+        if by_command {
+            world.stop().await;
+            let data = world.restore_by_command(&name, true);
+            world.server = Server::on(data, "chapiton.db");
+            only_ask(&world.server, &world.address);
+            world.wake_up();
+        } else {
+            world.restore(&name).await;
+        }
+        assert_eq!(world.one::<i64>("select count(*) from request").await, 0);
+        world.programs(|programs| {
+            programs.releases = on_sites(&[1]);
+            programs.silent = vec![2];
+        });
+        world.sign_in().await;
+        world.ask(SALT).await;
+        world.until_reason("service").await;
+        assert_eq!(world.adds(), 0, "{by_command}");
+        world.allow_private(2).await;
+        world.next_job().await;
+        world.until_downloading('a').await;
     }
 }
 
@@ -3324,7 +3364,7 @@ async fn a_restore_never_removes_what_was_leaving_in_the_backup() {
         );
 
         // The same with the server stopped.
-        let data = world.restore_by_command(&name);
+        let data = world.restore_by_command(&name, false);
         let restored = Db::connect(&data.path().join("chapiton.db")).unwrap();
         let sql = "select stays and doubt_at is null from download where state = 'leaving'";
         assert!(restored.query_row(sql, [], |row| row.get::<_, bool>(0)).unwrap());
@@ -3354,7 +3394,7 @@ async fn a_restore_gives_no_permission_to_send_a_private_torrent_to_torbox() {
         world.change("delete from download; delete from request; delete from job").await;
         let asked = world.programs(|programs| programs.count("torbox add"));
         if by_command {
-            world.server = Server::on(world.restore_by_command(&name), "chapiton.db");
+            world.server = Server::on(world.restore_by_command(&name, false), "chapiton.db");
             only_ask(&world.server, &world.address);
             world.wake_up();
             world.sign_in().await;
