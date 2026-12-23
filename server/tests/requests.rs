@@ -974,8 +974,9 @@ impl World {
         all["items"].as_array().unwrap().clone()
     }
 
+    /// And a moment: what moved within this millisecond stood still for a day too.
     async fn a_day_passes(&self) {
-        let sql = format!("update request set moved_at = moved_at - {}", 24 * HOUR);
+        let sql = format!("update request set moved_at = moved_at - {}", 24 * HOUR + 1);
         self.change(&sql).await;
     }
 
