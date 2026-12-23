@@ -166,13 +166,14 @@ async fn in_account<T: Send + 'static>(
 ) -> Result<T> {
     app.db
         .write(move |t| {
-            let sql = "select id, name, role = 'admin' from user where id = ?1";
+            let sql = "select id, name, role = 'admin', password <> '' from user where id = ?1";
             let user = t
                 .query_row(sql, [account], |row| {
                     Ok(User {
                         id: row.get(0)?,
                         name: row.get(1)?,
                         role: if row.get(2)? { Role::Admin } else { Role::Listener },
+                        has_password: row.get(3)?,
                         session: 0,
                         device: DEVICE.to_owned(),
                     })

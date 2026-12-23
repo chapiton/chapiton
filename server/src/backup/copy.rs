@@ -113,7 +113,7 @@ pub fn save(database: &Path, folder: &Path, daily: bool, stop: &Stop) -> Result<
     drop(source);
     stop.check()?;
     let copy = open(part.path())?;
-    forget_devices(&copy)?;
+    forget_open_doors(&copy)?;
     // This one is running, and would start again as soon as it is restored.
     forget_backups(&copy)?;
     quick_check(&copy)?;
@@ -141,10 +141,14 @@ fn has_table(connection: &Connection, name: &str) -> Result<bool> {
     Ok(connection.prepare(sql)?.exists([name])?)
 }
 
-/// The oldest versions did not have these tables.
-fn forget_devices(connection: &Connection) -> Result<()> {
-    if has_table(connection, "session")? {
-        connection.execute("delete from session", [])?;
+/// What opens an account by itself: the devices that are signed in, and the
+/// invitations, of which one may be used after the copy. The oldest versions did
+/// not have these tables.
+fn forget_open_doors(connection: &Connection) -> Result<()> {
+    for table in ["session", "invitation"] {
+        if has_table(connection, table)? {
+            connection.execute(&format!("delete from {table}"), [])?;
+        }
     }
     Ok(())
 }
@@ -222,7 +226,7 @@ fn copy_rows(source: &Path, target: &Path) -> Result<()> {
     for table in names(
         &t,
         "select name from pragma_table_list where schema = 'main' and type in ('table', 'shadow')
-             and name not glob 'sqlite_*' and name <> 'session'",
+             and name not glob 'sqlite_*' and name not in ('session', 'invitation')",
     )? {
         copy_table(&source, &t, &table)?;
     }

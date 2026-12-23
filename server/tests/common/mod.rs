@@ -23,7 +23,7 @@ pub const LISTENER: i64 = 2;
 
 /// Each table whose numbers can be used to change or to play something, and a
 /// new row of it. They belong to the listener, to the library 1 and to the book 1.
-pub const NUMBERED: [(&str, &str); 12] = [
+pub const NUMBERED: [(&str, &str); 14] = [
     ("bookmark", "(user_id, item_id, position_ms, created_at) values (2, 1, 1, 0)"),
     (
         "file",
@@ -49,6 +49,12 @@ pub const NUMBERED: [(&str, &str); 12] = [
         "session",
         "(token_hash, user_id, created_at, last_seen_at, expires_at) values (x'00', 2, 0, 0, 0)",
     ),
+    (
+        "passkey",
+        "(user_id, credential_id, public_key, algorithm, origin, handle, name, created_at)
+         values (2, x'00', x'00', -8, '', x'00', '', 0)",
+    ),
+    ("invitation", "(code_hash, created_by, created_at, expires_at) values (x'00', 1, 0, 0)"),
     ("user", "(name, key, password, role, created_at) values ('Nina', 'nina', '', 'listener', 0)"),
 ];
 

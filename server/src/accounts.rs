@@ -1,5 +1,8 @@
 //! Who may use the server: accounts, sessions, and the first start.
 //!
+//! An account has a password, passkeys, or both. Without a password its hash is
+//! an empty text, and no password is right.
+//!
 //! Every address of the API asks for a session, unless it is in
 //! `public_routes`. Those of `admin_routes` also ask for an administrator.
 
@@ -29,12 +32,20 @@ use crate::{
     text,
 };
 
+mod invitations;
+pub mod passkeys;
+mod webauthn;
+
+use webauthn::{Assertion, Challenges, NewPasskey, Registered};
+
 const COOKIE: &str = "chapiton";
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// Counted from the last use: a device in use never has to sign in again.
 const SESSION_MS: i64 = 365 * DAY_MS;
 /// How often the last use is written down.
 const TOUCH_MS: i64 = 60 * 60 * 1000;
+/// After somebody proved who they are, how long they are not asked again.
+const PROOF_MS: i64 = 10 * 60 * 1000;
 
 const MIN_PASSWORD: usize = 8;
 /// Longer ones would only be a way to keep the server busy.
@@ -82,6 +93,7 @@ pub struct User {
     pub id: i64,
     pub name: String,
     pub role: Role,
+    pub has_password: bool,
     #[serde(skip)]
     pub session: i64,
     /// The name of the device, given when it signed in.
@@ -152,6 +164,7 @@ pub(crate) struct Gate {
     waiting: Semaphore,
     /// Proves that the first visitor can read the log of the server.
     setup_code: Mutex<Option<String>>,
+    challenges: Challenges,
 }
 
 impl Default for Gate {
@@ -162,6 +175,7 @@ impl Default for Gate {
             hashing: Arc::new(Semaphore::new(1)),
             waiting: Semaphore::new(WAITING),
             setup_code: Mutex::default(),
+            challenges: Challenges::default(),
         }
     }
 }
@@ -209,8 +223,8 @@ fn hash_password(password: &str) -> Result<String> {
     Ok(hash.to_string())
 }
 
-/// Checked when the name does not exist, so that the time of the answer does
-/// not tell which names do.
+/// Checked when the name does not exist or has no password, so that the time of
+/// the answer does not tell which names do.
 fn no_one() -> String {
     let filler = "A".repeat(43);
     format!("$argon2id$v=19$m=7168,t=5,p=1$AAAAAAAAAAAAAAAAAAAAAA${filler}")
@@ -267,25 +281,44 @@ fn setup_needed(connection: &Connection) -> Result<bool> {
     Ok(connection.query_row("select not exists (select 1 from user)", [], |row| row.get(0))?)
 }
 
+/// Takes away all that opens this account, and the invitations that it made, so
+/// that nothing is left to somebody who took it. Whoever calls this gives a new
+/// way in, in the same transaction. Returns how many passkeys there were.
+fn close(t: &Transaction, user: i64) -> Result<usize> {
+    t.execute("delete from session where user_id = ?1", [user])?;
+    t.execute("delete from invitation where user_id = ?1 or created_by = ?1", [user])?;
+    t.execute("update user set password = '' where id = ?1", [user])?;
+    Ok(t.execute("delete from passkey where user_id = ?1", [user])?)
+}
+
+/// What `reset_password` did.
+pub struct Reset {
+    pub password: String,
+    /// How many were removed.
+    pub passkeys: usize,
+}
+
 /// Gives a new password to an account from the command line, for an
-/// administrator who lost theirs, and signs its devices out.
-pub fn reset_password(connection: &mut Connection, name: &str) -> Result<String> {
+/// administrator who lost theirs. Nothing else opens the account afterwards.
+pub fn reset_password(connection: &mut Connection, name: &str) -> Result<Reset> {
     let password = readable_code()?;
     let hash = hash_password(&password)?;
     let t = connection.transaction()?;
     let user: i64 = t
         .query_row(
-            "update user set password = ?2, disabled = 0 where key = ?1 returning id",
-            (text::key(name), hash),
+            "update user set disabled = 0 where key = ?1 returning id",
+            [text::key(name)],
             |row| row.get(0),
         )
         .optional()?
         .ok_or(Error::NotFound)?;
-    t.execute("delete from session where user_id = ?1", [user])?;
+    let passkeys = close(&t, user)?;
+    t.execute("update user set password = ?2 where id = ?1", params![user, hash])?;
     t.commit()?;
-    Ok(password)
+    Ok(Reset { password, passkeys })
 }
 
+/// With an empty hash the account has no password.
 pub fn create_user(t: &Transaction, name: &str, hash: &str, role: Role) -> Result<i64> {
     let (name, key) = check_name(name)?;
     let taken: bool =
@@ -300,15 +333,17 @@ pub fn create_user(t: &Transaction, name: &str, hash: &str, role: Role) -> Resul
     Ok(t.last_insert_rowid())
 }
 
-/// Returns the token, which is not kept anywhere.
+/// For somebody who has just proved who they are. Returns the token, which is not
+/// kept anywhere.
 pub fn create_session(t: &Transaction, user: i64, device: &str) -> Result<String> {
     let token: String = random::<32>()?.iter().map(|byte| format!("{byte:02x}")).collect();
     let now = now_ms();
     let device: String = device.trim().chars().take(64).collect();
     t.execute("delete from session where expires_at < ?1", [now])?;
     t.execute(
-        "insert into session (token_hash, user_id, device, created_at, last_seen_at, expires_at)
-         values (?1, ?2, ?3, ?4, ?4, ?5)",
+        "insert into session (token_hash, user_id, device, created_at, last_seen_at, expires_at,
+             proved_at)
+         values (?1, ?2, ?3, ?4, ?4, ?5, ?4)",
         params![hash_token(&token), user, device, now, now + SESSION_MS],
     )?;
     Ok(token)
@@ -324,7 +359,7 @@ pub async fn authenticate(app: &App, token: &str) -> Result<User> {
         .read(move |connection| {
             let found = connection
                 .prepare_cached(
-                    "select user.id, name, role, session.id, device, last_seen_at
+                    "select user.id, name, role, session.id, device, last_seen_at, password <> ''
                      from session join user on user.id = user_id
                      where token_hash = ?1 and expires_at > ?2 and disabled = 0",
                 )?
@@ -333,6 +368,7 @@ pub async fn authenticate(app: &App, token: &str) -> Result<User> {
                         id: row.get(0)?,
                         name: row.get(1)?,
                         role: Role::parse(row.get_ref(2)?.as_str()?),
+                        has_password: row.get(6)?,
                         session: row.get(3)?,
                         device: row.get(4)?,
                     };
@@ -419,6 +455,9 @@ pub fn public_routes() -> Router<App> {
     Router::new()
         .route("/setup", get(setup_state).post(setup))
         .route("/session", post(sign_in))
+        .route("/passkeys/challenge", post(passkeys::public_challenge))
+        .route("/invitation", post(invitations::accept))
+        .route("/invitation/look", post(invitations::look))
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
 
@@ -427,14 +466,21 @@ pub fn routes() -> Router<App> {
         .route("/session", delete(sign_out))
         .route("/me", get(me))
         .route("/me/password", post(change_password))
+        .route("/me/proof", post(prove))
+        .route("/me/passkeys", get(passkeys::list).post(passkeys::add))
+        .route("/me/passkeys/challenge", post(passkeys::challenge))
+        .route("/me/passkeys/{id}", patch(passkeys::rename).delete(passkeys::remove))
         .route("/me/sessions", get(sessions))
         .route("/me/sessions/{id}", delete(end_session))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
 }
 
 pub fn admin_routes() -> Router<App> {
     Router::new()
         .route("/users", get(users).post(add_user))
         .route("/users/{id}", patch(change_user).delete(remove_user))
+        .route("/invitations", get(invitations::list).post(invitations::invite))
+        .route("/invitations/{id}", delete(invitations::remove))
 }
 
 async fn setup_state(State(app): State<App>) -> Result<Response> {
@@ -442,11 +488,50 @@ async fn setup_state(State(app): State<App>) -> Result<Response> {
     Ok(Json(serde_json::json!({ "needed": needed })).into_response())
 }
 
+/// What opens an account from now on.
+enum WayIn {
+    Password { hash: String },
+    Passkey(Registered),
+}
+
+impl WayIn {
+    /// From a form of somebody who has no session yet.
+    async fn new(
+        app: &App,
+        headers: &HeaderMap,
+        password: Option<String>,
+        passkey: Option<NewPasskey>,
+    ) -> Result<Self> {
+        match (password, passkey) {
+            (Some(password), None) => {
+                check_password(&password)?;
+                Ok(Self::Password { hash: app.gate.hash(password).await? })
+            }
+            (None, Some(passkey)) => {
+                Ok(Self::Passkey(passkey.check(&app.gate.challenges, headers, None)?))
+            }
+            _ => Err(Error::BadRequest("choose a password or a passkey")),
+        }
+    }
+
+    /// The last thing of its transaction: see `Registered::add`.
+    fn give(&self, t: &Transaction, gate: &Gate, user: i64) -> Result<()> {
+        match self {
+            Self::Password { hash } => {
+                t.execute("update user set password = ?2 where id = ?1", params![user, hash])?;
+            }
+            Self::Passkey(key) => _ = key.add(t, gate, user)?,
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 struct Setup {
     code: String,
     name: String,
-    password: String,
+    password: Option<String>,
+    passkey: Option<NewPasskey>,
     #[serde(default)]
     device: String,
     #[serde(default)]
@@ -463,21 +548,24 @@ async fn setup(
     let expected = app.gate.setup_code.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let expected = expected.ok_or(Error::Conflict("this server is already set up"))?;
     app.gate.strangers.count(TRY)?;
+    // Before the rest: the page checks the code alone first, with an empty name.
     // Compared by hash, so the time it takes says nothing about the code.
     if hash_token(&text::key(&form.code)) != hash_token(&text::key(&expected)) {
-        return Err(Error::BadRequest("wrong code: it is in the log of the server"));
+        return Err(Error::WrongCode);
     }
     check_name(&form.name)?;
-    check_password(&form.password)?;
-    let hash = app.gate.hash(form.password).await?;
+    let way_in = WayIn::new(&app, &headers, form.password, form.passkey).await?;
+    let gate = Arc::clone(&app.gate);
     let (user, token) = app
         .db
         .write(move |t| {
             if !setup_needed(t)? {
                 return Err(Error::Conflict("this server is already set up"));
             }
-            let id = create_user(t, &form.name, &hash, Role::Admin)?;
-            Ok((id, create_session(t, id, &form.device)?))
+            let id = create_user(t, &form.name, "", Role::Admin)?;
+            let token = create_session(t, id, &form.device)?;
+            way_in.give(t, &gate, id)?;
+            Ok((id, token))
         })
         .await?;
     *app.gate.setup_code.lock().unwrap_or_else(PoisonError::into_inner) = None;
@@ -487,8 +575,10 @@ async fn setup(
 
 #[derive(Deserialize)]
 struct SignIn {
+    #[serde(default)]
     name: String,
-    password: String,
+    password: Option<String>,
+    passkey: Option<Assertion>,
     #[serde(default)]
     device: String,
     /// The phone apps ask for the token itself. The page only gets a cookie,
@@ -502,14 +592,27 @@ async fn sign_in(
     headers: HeaderMap,
     Json(form): Json<SignIn>,
 ) -> Result<Response> {
-    let known = check_credentials(&app, &form.name, form.password).await?;
-    let token = app
-        .db
-        .write(move |t| {
-            known.still_right(t)?;
-            create_session(t, known.user, &form.device)
-        })
-        .await?;
+    let token = match (form.password, form.passkey) {
+        (Some(password), None) => {
+            let known = check_credentials(&app, &form.name, password).await?;
+            let sign_in = move |t: &Transaction| {
+                known.still_right(t)?;
+                create_session(t, known.user, &form.device)
+            };
+            app.db.write(sign_in).await?
+        }
+        (None, Some(passkey)) => {
+            let known = passkeys::recognise(&app, passkey, None).await?;
+            let gate = Arc::clone(&app.gate);
+            let sign_in = move |t: &Transaction| {
+                let token = create_session(t, known.user, &form.device)?;
+                known.still_right(t, &gate)?;
+                Ok(token)
+            };
+            app.db.write(sign_in).await?
+        }
+        _ => return Err(Error::BadRequest("sign in with a password or with a passkey")),
+    };
     signed_in(&app, &headers, token, form.app).await
 }
 
@@ -555,6 +658,8 @@ pub async fn check_credentials(app: &App, name: &str, password: String) -> Resul
 }
 
 async fn verify(app: &App, found: Option<Checked>, password: String) -> Result<Checked> {
+    // An account without a password is like no account at all.
+    let found = found.filter(|found| !found.hash.is_empty());
     let hash = found.as_ref().map_or_else(no_one, |found| found.hash.clone());
     let right = password.len() <= MAX_PASSWORD && app.gate.verify(password, hash).await?;
     found.filter(|_| right).ok_or(Error::WrongPassword)
@@ -594,9 +699,67 @@ async fn me(user: User) -> Json<User> {
     Json(user)
 }
 
+/// The password of somebody who is signed in.
+async fn check_own_password(app: &App, user: &User, password: String) -> Result<Checked> {
+    let (id, owner) = (user.id, user.id.to_string());
+    app.gate.owners.count(&owner)?;
+    let sql = "select id, password from user where id = ?1";
+    let found = app.db.read(move |c| Ok(c.query_row(sql, [id], Checked::read).optional()?)).await?;
+    let known = verify(app, found, password).await?;
+    app.gate.owners.forget(&owner);
+    Ok(known)
+}
+
+#[derive(Deserialize)]
+struct Proof {
+    password: Option<String>,
+    passkey: Option<Assertion>,
+}
+
+/// Before something that opens the account for good, whoever holds a device that
+/// was left open has to show that it is theirs.
+async fn prove(State(app): State<App>, user: User, Json(form): Json<Proof>) -> Result<StatusCode> {
+    let proved = "update session set proved_at = ?2 where id = ?1";
+    match (form.password, form.passkey) {
+        (Some(password), None) => {
+            let known = check_own_password(&app, &user, password).await?;
+            let write = move |t: &Transaction| {
+                known.still_right(t)?;
+                Ok(t.execute(proved, [user.session, now_ms()])?)
+            };
+            app.db.write(write).await?;
+        }
+        (None, Some(passkey)) => {
+            let known = passkeys::recognise(&app, passkey, Some(user.session)).await?;
+            if known.user != user.id {
+                return Err(Error::Passkey);
+            }
+            let gate = Arc::clone(&app.gate);
+            let write = move |t: &Transaction| {
+                t.execute(proved, [user.session, now_ms()])?;
+                known.still_right(t, &gate)
+            };
+            app.db.write(write).await?;
+        }
+        _ => return Err(Error::BadRequest("prove it with a password or with a passkey")),
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn recent_proof(t: &Transaction, session: i64) -> Result<()> {
+    let now = now_ms();
+    // Not after now either: the clock may have been ahead once.
+    let recent: bool = t.query_row(
+        "select exists (select 1 from session where id = ?1 and proved_at > ?2 and proved_at <= ?3)",
+        [session, now - PROOF_MS, now],
+        |row| row.get(0),
+    )?;
+    if recent { Ok(()) } else { Err(Error::Proof) }
+}
+
 #[derive(Deserialize)]
 struct NewPassword {
-    current: String,
+    current: Option<String>,
     new: String,
 }
 
@@ -606,23 +769,33 @@ async fn change_password(
     Json(form): Json<NewPassword>,
 ) -> Result<StatusCode> {
     check_password(&form.new)?;
-    let owner = user.id.to_string();
-    app.gate.owners.count(&owner)?;
-    let sql = "select id, password from user where id = ?1";
-    let found =
-        app.db.read(move |c| Ok(c.query_row(sql, [user.id], Checked::read).optional()?)).await?;
-    let known = verify(&app, found, form.current).await?;
-    app.gate.owners.forget(&owner);
+    let known = if user.has_password {
+        let current = form.current.ok_or(Error::BadRequest("the current password is missing"))?;
+        Some(check_own_password(&app, &user, current).await?)
+    } else {
+        None
+    };
     let hash = app.gate.hash(form.new).await?;
     app.db
         .write(move |t| {
-            known.still_right(t)?;
-            t.execute("update user set password = ?2 where id = ?1", (user.id, hash))?;
-            // Whoever knew the old password is out, except this device.
-            t.execute(
-                "delete from session where user_id = ?1 and id <> ?2",
-                [user.id, user.session],
-            )?;
+            match &known {
+                Some(known) => known.still_right(t)?,
+                None => recent_proof(t, user.session)?,
+            }
+            // Somebody may have given the first password meanwhile.
+            let sql = "update user set password = ?2 where id = ?1 and (?3 or password = '')";
+            if t.execute(sql, params![user.id, hash, known.is_some()])? == 0 {
+                return Err(Error::WrongPassword);
+            }
+            if known.is_some() {
+                // Whoever knew the old password is out, except this device. The passkeys
+                // stay: this person sees them in their list. The invitations that this
+                // account made end in the database.
+                t.execute(
+                    "delete from session where user_id = ?1 and id <> ?2",
+                    [user.id, user.session],
+                )?;
+            }
             Ok(())
         })
         .await?;
@@ -683,6 +856,9 @@ struct Account {
     name: String,
     role: Role,
     disabled: bool,
+    has_password: bool,
+    /// How many.
+    passkeys: i64,
     created_at: i64,
     last_seen_at: Option<i64>,
 }
@@ -690,7 +866,8 @@ struct Account {
 fn account(connection: &Connection, id: Option<i64>) -> Result<Vec<Account>> {
     let mut statement = connection.prepare_cached(
         "select id, name, role, disabled, created_at,
-             (select max(last_seen_at) from session where user_id = user.id)
+             (select max(last_seen_at) from session where user_id = user.id), password <> '',
+             (select count(*) from passkey where user_id = user.id)
          from user where ?1 is null or id = ?1 order by key limit 200",
     )?;
     let rows = statement.query_map([id], |row| {
@@ -699,6 +876,8 @@ fn account(connection: &Connection, id: Option<i64>) -> Result<Vec<Account>> {
             name: row.get(1)?,
             role: Role::parse(row.get_ref(2)?.as_str()?),
             disabled: row.get(3)?,
+            has_password: row.get(6)?,
+            passkeys: row.get(7)?,
             created_at: row.get(4)?,
             last_seen_at: row.get(5)?,
         })
@@ -723,12 +902,19 @@ pub(crate) fn check_new(name: &str, password: &str) -> Result<()> {
     check_password(password)
 }
 
-async fn add_user(State(app): State<App>, Json(form): Json<NewUser>) -> Result<Response> {
+async fn add_user(
+    State(app): State<App>,
+    admin: User,
+    Json(form): Json<NewUser>,
+) -> Result<Response> {
     check_new(&form.name, &form.password)?;
     let hash = app.gate.hash(form.password).await?;
     let mut created = app
         .db
         .write(move |t| {
+            if form.role == Role::Admin {
+                recent_proof(t, admin.session)?;
+            }
             let id = create_user(t, &form.name, &hash, form.role)?;
             account(t, Some(id))
         })
@@ -747,6 +933,7 @@ struct UserChange {
 
 async fn change_user(
     State(app): State<App>,
+    admin: User,
     Path(id): Path<i64>,
     Json(change): Json<UserChange>,
 ) -> Result<Json<Option<Account>>> {
@@ -761,6 +948,10 @@ async fn change_user(
     let mut changed = app
         .db
         .write(move |t| {
+            // Each opens the server to somebody for good.
+            if hash.is_some() || change.role == Some(Role::Admin) {
+                recent_proof(t, admin.session)?;
+            }
             if let Some((name, key)) = name {
                 let sql = "select exists (select 1 from user where key = ?1 and id <> ?2)";
                 if t.query_row(sql, params![key, id], |row| row.get(0))? {
@@ -770,6 +961,10 @@ async fn change_user(
                     "update user set name = ?2, key = ?3 where id = ?1",
                     params![id, name, key],
                 )?;
+            }
+            // Their own account is not one that somebody lost: the passkeys stay.
+            if hash.is_some() && id != admin.id {
+                close(t, id)?;
             }
             t.execute(
                 "update user set role = coalesce(?2, role), disabled = coalesce(?3, disabled),

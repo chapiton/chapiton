@@ -22,6 +22,15 @@ pub enum Error {
     Unauthorized,
     #[error("wrong name or password")]
     WrongPassword,
+    /// Of the first start.
+    #[error("wrong code: it is in the log of the server")]
+    WrongCode,
+    /// The same words whatever is wrong with it.
+    #[error("this passkey is refused")]
+    Passkey,
+    /// The session is right, but it may be somebody else who found the device open.
+    #[error("prove first that it is you")]
+    Proof,
     #[error("too many tries: wait a moment")]
     TooManyTries,
     #[error("not allowed")]
@@ -109,10 +118,10 @@ impl IntoResponse for Error {
         };
         let status = match cause {
             Self::NotFound => StatusCode::NOT_FOUND,
-            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
-            Self::Unauthorized | Self::WrongPassword => StatusCode::UNAUTHORIZED,
+            Self::BadRequest(_) | Self::WrongCode => StatusCode::BAD_REQUEST,
+            Self::Unauthorized | Self::WrongPassword | Self::Passkey => StatusCode::UNAUTHORIZED,
             Self::TooManyTries => StatusCode::TOO_MANY_REQUESTS,
-            Self::Forbidden | Self::UnknownHost => StatusCode::FORBIDDEN,
+            Self::Forbidden | Self::Proof | Self::UnknownHost => StatusCode::FORBIDDEN,
             Self::Conflict(_) | Self::Blocked { .. } | Self::OtherFolder { .. } => {
                 StatusCode::CONFLICT
             }
@@ -134,7 +143,16 @@ impl IntoResponse for Error {
             message = format!("{message}. {places}");
         }
         let mut body = json!({ "error": message });
-        if let Self::Blocked { reason, .. } = self {
+        let reason = match self {
+            Self::Blocked { reason, .. } => Some(reason),
+            // Never for a wrong password: the page then goes back to its first screen.
+            Self::Unauthorized => Some("signed_out"),
+            Self::WrongCode => Some("wrong_code"),
+            Self::Passkey => Some("passkey"),
+            Self::Proof => Some("proof"),
+            _ => None,
+        };
+        if let Some(reason) = reason {
             body["reason"] = json!(reason);
         }
         if let Self::Outside(service, problem) = self {

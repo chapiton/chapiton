@@ -22,7 +22,7 @@ async fn anonymous(server: &Server, method: Method, uri: &str, body: Option<Valu
 #[tokio::test]
 async fn every_address_needs_an_account_and_some_an_administrator() {
     let server = Server::start().await;
-    let public = ["/setup", "/session"];
+    let public = ["/setup", "/session", "/passkeys/challenge", "/invitation", "/invitation/look"];
     let (mut checked, mut admin_only) = (0, 0);
     let methods = [Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE];
     for file in walk(concat!(env!("CARGO_MANIFEST_DIR"), "/src")) {
@@ -109,10 +109,71 @@ async fn the_first_account_needs_the_code_of_the_log() {
 
     let cookie = cookie.split(';').next().unwrap();
     let me = server.send(Method::GET, "/api/v1/me", &[("cookie", cookie)], None).await;
-    assert_eq!(me.json(), json!({ "id": 1, "name": "Zoé", "role": "admin" }));
+    assert_eq!(me.json(), json!({ "id": 1, "name": "Zoé", "role": "admin", "has_password": true }));
 
     assert_eq!(anonymous(&server, Method::POST, setup, form(&code)).await, StatusCode::CONFLICT);
     assert_eq!(accounts::prepare_setup(&server.app).await.unwrap(), None);
+}
+
+/// The page checks the code alone, as its first step.
+#[tokio::test]
+async fn the_code_of_the_log_is_looked_at_before_the_rest() {
+    let server = Server::empty();
+    let code = accounts::prepare_setup(&server.app).await.unwrap().unwrap();
+    let passkey = json!({
+        "credential_id": "", "client_data": "", "authenticator_data": "", "public_key": "",
+        "algorithm": 0, "name": "",
+    });
+    // Nothing of this is right, except the code of the last ones.
+    let ways = [json!({}), json!({ "password": "" }), json!({ "passkey": passkey })];
+    let send = async |code: &str, way: &Value| {
+        let mut form = json!({ "code": code, "name": "" });
+        form.as_object_mut().unwrap().extend(way.as_object().unwrap().clone());
+        server.send(Method::POST, "/api/v1/setup", &[], Some(form)).await
+    };
+    for way in &ways {
+        let wrong = send("AAAA-AAAA", way).await;
+        assert_eq!(wrong.status, StatusCode::BAD_REQUEST);
+        let expected = json!({
+            "error": "wrong code: it is in the log of the server", "reason": "wrong_code",
+        });
+        assert_eq!(wrong.json(), expected, "{way}");
+        let right = send(&code, way).await;
+        assert_eq!(right.status, StatusCode::BAD_REQUEST);
+        assert_eq!(right.json(), json!({ "error": "a name has 1 to 64 characters" }), "{way}");
+    }
+    let mut statuses = Vec::new();
+    for _ in 0..5 {
+        statuses.push(send("AAAA-AAAA", &ways[0]).await.status);
+    }
+    assert_eq!(statuses[3..], [StatusCode::BAD_REQUEST, StatusCode::TOO_MANY_REQUESTS]);
+}
+
+/// The page goes back to its first screen when it reads this word, so nothing else may say it.
+#[tokio::test]
+async fn only_a_session_that_is_missing_or_ended_is_signed_out() {
+    let server = Server::start().await;
+    let me = async |headers: &[(&str, &str)]| {
+        let answer = server.send(Method::GET, "/api/v1/me", headers, None).await;
+        (answer.status, answer.json())
+    };
+    let bearer = format!("Bearer {}", server.listener);
+    let expected = json!({ "error": "sign in first", "reason": "signed_out" });
+    let signed_out = (StatusCode::UNAUTHORIZED, expected);
+    for headers in
+        [("authorization", ""), ("authorization", "Bearer no"), ("cookie", "chapiton=no")]
+    {
+        assert_eq!(me(&[headers]).await, signed_out, "{headers:?}");
+    }
+    assert_eq!(me(&[("authorization", &bearer)]).await.0, StatusCode::OK);
+    let end = "update session set expires_at = 1";
+    server.app.db.write(move |t| Ok(t.execute(end, [])?)).await.unwrap();
+    assert_eq!(me(&[("authorization", &bearer)]).await, signed_out);
+
+    let form = credentials("listener", "wrong password");
+    let wrong = server.send(Method::POST, "/api/v1/session", &[], form).await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(wrong.json(), json!({ "error": "wrong name or password" }));
 }
 
 #[tokio::test]
@@ -253,7 +314,7 @@ async fn a_lost_password_is_replaced_from_the_command_line() {
     let server = Server::start().await;
     let mut connection = Db::connect(&server.dir.path().join("test.db")).unwrap();
     assert!(accounts::reset_password(&mut connection, "nobody").is_err());
-    let password = accounts::reset_password(&mut connection, "Admin").unwrap();
+    let password = accounts::reset_password(&mut connection, "Admin").unwrap().password;
     let me = server.call(&server.admin, Method::GET, "/api/v1/me", None).await.0;
     assert_eq!(me, StatusCode::UNAUTHORIZED);
     let form = credentials("admin", &password);

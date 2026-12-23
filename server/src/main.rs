@@ -161,9 +161,12 @@ fn reset_password(name: Option<String>) -> Outcome {
         return Err(format!("there is no database at {}", path.display()).into());
     }
     let mut connection = Db::connect(&path)?;
-    let password = accounts::reset_password(&mut connection, &name)
+    let accounts::Reset { password, passkeys } = accounts::reset_password(&mut connection, &name)
         .map_err(|error| format!("{name}: {error}"))?;
     println!("New password of {name}: {password}");
+    if passkeys > 0 {
+        println!("Passkeys removed: {passkeys}. Make new ones after signing in.");
+    }
     Ok(())
 }
 

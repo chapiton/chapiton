@@ -262,7 +262,7 @@ async fn nothing_that_runs_comes_in_with_a_backup() {
         let (found, answer) = restore(&server, BROUGHT).await;
         assert_eq!(found.is_success(), status.is_success(), "{sql}: {answer}");
         assert_eq!(one::<i64>(&server, extra).await, 0, "{sql}");
-        change(&server, "insert into session values (9, x'00', 2, '', 0, 0, 0)").await;
+        change(&server, "insert into session values (9, x'00', 2, '', 0, 0, 0, 0)").await;
         assert_eq!(content_of(&server).await, before, "{sql}");
     }
 }
@@ -337,7 +337,7 @@ async fn a_copy_is_whole_while_the_server_writes_and_has_no_device() {
         &server,
         "insert into setting values ('written', '1');
          with recursive n (i) as (select 1 union all select i + 1 from n where i < 500)
-         insert into session select 10 + i, randomblob(32), 2, 'tablette du salon ' || i, 0, 0, 9e15
+         insert into session select 10 + i, randomblob(32), 2, 'tablette du salon ' || i, 0, 0, 9e15, 0
              from n;",
     )
     .await;
