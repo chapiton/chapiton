@@ -1,4 +1,6 @@
 # Copy this file into an empty folder, change the line of the books, then: docker compose up -d
+# With this name, the accounts and the positions are found again even if you rename the folder.
+name: chapiton
 services:
   chapiton:
     image: ghcr.io/chapiton/chapiton:0.1.0
@@ -22,7 +24,7 @@ services:
       # The names that you type in the browser, such as "nas.local, books.example.org". An address needs nothing here.
       CHAPITON_HOSTS: ""
     restart: unless-stopped
-    # It takes about 15 MB. The rest is for large pictures, and for the files that the system keeps at hand.
+    # It needs about 15 MB. The rest is for large pictures, and for the files that the system keeps at hand.
     mem_limit: 128m
     read_only: true
     cap_drop: [ALL]
