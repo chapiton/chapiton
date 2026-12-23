@@ -6,6 +6,7 @@
 use std::{
     collections::HashSet,
     future::Future,
+    io,
     path::{Path, PathBuf},
     pin::pin,
     sync::Arc,
@@ -49,6 +50,7 @@ use serde_json::Value;
 use tokio::{
     fs::{self, OpenOptions},
     io::{AsyncWriteExt, BufWriter},
+    sync::Semaphore,
     task::JoinSet,
 };
 
@@ -60,7 +62,7 @@ use super::{
     public::{self, MAX_REDIRECTIONS},
     settings::{Access, Secret, access, save_key},
     short,
-    torrent::{Source, check_hash},
+    torrent::{self, Source, check_hash},
 };
 use crate::{
     Error, Result,
@@ -72,6 +74,8 @@ const SERVICE: Service = Service::Torbox;
 const TAG: &str = "chapiton";
 /// They are written in the address, which may not be too long.
 const ITEMS_IN_A_CALL: usize = 100;
+/// Downloads that are asked for at the same time.
+const AT_ONCE: usize = 10;
 /// Where to look for a torrent that was just sent.
 const NEWEST: usize = 20;
 /// More than this, in seconds, means that nobody knows.
@@ -382,24 +386,19 @@ struct OnDisk(PathBuf);
 
 impl OnDisk {
     async fn write(path: PathBuf, content: &[u8]) -> Result<Self> {
-        // The server may have been killed before it removed the last one.
-        let _ = fs::remove_file(&path).await;
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&path).await?;
         let on_disk = Self(path);
-        file.write_all(content).await?;
-        file.flush().await?;
+        torrent::write(&on_disk.0, content).await?;
         Ok(on_disk)
     }
 }
 
 impl Drop for OnDisk {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_file(&self.0) {
-            tracing::warn!(%error, "a torrent file stays on the disk");
+        match std::fs::remove_file(&self.0) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                tracing::warn!(%error, "a torrent file stays on the disk");
+            }
+            _ => {}
         }
     }
 }
@@ -452,8 +451,8 @@ async fn take_back(api: &Api, left: &mut Vec<Left>) {
     }
 }
 
-/// They are asked for at the same time: one that TorBox says nothing about takes
-/// as long as a program may take, and does not hold the others back.
+/// Several are asked for at the same time: one that TorBox says nothing about
+/// takes as long as a program may take, and does not hold the others back.
 pub(super) async fn states(app: &App, ids: &[String]) -> Result<Vec<Said>> {
     let api = Arc::new(Api::of(app).await?);
     let numbers: Vec<_> = ids.iter().filter_map(|id| number(id)).collect();
@@ -461,11 +460,15 @@ pub(super) async fn states(app: &App, ids: &[String]) -> Result<Vec<Said>> {
     for some in numbers.chunks(ITEMS_IN_A_CALL) {
         items.extend(api.list(some, some.len()).await?);
     }
-    let mut asked = JoinSet::new();
+    let (mut asked, places) = (JoinSet::new(), Arc::new(Semaphore::new(AT_ONCE)));
     for (at, id) in ids.iter().enumerate() {
         let known = items.iter().find(|item| item.id.is_some() && item.id == number(id));
         let (api, id, known) = (Arc::clone(&api), id.clone(), known.cloned());
-        asked.spawn(async move { (at, download(&api, &id, known).await) });
+        let places = Arc::clone(&places);
+        asked.spawn(async move {
+            let _place = places.acquire_owned().await;
+            (at, download(&api, &id, known).await)
+        });
     }
     let mut answers = vec![Err(Problem::NoAnswer); ids.len()];
     while let Some(ended) = asked.join_next().await {

@@ -23,6 +23,8 @@ library, and that a small home machine does not notice.
 ## Reliability
 
 - **One writer.** Every write goes through one thread, in a transaction. There is no "database is locked".
+- **A migration that was published is never changed: a new one is added.** Somebody has a database made with it, where
+  it never runs again. A test holds the hash of each.
 - **A panic fails one request, not the server.** Panics unwind, the write is rolled back, the reader returns to its pool.
 - **Unknown domain names are refused**, so that another site cannot read the API through the browser of a user.
 - **No HTTP answer hides an error.** An unknown API path is a 404 in JSON, never the web page.
@@ -217,8 +219,8 @@ What must stay true:
   folder of its own only says where it is, so its files are read too.
 - **A private torrent does not go to TorBox**, whose servers would use the account of the person on the tracker. The
   caller of `add` has to say that an administrator allowed it, for the tracker of this very torrent.
-- **A program may fail on one download and not on the others** (`Said`). TorBox is asked for all of them at the same
-  time: one that it says nothing about takes as long as an answer may take, and holds no other back.
+- **A program may fail on one download and not on the others** (`Said`). TorBox is asked for ten of them at a time: one
+  that it says nothing about takes as long as an answer may take, and does not hold the others back.
 - **What waits in the queue of TorBox is only removed if it was not there before**: a person may have put it there.
 - **What TorBox receives gets its tag, or is taken back**, whatever fails in between and even if nobody waits any more.
   What cannot be taken back at once is tried again by the next `add`, until the server stops.
@@ -320,11 +322,24 @@ into the library. `people.rs` and `admin.rs` are the addresses.
 - **What nobody wants leaves its program, except what qBittorrent has whole**: it goes on giving it to others, and
   `kept_files` tells the administrator where it is. Only an administrator has it removed, by naming the release that
   they saw. A page that stayed open cannot speak about the one that came after.
+- **What its program does not remove is told after a day** (`flow::stays_there`): TorBox may say nothing about one
+  download for ever. It gets a line in `kept_files` too, and is not asked about any more. So does what stays in a
+  program that was taken out of the settings. While a program does not answer at all, nothing is said: what nobody
+  wants is removed when it is back.
 - **A restore removes nothing.** What was leaving in the backup may have been asked for again since, and only the
   content that was replaced knew it. So `prepare` marks it (`flow::keep_what_was_leaving`): it stays in its program,
   whole or not, and in `kept_files`. The rest goes on from the backup. At worst a book is fetched twice.
 - **A restore takes back every permission to send private torrents to TorBox** (`settings::take_permissions_back`): it
   may have been withdrawn since, and the owner can lose their account for ever. What TorBox has is only followed.
+- **A torrent file is fetched once for all the attempts** (`requests/torrents.rs`), because a tracker counts each fetch
+  and the owner is the one who is punished. Nothing is fetched while none of the programs that may have it answers, nor
+  if the release is private and only TorBox is left without the permission. TorBox does not say how many places are
+  free, and takes a torrent that it knows already even if there are none: only an attempt tells it, with the file that
+  was kept.
+- **A kept file holds the passkey of the owner**: it is in `torrents/` of the data folder (0600), and not in the
+  database, because a backup is a copy of the database. Its name is made of the release, its tracker and whether it is
+  private, so that the rule of another tracker never serves for it. The look at the downloads removes those that no
+  search needs any more.
 - **The rule of a tracker is read just before TorBox is asked**, not before Prowlarr gave the torrent or while
   qBittorrent says no, which may take minutes: a permission that is withdrawn meanwhile is not used. Accepted: one that
   is withdrawn while Chapiton already talks to TorBox comes too late.
@@ -348,8 +363,9 @@ into the library. `people.rs` and `admin.rs` are the addresses.
   one of them. Somebody who asks later only reads that the book is refused.
 - **No request waits for ever without an administrator who knows it.** `moved_at` is when it last went on: to another
   step, or with more of its download. What stands still for `stalled_hours` is in the list `to_do`, whatever the reason:
-  a program that was taken away, a torrent that never has its turn, or a book that nobody has. It goes on by itself all
-  the same. `retry` takes it to another program if its own is not set any more.
+  a program that was taken away, a torrent that never has its turn, a book that nobody has, or one whose job waits for
+  the only heavy place. It goes on by itself all the same. `retry` takes it to another program if its own is not set any
+  more.
 - `reason` is a word that the page turns into a sentence. `detail` is only for an administrator.
 
 ## Moving in from Audiobookshelf

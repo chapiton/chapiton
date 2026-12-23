@@ -49,12 +49,14 @@ pub const BY_STATE: &str = list_sql!(
 
 /// Those that wait for an administrator. A doubt is looked for again by itself.
 /// What stood still for too long is there whatever the reason: since before ?4, or
-/// after ?5 if the clock was ahead. One that a job works on may need hours, and
-/// has no date.
+/// after ?5 if the clock was ahead. One that a job works on may need hours: only
+/// what has a date, or a job that waits for its turn, counts.
 pub const TO_DO: &str = list_sql!(
     "where state not in ('done', 'refused') and left_at is null
          and (state in ('asked', 'stopped') or reason = 'doubtful'
-             or (state = 'downloading' or next_at is not null)
+             or (state = 'downloading' or next_at is not null
+                     or state = 'shelving' and exists (select 1 from job where state = 'queued'
+                         and kind = 'request.shelve' and key = cast(request.id as text)))
                  and moved_at not between ?4 and ?5)
          and (updated_at, id) < (?1, ?2) order by updated_at desc, id desc limit ?3"
 );

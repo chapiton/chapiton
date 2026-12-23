@@ -15,6 +15,7 @@ mod flow;
 mod folders;
 mod people;
 mod settings;
+mod torrents;
 
 use std::{
     path::Path,
@@ -137,6 +138,8 @@ struct Shared {
     /// Held while a program receives a torrent or loses one: the same torrent
     /// may be wanted again while it leaves.
     programs: Mutex<()>,
+    /// Held while a kept torrent is written, read or removed.
+    torrents: Mutex<()>,
 }
 
 impl Requests {
