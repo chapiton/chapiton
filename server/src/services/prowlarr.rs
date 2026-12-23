@@ -67,6 +67,8 @@ pub struct Found {
     pub silent: Vec<String>,
     /// Those that limit the account of the owner. Nobody asks them for now.
     pub limited: Vec<(Indexer, Pause)>,
+    /// All of them, also those that nobody asked.
+    pub listed: Vec<Indexer>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -188,8 +190,10 @@ pub async fn search(app: &App, query: &str, patience: Duration) -> Result<Found>
     }
     let places = Arc::new(Semaphore::new(AT_ONCE));
     let mut searches = JoinSet::new();
-    let mut found = Found { releases: Vec::new(), silent: Vec::new(), limited: Vec::new() };
-    let (indexers, known) = (read_indexers(app, &access).await?, limits::all(app).await?);
+    let (listed, known) = (read_indexers(app, &access).await?, limits::all(app).await?);
+    let indexers = listed.clone();
+    let (releases, silent, limited) = (Vec::new(), Vec::new(), Vec::new());
+    let mut found = Found { releases, silent, limited, listed };
     for indexer in indexers.into_iter().filter(|indexer| indexer.enabled) {
         let known = known.get(&indexer.id);
         if let Some(pause) = known.and_then(|known| known.pause(0)) {

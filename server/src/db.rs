@@ -313,7 +313,7 @@ mod tests {
         "e9218f727f2cfa99cc3ed5a82d203a6d1ea8d7271e93dd6e5c261748f193cc7c",
         "046b7fb1ae6726aac134d2cd0258e23a2bf36c7ca093a251a98253b548f901de",
         "6fa447f32ed8471d69d70ea9839daa8db01be77de18a8b47af2a453106d53257",
-        "9435a98e23b814de831ff7f5a2b2fa5752ba699be0b3a6d61a06ba9d90b5772b",
+        "4341314deacec42d3e27852e1b62a5636f39936cb88ede01d32e46334328f3df",
     ];
 
     /// Somebody has a database made with it, and it never runs there again.
@@ -324,5 +324,23 @@ mod tests {
             hashes, HASHES,
             "never change a migration that was published: add a new one, with its line here"
         );
+    }
+
+    /// A private torrent that a search found before is still one of its site.
+    #[test]
+    fn the_releases_of_before_have_their_site() -> Result<()> {
+        let mut connection = Connection::open_in_memory()?;
+        migrate(&mut connection, 8)?;
+        connection.pragma_update(None, "foreign_keys", false)?;
+        let found =
+            "insert into found_release (request_id, release_key, rank, title, size, indexer,
+                 indexer_id, private, link, verdict, reasons)
+             values (3, 'a', 0, '', 0, 'Harbour', 2, 1, '', 'good', '')";
+        connection.execute(found, [])?;
+        migrate(&mut connection, 9)?;
+        let site: (String, i64, i64, String, bool) =
+            connection.query_row("select * from release_site", [], |row| row.try_into())?;
+        assert_eq!(site, ("a".to_owned(), 3, 2, "Harbour".to_owned(), true));
+        Ok(())
     }
 }

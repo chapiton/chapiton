@@ -356,10 +356,14 @@ into the library. `people.rs` and `admin.rs` are the addresses.
 - **The rule of a tracker is read just before TorBox is asked**, not before Prowlarr gave the torrent or while
   qBittorrent says no, which may take minutes: a permission that is withdrawn meanwhile is not used. Accepted: one that
   is withdrawn while Chapiton already talks to TorBox comes too late.
-- **Prowlarr is asked just before TorBox gets a torrent of a public site**: the site may be private since the search,
-  and a magnet never tells it. Another name for the same number counts as private too. If nobody knows it now, because
-  Prowlarr does not answer or the site is gone from it, the request waits. A torrent that was on a private site stays
-  private for its request, even if another site has it later.
+- **A private torrent belongs to each private site that has it.** Two sites that say the same info hash share the key of
+  a release, and only the best place to get it is kept. So `release_site` knows every site that had it in a search of an
+  open request, and TorBox gets it only if an administrator allowed it for each private one (`sites.rs`, the one place
+  that decides). Once private stays private. A torrent that was read is also known by its own info hashes, because
+  another site may have a magnet of it under another key.
+- **Prowlarr is asked just before TorBox gets a torrent of a public site**, about all the public sites that had it: one
+  may be private since the search, and a magnet never tells it. Another name for the same number counts as private too.
+  If Prowlarr does not answer, or the site that gives the torrent is gone from it, the request waits.
 - **Accepted: one release may be in both programs** if the server dies between the answer of TorBox and the database,
   and the permission for TorBox goes at that moment: qBittorrent is asked next. The one in TorBox stays there
   until the owner of the account removes it.

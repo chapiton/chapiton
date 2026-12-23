@@ -22,6 +22,7 @@ use super::{
     editions, folders,
     settings::{self, Rule},
     shelve::{Shelved, Trust},
+    sites::{self, Site},
     torrents,
 };
 use crate::{
@@ -218,6 +219,7 @@ fn stop(t: &Transaction, id: i64, reason: &str, detail: &Value) -> Result<()> {
 /// The book is in the library. What was found for it is of no use any more.
 fn done(t: &Transaction, id: i64, item: i64) -> Result<()> {
     t.prepare_cached("delete from found_release where request_id = ?1")?.execute([id])?;
+    t.prepare_cached("delete from release_site where request_id = ?1")?.execute([id])?;
     t.prepare_cached(
         "update request set state = ?2, reason = '', detail = 'null', failures = 0, next_at = null,
              item_id = ?3, updated_at = ?4
@@ -439,9 +441,8 @@ struct Found {
     key: String,
     title: String,
     size: i64,
-    indexer: String,
-    indexer_id: i64,
-    private: bool,
+    /// The one that gives it now.
+    site: Site,
     link: Link,
     info_hash: Option<String>,
     /// How many times its site was limited when it was asked for this one.
@@ -693,9 +694,7 @@ fn next(
         key: row.get(0)?,
         title: row.get(1)?,
         size: row.get(2)?,
-        indexer: row.get(3)?,
-        indexer_id: row.get(4)?,
-        private: row.get(5)?,
+        site: Site { name: row.get(3)?, id: row.get(4)?, private: row.get(5)? },
         link: serde_json::from_str(row.get_ref(6)?.as_str().map_err(rusqlite::Error::from)?)?,
         info_hash: row.get(7)?,
         limits: row.get(8)?,
@@ -709,9 +708,10 @@ async fn look(app: &App, request: &Request) -> Result<Looked> {
     let asin = request.asin.clone();
     let refused = Arc::new(app.db.read(move |c| refused(c, &asin)).await?);
     let (mut all, mut looked) = (Vec::new(), Looked { is_sure: true, limited: None });
-    let mut unasked = Vec::new();
+    let (mut unasked, mut sites) = (Vec::new(), Vec::new());
     for query in &queries {
         let found = prowlarr::search(app, query, prowlarr::PATIENCE).await?;
+        sites.extend(found.releases.iter().map(|one| (one.key.clone(), Site::of(one))));
         looked.is_sure &= found.silent.is_empty();
         for (indexer, pause) in found.limited {
             unasked.push(indexer.id);
@@ -737,7 +737,12 @@ async fn look(app: &App, request: &Request) -> Result<Looked> {
             ranked.truncate(MAX_FOUND);
             looked.is_sure &= !ranked.is_empty();
             let id = request.id;
-            app.db.write(move |t| store(t, id, &ranked, &unasked)).await?;
+            app.db
+                .write(move |t| {
+                    store(t, id, &ranked, &unasked)?;
+                    sites::learn(t, id, &sites, &found.listed)
+                })
+                .await?;
             break;
         }
     }
@@ -770,7 +775,7 @@ fn queries(book: &Metadata) -> Vec<String> {
 }
 
 /// The same torrent may be on several sites. If one of them is private, it is a
-/// private one, whatever the others say.
+/// private one, whatever the others say. `sites` knows all of them.
 fn one_of_each(releases: Vec<Release>) -> Vec<Release> {
     let mut places = HashMap::<String, usize>::new();
     let mut all = Vec::<Release>::with_capacity(releases.len());
@@ -812,21 +817,21 @@ fn store(
             json!(unasked).to_string()
         ],
     )?;
-    // The same torrent may be on a private site that was not asked now: it stays a
-    // private one.
+    // What is written of a site is all of the same one. If another one had this torrent
+    // before, only `sites` still knows it.
     let mut insert = t.prepare_cached(
         "insert into found_release (request_id, release_key, rank, title, size, indexer, indexer_id,
              private, seeders, link, verdict, reasons, info_hash)
          values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          on conflict do update set rank = excluded.rank, title = excluded.title,
              size = excluded.size, indexer = excluded.indexer, indexer_id = excluded.indexer_id,
-             private = max(private, excluded.private), seeders = excluded.seeders,
-             link = excluded.link,
+             private = excluded.private, seeders = excluded.seeders, link = excluded.link,
+             limits = iif(indexer_id = excluded.indexer_id, limits, 0),
              verdict = excluded.verdict, reasons = excluded.reasons,
              info_hash = coalesce(info_hash, excluded.info_hash)",
     )?;
     for (rank, one) in ranked.iter().enumerate() {
-        let release = &one.release;
+        let (release, site) = (&one.release, Site::of(&one.release));
         let verdict = match one.verdict {
             Verdict::Good => "good",
             Verdict::Doubtful => "doubtful",
@@ -838,9 +843,9 @@ fn store(
             rank as i64,
             release.title,
             release.size,
-            release.indexer,
-            release.indexer_id,
-            release.private || release.link.private,
+            site.name,
+            site.id,
+            site.private,
             release.seeders,
             serde_json::to_string(&release.link)?,
             verdict,
@@ -859,7 +864,7 @@ fn store(
 
 /// The rule of the tracker of a release, and those of its programs that are set.
 async fn programs_of(app: &App, found: &Found) -> Result<(Rule, Vec<Program>)> {
-    let rule = settings::rule(app, &found.indexer, found.indexer_id, found.private).await?;
+    let rule = settings::rule(app, &found.site.name, found.site.id, found.site.private).await?;
     let mut programs = Vec::new();
     for program in rule.programs.iter().copied() {
         if is_set(app, program.service()).await? {
@@ -872,11 +877,10 @@ async fn programs_of(app: &App, found: &Found) -> Result<(Rule, Vec<Program>)> {
 /// Those that may have this release now, in their order.
 fn allowed(
     found: &Found,
-    rule: &Rule,
     mut programs: Vec<Program>,
-    is_private: bool,
+    torbox: Option<PrivateToTorbox>,
 ) -> Vec<Program> {
-    if is_private && private_to_torbox(rule) == PrivateToTorbox::Refused {
+    if torbox.is_none() {
         programs.retain(|program| *program != Program::Torbox);
     }
     // Those before the one that was asked said no. If TorBox was asked and may
@@ -899,7 +903,9 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
         return not_set(&rule);
     }
     // A tracker counts each fetch: what is known now is not learned with one.
-    let programs = allowed(&found, &rule, set, found.private);
+    let (id, keys) = (request.id, vec![found.key.clone()]);
+    let sites = app.db.read(move |c| sites::of(c, id, &keys)).await?;
+    let programs = allowed(&found, set, sites::torbox(app, &found.site, &sites).await?);
     if programs.is_empty() {
         return Ok(PRIVATE);
     }
@@ -914,21 +920,30 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
     if set.is_empty() {
         return not_set(&rule);
     }
-    let mut is_private = torrent.is_private() || found.private;
-    let programs = allowed(&found, &rule, set, is_private);
+    // What only the file tells counts for this site, and whatever the key of the
+    // release: another site may have the same torrent, and only a magnet of it.
+    let here = Site { private: torrent.is_private() || found.site.private, ..found.site.clone() };
+    let (site, mut keys) = (here.clone(), torrent.hashes().to_vec());
+    keys.push(found.key.clone());
+    let learned = app.db.write(move |t| {
+        keys.iter().try_for_each(|key| sites::add(t, id, key, &site))?;
+        sites::of(t, id, &keys)
+    });
+    let sites = learned.await?;
+    let programs = allowed(&found, set, sites::torbox(app, &here, &sites).await?);
     let Some(last) = programs.last().copied() else { return Ok(PRIVATE) };
     let mut refusal = None;
     for program in programs {
-        if program == Program::Torbox && !is_private {
-            match is_private_now(app, request, &found).await? {
-                Some(now) => is_private = now,
-                None => return Ok(Step::Ended),
+        let mut private = PrivateToTorbox::Refused;
+        if program == Program::Torbox {
+            let Some(sites) = sites_now(app, request, &here, sites.clone()).await? else {
+                return Ok(Step::Ended);
+            };
+            // The program before may have taken a minute to say no.
+            match sites::torbox(app, &here, &sites).await? {
+                Some(answer) => private = answer,
+                None => continue,
             }
-        }
-        // The one before may have taken a minute to say no.
-        let private = private_to_torbox(&programs_of(app, &found).await?.0);
-        if program == Program::Torbox && is_private && private == PrivateToTorbox::Refused {
-            continue;
         }
         match add(app, request, &found, program, &torrent, private).await? {
             Added::Ended => return Ok(Step::Ended),
@@ -949,24 +964,36 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
     }
 }
 
-/// The site of a public release may have become private since the search, and
-/// nothing in a magnet tells it. `None` if nobody knows it now: the request waits.
-async fn is_private_now(app: &App, request: &Request, found: &Found) -> Result<Option<bool>> {
-    let sites = match prowlarr::indexers(app).await {
-        Ok(sites) => sites,
+/// A public site may have become private since the search, and nothing in a magnet
+/// tells it. `None` if nobody knows it now of this one: the request waits.
+async fn sites_now(
+    app: &App,
+    request: &Request,
+    here: &Site,
+    mut sites: Vec<Site>,
+) -> Result<Option<Vec<Site>>> {
+    if here.private && sites.iter().all(|site| site.private) {
+        return Ok(Some(sites));
+    }
+    let listed = match prowlarr::indexers(app).await {
+        Ok(listed) => listed,
         Err(Error::Outside(service, problem)) => {
             not_now(app, request, service, problem).await?;
             return Ok(None);
         }
         Err(error) => return Err(error),
     };
-    let Some(site) = sites.iter().find(|site| site.id == found.indexer_id) else {
-        let detail = json!({ "tracker": found.indexer, "problem": Problem::Gone });
+    if !here.private && !listed.iter().any(|one| one.id == here.id) {
+        let detail = json!({ "tracker": here.name, "problem": Problem::Gone });
         try_later(app, request, "tracker", detail).await?;
         return Ok(None);
-    };
-    // With another name it may be another site.
-    Ok(Some(site.private || site.name != found.indexer))
+    }
+    for site in &mut sites {
+        // With another name it may be another site. A doubt is private.
+        site.private |=
+            !listed.iter().any(|one| one.id == site.id && one.name == site.name && !one.private);
+    }
+    Ok(Some(sites))
 }
 
 /// The torrent of a release, or why this is over for now. A file is fetched once,
@@ -978,7 +1005,7 @@ async fn fetch(
     programs: &[Program],
 ) -> Result<std::result::Result<Torrent, Step>> {
     let is_file = matches!(found.link.place, Place::Prowlarr { .. });
-    let name = torrents::name(&found.key, &found.indexer, found.indexer_id, found.private)?;
+    let name = torrents::name(&found.key, &found.site.name, found.site.id, found.site.private)?;
     if is_file {
         let hash = found.info_hash.as_deref();
         if let Some(torrent) = torrents::read(app, &name, found.link.private, hash).await? {
@@ -1030,7 +1057,7 @@ async fn limited(app: &App, request: &Request, found: &Found, pause: Pause) -> R
         app.db.write(move |t| Ok(t.execute(sql, params![id, key, limits])?)).await?;
         until += later(limits);
     }
-    Ok(Limited { tracker: found.indexer.clone(), problem, until })
+    Ok(Limited { tracker: found.site.name.clone(), problem, until })
 }
 
 /// That of the first one, if none of them works.
@@ -1043,16 +1070,6 @@ async fn trouble_of_all(app: &App, programs: &[Program]) -> Result<Option<Unusab
         }
     }
     Ok(first)
-}
-
-/// The one place that decides it, from what an administrator said about the
-/// tracker of this very release.
-fn private_to_torbox(rule: &Rule) -> PrivateToTorbox {
-    if rule.private_to_torbox {
-        PrivateToTorbox::AllowedByAdministrator
-    } else {
-        PrivateToTorbox::Refused
-    }
 }
 
 /// Either the release is bad, or the program does not work now.
@@ -1194,8 +1211,8 @@ fn begin(
                 remote,
                 release.key,
                 release.title,
-                release.indexer,
-                release.private,
+                release.site.name,
+                release.site.private,
                 release.size,
                 now
             ],

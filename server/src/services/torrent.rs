@@ -75,7 +75,7 @@ impl Torrent {
         &self.hashes[0]
     }
 
-    pub(super) fn hashes(&self) -> &[String] {
+    pub fn hashes(&self) -> &[String] {
         &self.hashes
     }
 

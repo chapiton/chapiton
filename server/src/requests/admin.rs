@@ -305,7 +305,10 @@ fn found(connection: &Connection, id: i64) -> Result<Releases> {
         .optional()?
         .ok_or(Error::NotFound)?;
     let mut statement = connection.prepare_cached(
-        "select release_key, title, size, indexer, private, seeders, verdict, reasons,
+        "select release_key, title, size, indexer,
+             private or exists (select 1 from release_site as site
+                 where site.release_key = found.release_key and site.private),
+             seeders, verdict, reasons,
              (select reason from refused_release as refused
                  where asin = ?2 and refused.release_key = found.release_key),
              exists (select 1 from download where request_id = ?1

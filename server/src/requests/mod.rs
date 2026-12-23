@@ -15,6 +15,7 @@ mod flow;
 mod folders;
 mod people;
 mod settings;
+mod sites;
 mod torrents;
 
 use std::{
