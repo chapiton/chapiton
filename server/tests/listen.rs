@@ -327,6 +327,26 @@ async fn a_file_stops_for_whoever_is_signed_out() {
     }
 }
 
+/// A cut is worse than a look that comes late.
+#[tokio::test]
+async fn a_file_is_not_cut_for_another_reason() {
+    let (mut server, _disk) = start_with_files().await;
+    for (look, change) in [
+        // Nobody looks before it is time.
+        (Duration::from_secs(60), "update user set disabled = 1 where id = 2"),
+        // The database is in trouble.
+        (Duration::ZERO, "alter table session rename to elsewhere"),
+    ] {
+        server.app.patience.look = look;
+        let mut body = play(&server).await;
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        run(&server, change, params![]).await;
+        let rest = body.collect().await.expect(change).to_bytes();
+        assert_eq!(first.len() + rest.len(), 100_000, "{change}");
+        run(&server, "update user set disabled = 0", params![]).await;
+    }
+}
+
 /// Up to 16 pieces wait in memory for a client that reads slowly.
 #[tokio::test]
 async fn a_file_is_sent_in_small_pieces() {
