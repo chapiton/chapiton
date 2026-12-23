@@ -23,3 +23,10 @@ export function remember(
 	else people.push({ id, name, ...more });
 	write('people', people);
 }
+
+/** On this device only: the account is not touched. */
+export const forget = (id: number) =>
+	write(
+		'people',
+		known().filter((person) => person.id !== id)
+	);

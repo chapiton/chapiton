@@ -10,7 +10,7 @@ declare global {
 		/** A step inside of a page: the browser goes back through them. Not with
 		 * `shallow`: the way back would then keep the page that came after. */
 		interface PageState {
-			step?: 'account' | 'password' | 'form' | 'link';
+			step?: 'account' | 'password' | 'form' | 'names' | 'link';
 		}
 	}
 }
