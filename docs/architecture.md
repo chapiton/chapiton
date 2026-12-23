@@ -113,6 +113,18 @@ library, and that a small home machine does not notice.
   ISBN, or another title with another duration. That one is new, and the old one is missing with its positions. **Titles
   are compared as a whole.** No rule tells a note, "(version longue)", from what makes another book, "(1 of 5)".
 - **A scan never deletes a book.** Without its files it is missing, and it waits for them.
+- **A folder of a library is recognised, not guessed.** `shelve` leaves a hidden file with a number in it,
+  `.chapiton-library`, before the first book that it writes. The scan puts this number in the database (`folder.{id}` in
+  `setting`), always after the file, so that a crash never leaves a number without its file. From then on the folder is
+  the right one if it has the number, even with nothing else in it. If not, its disk is away or is another one: no book
+  is missing, and nothing is written (`scan/identity.rs`).
+- The file goes with the folder to a new disk. A number that the database does not know is learned, for a backup from
+  before it. A folder without a number, because Chapiton only reads it, has one sign: empty, its disk may be away. A
+  number alone is as good as nothing there: it may be under the disk. Only a file has a number, not a link or a pipe.
+- The scan then says `folder_empty` or `folder_unknown`. After a copy without the hidden files, or when somebody emptied
+  the folder, an administrator accepts it as it is with `POST /libraries/{id}/accept`. The database takes the number of
+  the folder, or a new one is written. A mistake loses nothing: the books are missing until the right disk is back and
+  is accepted.
 - **A refusal of the disk says nothing about a file.** What is known stays, and the next scan reads it again. The
   readers of tags take an error for the end of the file, so they read through `Source`, which remembers it.
 - **A folder is left alone while it changes.** Dates of less than a minute, of its files or of the folder itself, put it
@@ -120,7 +132,8 @@ library, and that a small home machine does not notice.
 - A link is followed only if it leads to the same library folder. `GET /files/{id}` has the same rule.
 - The scan never enters the data folder of the server, and a library cannot be in it.
 - **A tag may say anything.** What one file may take has a limit before it is read: bytes, number of chapters, points of
-  a picture. A few hundred kB can ask for gigabytes.
+  a picture. A few hundred kB can ask for gigabytes. `lofty` keeps every tag of a FLAC or of an Ogg file, so their
+  number is read before (`scan/comments.rs`). Above 5,000 the book stays, with the name of its folder.
 - **One picture takes 24 MiB at most, one picture at a time.** What the decoder will keep and draw is counted before it
   starts, and a test measures the worst files. One of 470 kB went over its points a hundred times, which took 25
   seconds. The 24 MiB are above the budget on purpose: everybody sees a missing cover every day, and nobody sees a peak
@@ -230,17 +243,27 @@ only `Good` is taken without a person.
   the title, without a mark between them, it makes another title. So there is no list of what tells two books apart:
   nobody could finish it. A new word in the dictionary must be one that no title depends on, or always make a doubt, or
   be a `Genre`: "[Policier]" is one, "Le Vent policier" is another title. When the subtitle of the book is a genre,
-  another genre is a doubt.
+  another genre is a doubt. "Roman" and "Fiction" say too little for that: they are only a `Label`.
 - **Small words count like the others**: "Le Jour de la nuit" is not "Le Jour et la nuit", and one author may write "Une
   nuit" and "La Nuit". They are only left out between the name of a series and the rest of a title: "Zoé Marin à l'école"
   is also "Zoé Marin 1 - L'école".
 - A number is a volume, a part, or a doubt. The catalogue writes it in the title, in the subtitle or in the series:
-  `Book` finds it in all three. Two years ("1939-1949") tell which book it is, one year does not.
+  `Book` finds it in all three. Two years ("1939-1949") tell which book it is, one year does not. A number that
+  is not 1 must also be in the release when the title does not tell the volume by itself: it stands beside the title ("Le
+  Phare, tome 2") or the title is the name of the series ("Le Phare : La Trilogie du Phare 2"). "Le Phare" alone is how
+  people write the first volume. But "Le Jour de sel (Les Marées 2)" is enough without its number. What stands behind the
+  series ("The Lantern 2: A Story of Salt") may be the subtitle of all the volumes: a release that names the series
+  needs the number too.
+- What the catalogue writes behind the name of a series may be a title or a subtitle. "A Thriller" is a subtitle. For the
+  others, a release that only says "The Lantern" is a doubt when the book may be the first volume.
+- "61 Hours", "1793" and "128 kbps" are words like the others in the title of the catalogue. In a release, the title of
+  the book is looked for first, and what is left may say how the release was made.
 - A book that is several volumes is always a doubt: nobody writes in the same way which volumes it holds.
 - The language is what the title names, else the one of its technical words ("lu par"), else the one of the site. But
   Prowlarr says "en-US" for the sites that hold every language. There, what says nothing is in English, unless its title
   or the other releases of the site show that it may not be.
-- A size is only judged against the duration of the catalogue, never by itself.
+- A size is only judged against the duration of the catalogue, never by itself. So is a duration in a title: "Zoé Marin -
+  61 Hours" may be another book, and is a doubt unless "Zoé Marin" is known to last about as long.
 
 ## From a download to the library
 

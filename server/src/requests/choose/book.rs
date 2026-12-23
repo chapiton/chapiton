@@ -4,7 +4,7 @@ use std::{cmp::Reverse, ops::Range};
 
 use super::{
     title::{Kind, Mark, Number, Role, Text, Word, join, split},
-    words::{ARTICLES, DICTIONARY, ENGLISH, JOINERS, LINKS, SERIES, Sense},
+    words::{ARTICLES, DICTIONARY, ENGLISH, JOINERS, LINKS, SERIES, Sense, has_sense},
 };
 use crate::{requests::Wanted, text::fold};
 
@@ -77,10 +77,20 @@ pub struct Book {
     pub narrators: Vec<Name>,
     /// Other names that a release may give.
     pub known: Vec<String>,
+    /// The same, for "Roman", which is also in the name of a genre.
+    pub labels: Vec<String>,
     pub volumes: Vec<Number>,
     pub part: Option<Number>,
     /// It is several volumes at once.
     pub is_pack: bool,
+    /// Its title looks like two books: "Zoé, La nuit" in the series "Zoé".
+    pub is_like_two: bool,
+    /// It is the first volume and has more behind the name of its series, which may
+    /// be a subtitle: "The Lantern: A Story of Salt".
+    pub may_be_cut: bool,
+    /// It stands behind the name of its series, so it may be the subtitle of all the
+    /// volumes: "The Lantern 2: A Story of Salt".
+    pub may_be_shared: bool,
     /// Without this number, the title may be the one of another volume.
     pub needed: Option<Number>,
     /// Two letters, or as the catalogue writes it.
@@ -126,10 +136,14 @@ impl Book {
             authors: authors.into_iter().map(person).filter(|name| !name.0.is_empty()).collect(),
             narrators: metadata.narrators.iter().map(person).collect(),
             known,
+            labels: Vec::new(),
             volumes: series.iter().filter_map(|series| series.number).collect(),
             series,
             part: None,
             is_pack,
+            is_like_two: false,
+            may_be_cut: false,
+            may_be_shared: false,
             needed: None,
             language: language(&metadata.language),
             is_foreign: metadata.title.chars().any(|c| c.is_alphabetic() && !c.is_ascii()),
@@ -167,16 +181,36 @@ impl Book {
 
     /// Takes the volume out of "Les Nuits, tome 2" and "Les Nuits (Saga 2)".
     fn read_title(&mut self, title: &str) {
-        let text = self.read(title);
+        let mut text = self.read(title);
         let segments = text.segments();
         let is_name = |range: &Range<usize>| {
             range.clone().any(|at| text.is_left(at))
                 || (range.start == 0
                     && range.clone().any(|at| text.role(at).is_some_and(Role::is_technical)))
         };
-        let mut names: Vec<_> = segments.into_iter().filter(is_name).collect();
+        // "The Lantern: A Thriller" is "The Lantern", but "The Thriller" may be a title.
+        let is_kind = |range: &Range<usize>| {
+            let words: Vec<_> = range.clone().map(|at| text.text(at)).collect();
+            range.start > 0
+                && matches!(words[0], "a" | "an" | "un" | "une")
+                && has_sense(&words[1..].join(" "), Sense::Genre)
+        };
+        let (kinds, mut names): (Vec<_>, Vec<_>) =
+            segments.iter().filter(|range| is_name(range)).cloned().partition(is_kind);
+        self.known.extend(kinds.into_iter().map(|range| join(&text.words[range])));
+        let mut title_series = None;
         if names.is_empty() {
-            names.extend(text.runs(|role| matches!(role, Role::Series(_))).into_iter().next());
+            // The series explains all of the title. "Lantern Saga" has no article,
+            // but "The Lantern" keeps its own.
+            let series = self.name_in_series(&text);
+            title_series = series.as_ref().and_then(|name| text.series(name.start));
+            // All of "The Lantern Trilogy" is not its first volume, "The Lantern".
+            let mut words = series.iter().flat_map(|name| &text.words[name.clone()]);
+            let is_pack = words.any(|word| has_sense(&word.text, Sense::Pack));
+            if let Some(rank) = title_series.filter(|_| is_pack) {
+                self.series[rank].short = self.series[rank].name.clone();
+            }
+            names.extend(series.map(|name| text.with_small_words(name)));
         }
         for range in &mut names {
             // "Les Nuits tome 2" and "Tome 2 Les Nuits", but not "Le Livre 2".
@@ -188,31 +222,70 @@ impl Book {
                 *range = start..end;
             }
         }
+        for range in &names {
+            text.set(range.clone(), Role::Title);
+        }
+        self.is_like_two = text.has_two_books();
         let is_kept = |at: usize| names.iter().any(|range| range.contains(&at));
         let mut phrases: Vec<&[Word]> =
             names.iter().map(|range| &text.words[range.clone()]).collect();
-        let is_number = phrases.is_empty() && self.series.is_empty();
+        // "Tome 2" is a volume of the series, but "512" may be the title of the
+        // fourth one.
+        let is_volume = |mark: &Mark| self.volumes.contains(&mark.number);
+        let is_other_number = !self.volumes.is_empty() && !text.marks.is_empty();
+        let is_number = phrases.is_empty()
+            && (self.series.is_empty() || (is_other_number && !text.marks.iter().any(is_volume)));
         if is_number {
-            phrases.push(&text.words);
+            // Not all that is beside it: "512 (Texte intégral)".
+            let numbers = text.runs(|role| role == Role::Number);
+            let ends = numbers.first().zip(numbers.last()).map(|(a, b)| a.start..b.end);
+            phrases.push(&text.words[ends.unwrap_or(0..text.words.len())]);
         }
         self.title = phrases.into_iter().map(|words| self.phrase(words)).collect();
-        self.title_series = self.find_title_series();
+        self.title_series = self.find_title_series().or(title_series);
+        // "Les Marées, tome 2" and "(Tome 2 des Marées)", but not "2" in "Le Phare 2
+        // (Les Marées)".
+        let numbers: Vec<_> = self.series.iter().map(|series| series.number).collect();
+        let is_of_series = |mark: &Mark| {
+            // "Sector 51" is not the third volume of "Sector".
+            let is_series = |at: usize| {
+                let number = text.series(at).map(|series| numbers[series]);
+                number.is_some_and(|number| number.is_none_or(|number| number == mark.number))
+            };
+            let has_only_series = |part: &Range<usize>| {
+                part.contains(&mark.at) && part.clone().any(is_series) && !part.clone().any(is_kept)
+            };
+            (mark.at > 0 && is_series(mark.at - 1)) || segments.iter().any(has_only_series)
+        };
+        let start = names.first().map_or(0, |name| name.start);
+        let is_behind_series = (0..start).any(|at| text.series(at).is_some());
         if !is_number {
             for mark in text.marks.iter().filter(|mark| !is_kept(mark.at)) {
                 let is_beside = mark.at > 0 && is_kept(mark.at - 1);
                 let is_needed = match (mark.series, self.title_series) {
+                    // Without it, "Le Phare 2" is the first volume. But "Le Jour de sel
+                    // (Les Royaumes 2)" has a title that no other volume has.
+                    (_, series) if mark.number != 100 => series.is_some() || !is_of_series(mark),
                     // "Cendre, tome 1", but not "Cendre (Le cycle de Cendre 1)".
                     (Some(_), series) => series.is_some() && is_beside,
                     (None, Some(_)) => true,
                     // The number of a series that has another name is not needed.
                     (None, None) => !self.volumes.contains(&mark.number),
                 };
+                // A release always needs the part.
+                self.may_be_shared |= mark.kind == Kind::Volume
+                    && mark.number != 100
+                    && !is_needed
+                    && is_behind_series;
                 self.add_number(mark, is_needed);
             }
             self.is_pack |= (0..text.words.len())
                 .any(|at| text.role(at) == Some(Role::Pack) && !is_kept(at))
                 || text.ranges.iter().any(|(at, ..)| !is_kept(*at));
         }
+        let first = segments.first().and_then(|part| part.clone().find_map(|at| text.series(at)));
+        self.may_be_cut = first
+            .is_some_and(|series| self.series[series].number.is_none_or(|number| number == 100));
         if self.title.is_empty() {
             // "Tome 2" is the second volume of its series.
             self.title.extend(self.series.first().map(|series| Phrase {
@@ -222,6 +295,41 @@ impl Book {
             }));
             self.title_series = self.find_title_series();
         }
+    }
+
+    /// The name of the book in "Le Phare : Le Cycle du Phare 1" and "The Lantern
+    /// Saga, Book 1: The Lantern". It has none of the words that go with a series.
+    fn name_in_series(&self, text: &Text) -> Option<Range<usize>> {
+        let longest = self.series.iter().map(|series| series.name.len()).max()?;
+        let mut names = Vec::new();
+        for run in text.runs(|role| matches!(role, Role::Series(_))) {
+            // One name may follow another one: "Le Phare (Le Phare 1)".
+            let mut start = run.start;
+            while start < run.end {
+                let mut end = run.end;
+                let mut name = String::new();
+                for at in start..run.end {
+                    name.push_str(&text.words[at].text);
+                    if name.len() > longest {
+                        break;
+                    }
+                    if self.series.iter().any(|series| name == series.name || name == series.short)
+                    {
+                        end = at + 1;
+                    }
+                }
+                names.push(start..end);
+                start = end;
+            }
+        }
+        let first = names.first().and_then(|name| text.series(name.start));
+        names.retain(|name| text.series(name.start) == first);
+        let length = |name: &Range<usize>| {
+            name.len() - usize::from(ARTICLES.contains(&text.text(name.start)))
+        };
+        // In "Lantern 1 - The Lantern", the first one is only the series.
+        let has_number = |name: &Range<usize>| text.role(name.end) == Some(Role::Number);
+        names.into_iter().min_by_key(|name| (length(name), has_number(name)))
     }
 
     fn find_title_series(&self) -> Option<usize> {
@@ -258,11 +366,12 @@ impl Book {
             self.part = Some(mark.number);
             return;
         }
-        let known = mark.series.map(|series| &mut self.series[series].number);
-        let number = known.map_or(mark.number, |known| *known.get_or_insert(mark.number));
-        self.volumes.push(number);
+        if let Some(series) = mark.series {
+            self.series[series].number.get_or_insert(mark.number);
+        }
+        self.volumes.push(mark.number);
         if is_needed {
-            self.needed = Some(number);
+            self.needed = Some(mark.number);
         }
     }
 
@@ -277,7 +386,9 @@ impl Book {
         }
         for range in text.segments() {
             if range.clone().any(|at| text.is_left(at)) {
-                self.known.push(join(&text.words[range]));
+                let name = join(&text.words[range]);
+                let is_label = has_sense(&name, Sense::Label);
+                if is_label { &mut self.labels } else { &mut self.known }.push(name);
             } else {
                 self.is_pack |= range.clone().any(|at| text.role(at) == Some(Role::Pack));
             }

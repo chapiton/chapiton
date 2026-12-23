@@ -6,6 +6,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    fs,
     mem::take,
     path::{Path, PathBuf},
     sync::Arc,
@@ -20,6 +21,7 @@ use super::{
     Problem, QUIET, Reason, blocking,
     book::{self, Content, Separate, Track},
     cover::{self, Cover},
+    identity,
     store::{self, Known, Place},
     walk::{self, Book, MAX_WATCHED, Walk},
     watch,
@@ -372,32 +374,36 @@ impl<'a> Scan<'a> {
         .await
     }
 
-    /// `None` if the folder cannot be read, or lost everything at once: a disk
-    /// that is not mounted must not empty the library.
+    /// `None` if the folder cannot be read, or is not the one that is known: a
+    /// disk that is not mounted must not empty the library.
     async fn open(&mut self, start: &str) -> Result<Option<Walk>> {
-        let (root, start) = (self.root.clone(), start.to_owned());
+        let (folder, root, start) = (self.folder, self.root.clone(), start.to_owned());
         let data_dir = self.app.data_dir.clone();
-        let walk = on_a_thread(self.stop, move |_| Ok(Walk::new(&root, &start, &data_dir)?)).await;
-        let walk = match walk {
-            Ok(walk) => walk,
-            Err(error) => {
-                if let Error::Io(error) = error {
-                    tracing::warn!("{}", access::refused("read", &self.root, &error));
-                }
-                self.problem("", Reason::FolderUnreadable);
+        let known = self.app.db.read(move |c| identity::known(c, folder)).await?;
+        let is_known = known.number.is_some();
+        let opened = on_a_thread(self.stop, move |_| {
+            // The walk only says it to the page, like for any folder.
+            fs::read_dir(&root)?;
+            Ok(match identity::look(&root, &known)? {
+                Ok(number) => Ok((Walk::new(&root, &start, &data_dir)?, number)),
+                Err(reason) => Err(reason),
+            })
+        });
+        let opened = opened.await.unwrap_or_else(|error| {
+            if let Error::Io(error) = error {
+                tracing::warn!("{}", access::refused("read", &self.root, &error));
+            }
+            Err(Reason::FolderUnreadable)
+        });
+        let (walk, number) = match opened {
+            Ok(opened) => opened,
+            Err(reason) => {
+                self.problem("", reason);
                 return Ok(None);
             }
         };
-        if walk.is_empty {
-            let folder = self.folder;
-            let sql = "select exists
-                 (select 1 from item where folder_id = ?1 and missing_at is null)";
-            let had_books =
-                self.app.db.read(move |c| Ok(c.query_row(sql, [folder], |row| row.get(0))?));
-            if had_books.await? {
-                self.problem("", Reason::FolderEmpty);
-                return Ok(None);
-            }
+        if !is_known && number.is_some() {
+            self.app.db.write(move |t| identity::remember(t, folder, number)).await?;
         }
         Ok(Some(walk))
     }
@@ -698,7 +704,7 @@ impl<'a> Scan<'a> {
         on_a_thread(self.stop, move |_| {
             let mut candidates = candidates.into_iter();
             let found =
-                candidates.find(|(_, tracks, root)| is_gone(root.as_deref(), tracks, &path));
+                candidates.find(|(_, tracks, folder)| is_gone(folder.as_ref(), tracks, &path));
             Ok(found.map(|(known, tracks, _)| (known, tracks)))
         })
         .await
@@ -789,15 +795,15 @@ fn mark(book: &Book) -> i64 {
 
 /// Whether a book left the place where it was. If its files are still there,
 /// those found at `new` are a copy.
-fn is_gone(root: Option<&str>, tracks: &[Track], new: &Path) -> bool {
-    let (Some(root), Some(first)) = (root, tracks.first()) else { return true };
-    let old = Path::new(root).join(&first.path);
+fn is_gone(folder: Option<&(PathBuf, identity::Known)>, tracks: &[Track], new: &Path) -> bool {
+    let (Some((root, known)), Some(first)) = (folder, tracks.first()) else { return true };
+    let old = root.join(&first.path);
     match walk::size_and_date(&old) {
         Ok(Some(now)) if now == (first.size, first.modified_at) => is_only_retyped(&old, new),
         // Another book took its place.
         Ok(Some(_)) => true,
         // A disk that is not mounted does not say that a book left.
-        Ok(None) => walk::has_files(Path::new(root)).unwrap_or_default(),
+        Ok(None) => identity::look(root, known).is_ok_and(|folder| folder.is_ok()),
         // Nobody knows now.
         Err(_) => false,
     }

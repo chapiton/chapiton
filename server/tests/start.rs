@@ -4,10 +4,13 @@
 
 use std::{
     fs::{self, Permissions},
-    io::Read,
+    io::{BufRead, BufReader},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
     process::{Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::Duration,
 };
 
 use tempfile::TempDir;
@@ -64,12 +67,17 @@ fn books_that_cannot_be_read_are_named_and_stop_nothing() {
     for (books, data) in [(&books, data.join("1")), (&absent, data.join("2"))] {
         let mut server =
             program(&data).env("CHAPITON_BOOKS", books).stdout(Stdio::piped()).spawn().unwrap();
-        let (mut output, mut said) = (server.stdout.take().unwrap(), String::new());
+        let (output, (sender, lines)) = (server.stdout.take().unwrap(), mpsc::channel());
+        thread::spawn(move || {
+            BufReader::new(output).lines().map_while(Result::ok).try_for_each(|l| sender.send(l))
+        });
+        let mut said = String::new();
         while !said.contains(&format!("cannot read {}", books.display())) {
-            let mut part = [0; 1024];
-            let size = output.read(&mut part).unwrap();
-            assert_ne!(size, 0, "it stopped: {said}");
-            said.push_str(&String::from_utf8_lossy(&part[..size]));
+            let Ok(line) = lines.recv_timeout(Duration::from_secs(20)) else {
+                server.kill().unwrap();
+                panic!("it never came: {said}");
+            };
+            said += &line;
         }
         assert!(said.contains("listening"), "{said}");
         assert!(server.try_wait().unwrap().is_none(), "{said}");

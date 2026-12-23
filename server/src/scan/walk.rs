@@ -135,8 +135,6 @@ pub struct Walk {
     pub shelves: Vec<PathBuf>,
     /// The other ones, as many as can be watched.
     pub leaves: Vec<PathBuf>,
-    /// Nothing at all in the root.
-    pub is_empty: bool,
 }
 
 impl Walk {
@@ -174,7 +172,6 @@ impl Walk {
         if real.starts_with(&data_dir) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let is_empty = !has_files(&real)?;
         let mut walk = Self {
             root: root.to_owned(),
             real,
@@ -185,7 +182,6 @@ impl Walk {
             unreadable: Vec::new(),
             shelves: Vec::new(),
             leaves: Vec::new(),
-            is_empty,
         };
         match fs::canonicalize(root.join(start)) {
             Ok(first) if first.starts_with(&walk.real) => {

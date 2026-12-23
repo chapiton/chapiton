@@ -13,7 +13,7 @@ use crate::{
     Error, Result,
     app::App,
     jobs::{Stop, Task},
-    scan::{run, walk},
+    scan::{identity, run},
 };
 
 mod check;
@@ -80,9 +80,9 @@ pub async fn shelve(
     folder: i64,
     trust: Trust,
 ) -> Result<Shelved> {
-    let (root, has_books) = library_folder(app, folder).await?.ok_or(Error::NotFound)?;
+    let (root, known) = library_folder(app, folder).await?.ok_or(Error::NotFound)?;
     let (source, book, stop) = (source.to_owned(), book.clone(), task.stop.clone());
-    let put = on_a_thread(move || put(&root, has_books, &source, &book, trust, &stop));
+    let put = on_a_thread(move || put(&root, &known, &source, &book, trust, &stop));
     let path = match put.await? {
         Ok(path) => path,
         Err(answer) => return Ok(answer),
@@ -100,13 +100,13 @@ pub async fn clean(app: &App, book: &Wanted, folder: i64) -> Result<()> {
     on_a_thread(move || Place::new(&root, &book)?.clean()).await
 }
 
-/// Its path, and whether there are books in it.
-async fn library_folder(app: &App, folder: i64) -> Result<Option<(PathBuf, bool)>> {
-    let sql = "select path, exists
-             (select 1 from item where folder_id = library_folder.id and missing_at is null)
-         from library_folder where id = ?1";
-    let read = |row: &rusqlite::Row| Ok((row.get::<_, String>(0)?.into(), row.get(1)?));
-    app.db.read(move |c| Ok(c.query_row(sql, [folder], read).optional()?)).await
+async fn library_folder(app: &App, folder: i64) -> Result<Option<(PathBuf, identity::Known)>> {
+    let sql = "select path from library_folder where id = ?1";
+    let read = app.db.read(move |c| {
+        let path: Option<String> = c.query_row(sql, [folder], |row| row.get(0)).optional()?;
+        path.map(|path| Ok((path.into(), identity::known(c, folder)?))).transpose()
+    });
+    read.await
 }
 
 async fn on_a_thread<T: Send + 'static>(
@@ -118,20 +118,20 @@ async fn on_a_thread<T: Send + 'static>(
 /// Gives the path of the book, relative to the folder of the library.
 fn put(
     root: &Path,
-    has_books: bool,
+    known: &identity::Known,
     source: &Path,
     book: &Wanted,
     trust: Trust,
     stop: &Stop,
 ) -> Result<Checked<String>> {
-    let check_disk = || match has_books && !walk::has_files(root)? {
-        // The book would be hidden under the disk once it is back. Nothing tells a disk that left
-        // from a person who removed the only book: the scan has the same doubt, and keeps it.
-        true => Err(Error::Conflict(
-            "the folder of the library is empty: if its disk is away, bring it back and create nothing \
-             here; if somebody removed the last book, create any folder in it",
-        )),
-        false => Ok(()),
+    // The book would be hidden under the disk once it is back. The scan has the same rule.
+    let check_disk = || {
+        identity::look(root, known)?.map_err(|_| {
+            Error::Conflict(
+                "the folder of the library is not the one that was there: bring its disk back, or \
+                 accept the folder as it is",
+            )
+        })
     };
     check_disk()?;
     let place = Place::new(root, &book.metadata)?;
@@ -144,7 +144,11 @@ fn put(
         return Ok(Ok(path));
     }
     // Reading the download may have taken minutes.
-    check_disk()?;
+    if check_disk()?.is_none() {
+        step();
+        // Some shares only let one write further down: such a library stays without it.
+        let _ = identity::write(root);
+    }
     place.put(&files, &book.metadata, stop).map(Ok)
 }
 
@@ -229,7 +233,8 @@ mod tests {
     }
 
     fn run(dir: &Path, source: &Path) -> Result<Checked<String>> {
-        put(&dir.join("books"), false, source, &book(), Trust::Nobody, &Stop::default())
+        let known = identity::Known::default();
+        put(&dir.join("books"), &known, source, &book(), Trust::Nobody, &Stop::default())
     }
 
     fn right_files(source: &Path) -> Result<Checked<check::Files>> {
@@ -306,12 +311,14 @@ mod tests {
                 let left = files(&library);
                 let seen: Vec<_> = names(&left)
                     .into_iter()
-                    .filter(|path| !path.ends_with('/') && !path.contains("/."))
+                    .filter(|path| !path.ends_with('/') && !format!("/{path}").contains("/."))
                     .collect();
                 assert!(seen.is_empty() || seen == whole_book(), "step {step}: {seen:?}");
 
                 assert_eq!(run(dir.path(), &sources[second]).unwrap(), Ok(PLACE.to_owned()));
-                assert_eq!(names(&files(&library)), whole_book(), "step {step}");
+                let mut expected = vec![identity::NAME.to_owned()];
+                expected.extend(whole_book());
+                assert_eq!(names(&files(&library)), expected, "step {step}");
                 assert_eq!(sources.each_ref().map(|source| files(source)), before, "step {step}");
                 if !has_died {
                     break;
@@ -336,7 +343,8 @@ mod tests {
             fs::create_dir(folder).unwrap();
         };
         MEANWHILE.set(Some((1, Box::new(leave))));
-        let answer = put(&library, true, source, &book(), Trust::Nobody, &Stop::default());
+        let known = identity::Known { number: None, has_books: true };
+        let answer = put(&library, &known, source, &book(), Trust::Nobody, &Stop::default());
         assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}");
         assert_eq!(names(&files(&library)), ["/"]);
     }

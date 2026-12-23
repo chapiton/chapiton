@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    BOOK, blocking, queue,
+    BOOK, blocking, identity, queue,
     run::{self, Outcome},
     walk,
 };
@@ -230,7 +230,9 @@ impl Folders {
                      and folder_id = (select id from library_folder where path = ?1)",
                 params![path, now_ms()],
             )?;
-            t.execute("delete from library_folder where path = ?1", [path])?;
+            let id = "delete from library_folder where path = ?1 returning id";
+            let id = t.query_row(id, [path], |row| row.get(0))?;
+            identity::remember(t, id, None)?;
         }
         for path in &self.paths {
             let sql = "insert into library_folder (library_id, path) values (?1, ?2)
@@ -263,7 +265,12 @@ pub async fn remove(
             Library::read(t, id)?;
             removal.check(t, "library_id", id)?;
             // A scan that is running can add nothing any more.
-            t.execute("delete from library_folder where library_id = ?1", [id])?;
+            let folders = "delete from library_folder where library_id = ?1 returning id";
+            let mut folders = t.prepare(folders)?;
+            let folders = folders.query_map([id], |row| row.get(0))?;
+            for folder in folders.collect::<rusqlite::Result<Vec<_>>>()? {
+                identity::remember(t, folder, None)?;
+            }
             t.execute("delete from setting where key = ?1", [run::setting(id)])?;
             Ok(())
         })
@@ -298,6 +305,41 @@ pub async fn scan(State(app): State<App>, Path(id): Path<i64>) -> Result<StatusC
     app.db
         .write(move |t| {
             Library::read(t, id)?;
+            queue(t, Some(id), Duration::ZERO)
+        })
+        .await?;
+    app.jobs.wake();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Accepted {
+    folder: String,
+}
+
+/// The books that are not in this folder of the library are missing from now on, and new ones may
+/// be written in it.
+pub async fn accept(
+    State(app): State<App>,
+    Path(id): Path<i64>,
+    Json(Accepted { folder: path }): Json<Accepted>,
+) -> Result<StatusCode> {
+    let root = PathBuf::from(&path);
+    let find = move |c: &Connection| {
+        let sql = "select id from library_folder where library_id = ?1 and path = ?2";
+        let folder = c.query_row(sql, params![id, path], |row| row.get(0)).optional()?;
+        folder.ok_or(Error::NotFound)
+    };
+    app.db.read(find.clone()).await?;
+    let accept = blocking(move || identity::accept(&root)).await;
+    let number = accept.map_err(|error| match error {
+        Error::Io(error) if error.kind() == io::ErrorKind::NotFound => NO_FOLDER,
+        error => error,
+    })?;
+    app.db
+        .write(move |t| {
+            identity::remember(t, find(t)?, number)?;
             queue(t, Some(id), Duration::ZERO)
         })
         .await?;

@@ -22,7 +22,7 @@ pub enum Sense {
     Machine,
     /// It is a word of a title, unless it is alone between two marks.
     Label,
-    /// The same, for a book that does not tell its own.
+    /// The same, but it is a doubt when the book has another one.
     Genre,
     Ebook,
     Comic,
@@ -35,6 +35,10 @@ use Sense::*;
 /// What some words mean, and the languages that use them. For the names of the
 /// languages, it is the one that they name.
 type Entry = (Sense, &'static str, &'static [&'static str]);
+
+pub fn has_sense(words: &str, wanted: Sense) -> bool {
+    DICTIONARY.iter().any(|(sense, _, entries)| *sense == wanted && entries.contains(&words))
+}
 
 pub const DICTIONARY: &[Entry] = &[
     (
@@ -75,6 +79,7 @@ pub const DICTIONARY: &[Entry] = &[
             "read by the author",
             "un abridged",
             "unabridged",
+            "unabridged edition",
             "with chapters",
         ],
     ),
@@ -92,21 +97,23 @@ pub const DICTIONARY: &[Entry] = &[
             "non abregee",
             "texte complet",
             "texte integral",
+            "un roman",
             "version integrale",
             "version non abregee",
         ],
     ),
     (Plain, "de", &["ungekurzt", "ungekuerzt", "ungekurzte lesung"]),
     (Label, "", &["cd"]),
+    // Nearly every book is one, so they do not speak against another genre.
+    (Label, "", &["fiction", "roman"]),
+    (Label, "en", &["novel"]),
     (
         Genre,
         "",
         &[
             "dark fantasy",
             "fantasy",
-            "fiction",
             "heroic fantasy",
-            "roman",
             "romance",
             "sci fi",
             "science fiction",
@@ -118,15 +125,7 @@ pub const DICTIONARY: &[Entry] = &[
     (
         Genre,
         "en",
-        &[
-            "autobiography",
-            "biography",
-            "crime",
-            "historical fiction",
-            "horror",
-            "mystery",
-            "novel",
-        ],
+        &["autobiography", "biography", "crime", "historical fiction", "horror", "mystery"],
     ),
     (
         Genre,
@@ -446,7 +445,21 @@ pub const ARTICLES: [&str; 16] = [
 ];
 
 /// They go with the name of a series, and are not a part of it.
-pub const SERIES: [&str; 6] = ["chronicles", "chroniques", "cycle", "saga", "serie", "series"];
+pub const SERIES: [&str; 13] = [
+    "chronicles",
+    "chroniques",
+    "cycle",
+    "duologie",
+    "duology",
+    "pentalogie",
+    "saga",
+    "serie",
+    "series",
+    "tetralogie",
+    "tetralogy",
+    "trilogie",
+    "trilogy",
+];
 pub const JOINERS: [&str; 5] = ["de", "du", "des", "d", "of"];
 /// With the articles and the joiners, between the name of a series and the rest
 /// of a title: "Zoé Marin à l'école", "Zoé Marin et la nuit".
@@ -501,8 +514,11 @@ pub const OF: [&str; 4] = ["of", "sur", "von", "de"];
 pub const TO: [&str; 6] = ["a", "au", "bis", "through", "to", "&"];
 
 pub const BITRATES: [&str; 6] = ["kbps", "kbit", "kbits", "kbs", "kb", "k"];
-/// After a number, as in "350 MB", "12 h" or "10 CD".
-pub const UNITS: [&str; 26] = [
+/// After a number, in how long a book lasts.
+pub const HOURS: [&str; 7] = ["h", "hr", "hrs", "hour", "hours", "heure", "heures"];
+pub const MINUTES: [&str; 5] = ["m", "min", "mins", "mn", "minutes"];
+/// After a number, as in "350 MB" or "10 CD".
+pub const UNITS: [&str; 14] = [
     "khz",
     "hz",
     "mb",
@@ -511,24 +527,12 @@ pub const UNITS: [&str; 26] = [
     "go",
     "mib",
     "gib",
-    "h",
-    "hr",
-    "hrs",
-    "hour",
-    "hours",
-    "heure",
-    "heures",
-    "min",
-    "mins",
-    "mn",
-    "minutes",
     "cd",
     "cds",
     "discs",
     "disques",
     "chapters",
     "chapitres",
-    "m",
 ];
 /// Bitrates that are often written without their unit, next to the format.
 pub const USUAL_BITRATES: [&str; 10] =

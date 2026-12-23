@@ -7,7 +7,7 @@ mod common;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    os::unix::fs::{MetadataExt, symlink},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, SystemTime},
@@ -39,6 +39,10 @@ const FLAC: &[u8] = include_bytes!("fixtures/silence.flac");
 const FRAGMENTS: &[u8] = include_bytes!("fixtures/fragments.m4b");
 const OPUS: &[u8] = include_bytes!("fixtures/silence.opus");
 const HOUR: usize = 3600;
+const IDENTITY: &str = ".chapiton-library";
+const NUMBERS: &str = "select count(*) from setting where key like 'folder.%'";
+const EMPTY: &str = "folder_empty";
+const UNKNOWN: &str = "folder_unknown";
 
 /// A server with one library, and a folder where books are downloaded.
 struct Home {
@@ -105,9 +109,11 @@ impl Home {
         }
     }
 
-    /// What is in the library, by path.
+    /// What is in the library, by path, without the file by which it is recognised.
     fn books(&self) -> BTreeMap<String, State> {
-        states(&self.library)
+        let mut books = states(&self.library);
+        books.remove(IDENTITY);
+        books
     }
 
     fn names(&self) -> Vec<String> {
@@ -120,6 +126,23 @@ impl Home {
 
     async fn write(&self, sql: &'static str) {
         self.server.app.db.write(move |t| Ok(t.execute(sql, [])?)).await.unwrap();
+    }
+
+    /// What the last scan says of the folder, and how many books are missing.
+    async fn state(&self) -> (Vec<String>, i64) {
+        let uri = format!("/api/v1/libraries/{}/scan", self.id);
+        let (_, outcome) = self.server.call(&self.server.admin, Method::GET, &uri, None).await;
+        let problems = outcome["problems"].as_array().unwrap().iter();
+        let problems = problems.filter(|problem| problem["path"] == json!(self.library));
+        let reasons = problems.map(|problem| problem["reason"].as_str().unwrap().to_owned());
+        let missing = self.count("select count(*) from item where missing_at is not null").await;
+        (reasons.collect(), missing)
+    }
+
+    async fn accept(&self, folder: &Path) -> StatusCode {
+        let uri = format!("/api/v1/libraries/{}/accept", self.id);
+        let body = Some(json!({ "folder": folder }));
+        self.server.call(&self.server.admin, Method::POST, &uri, body).await.0
     }
 
     async fn has_cover(&self, item: i64) -> bool {
@@ -934,8 +957,9 @@ async fn names_that_come_from_strangers_stay_in_the_library() {
             assert!(!name.contains(|c: char| c.is_control() || "<>:\"\\|?*".contains(c)), "{name}");
         }
     }
-    // The sound and the metadata of the seven books, and nothing else anywhere.
-    assert_eq!(count(), before + 14);
+    // The sound and the metadata of the seven books, the file by which the library is recognised,
+    // and nothing else anywhere.
+    assert_eq!(count(), before + 14 + 1);
     home.scan().await;
     assert_eq!(home.count("select count(*) from item where missing_at is null").await, 7);
 }
@@ -1042,20 +1066,212 @@ async fn somebody_may_remove_the_only_book() {
     // The folder of the author is still there.
     fs::remove_dir_all(home.library.join("Zoé Durand/Le Phare")).unwrap();
     home.shelve("b.wav", &wanted("Le Vent", 3)).await;
-    // Now it may also be a disk that left, until somebody follows the advice of the error.
+    // Nothing is left but the file by which the folder is recognised.
     fs::remove_dir_all(home.library.join("Zoé Durand")).unwrap();
-    let book = wanted("La Pluie", 3);
-    for _ in 0..2 {
-        assert!(matches!(home.try_shelve("c.wav", &book).await, Err(Error::Conflict(_))));
-        home.scan().await;
-    }
-    // The scan has the same doubt, and keeps the two books.
-    assert_eq!(home.count("select count(*) from item where missing_at is not null").await, 0);
-    fs::create_dir(home.library.join("any folder")).unwrap();
-    home.shelve("c.wav", &book).await;
+    home.shelve("c.wav", &wanted("La Pluie", 3)).await;
     home.scan().await;
-    assert_eq!(home.count("select count(*) from item where missing_at is not null").await, 2);
+    assert_eq!(home.state().await, (vec![], 2));
     assert_eq!(home.count("select count(*) from item").await, 3);
+}
+
+/// Two books in a library where Chapiton wrote, and two others to add.
+async fn two_books() -> Home {
+    let home = Home::new().await;
+    for (more, name) in [(0, "a.wav"), (30, "b.wav"), (60, "c.wav"), (90, "d.wav")] {
+        home.download(name, wav(3 * HOUR + more, &[]));
+    }
+    home.shelve("a.wav", &wanted("Le Phare", 3)).await;
+    home.shelve("b.wav", &wanted("Le Vent", 3)).await;
+    home.scan().await;
+    assert_eq!(home.state().await, (vec![], 0));
+    home
+}
+
+#[tokio::test]
+async fn another_folder_in_the_place_of_the_library_changes_nothing() {
+    let home = two_books().await;
+    let (away, book) = (home.library.with_extension("away"), wanted("La Pluie", 3));
+    let ours = fs::read(home.library.join(IDENTITY)).unwrap();
+    for (files, reason) in [
+        (&[][..], EMPTY),
+        (&[(".hidden", &b""[..])], EMPTY),
+        (&[("Autre/1.mp3", PLAIN)], UNKNOWN),
+        (&[("Autre/1.mp3", PLAIN), (IDENTITY, b"8\n")], UNKNOWN),
+        (&[(IDENTITY, b"8\n")], UNKNOWN),
+        // Only the start of the number.
+        (&[("Autre/1.mp3", PLAIN), (IDENTITY, &ours[..3])], UNKNOWN),
+    ] {
+        fs::rename(&home.library, &away).unwrap();
+        fs::create_dir(&home.library).unwrap();
+        for (path, content) in files {
+            add(&home.library.join(path), content);
+        }
+        settle(&home.library);
+        let before = states(&home.library);
+        home.scan().await;
+        assert_eq!(home.state().await, (vec![reason.to_owned()], 0));
+        assert_eq!(home.count("select count(*) from item").await, 2);
+        let answer = home.try_shelve("c.wav", &book).await;
+        assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}");
+        assert_eq!(states(&home.library), before);
+
+        fs::remove_dir_all(&home.library).unwrap();
+        fs::rename(&away, &home.library).unwrap();
+        home.scan().await;
+        assert_eq!(home.state().await, (vec![], 0));
+    }
+
+    // A copy on a new disk has the file too.
+    fs::rename(&home.library, &away).unwrap();
+    let copy = Command::new("cp").arg("-Rp").args([&away, &home.library]).status();
+    assert!(copy.unwrap().success());
+    home.scan().await;
+    assert_eq!(home.state().await, (vec![], 0));
+    home.shelve("c.wav", &book).await;
+    assert_eq!(fs::read(home.library.join(IDENTITY)).unwrap(), ours);
+}
+
+/// Somebody accepted the folder under a disk where Chapiton cannot write, and the disk left again.
+#[tokio::test]
+async fn a_number_without_books_is_not_learned() {
+    let home = two_books().await;
+    fs::remove_file(home.library.join(IDENTITY)).unwrap();
+    home.write("delete from setting where key like 'folder.%'").await;
+    home.scan().await;
+    assert_eq!(home.state().await, (vec![], 0));
+    let away = home.library.with_extension("away");
+    fs::rename(&home.library, &away).unwrap();
+    add(&home.library.join(IDENTITY), "8\n");
+    home.scan().await;
+    assert_eq!(home.state().await, (vec![UNKNOWN.to_owned()], 0));
+    let answer = home.try_shelve("c.wav", &wanted("La Pluie", 3)).await;
+    assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}");
+    fs::remove_dir_all(&home.library).unwrap();
+    fs::rename(&away, &home.library).unwrap();
+    home.scan().await;
+    assert_eq!((home.state().await, home.count(NUMBERS).await), ((vec![], 0), 0));
+}
+
+#[tokio::test]
+async fn an_administrator_accepts_a_folder_as_it_is() {
+    let home = two_books().await;
+    let (away, file) = (home.library.with_extension("away"), home.library.join(IDENTITY));
+    let before = fs::read(&file).unwrap();
+    let there = "select sum(id) from item where missing_at is null";
+    let books = home.count(there).await;
+
+    // Copied without the hidden files.
+    fs::remove_file(&file).unwrap();
+    home.scan().await;
+    assert_eq!(home.state().await, (vec![UNKNOWN.to_owned()], 0));
+    assert_eq!(home.accept(&home.library).await, StatusCode::NO_CONTENT);
+    let ours = fs::read(&file).unwrap();
+    assert_ne!(ours, before);
+    // At once, and not in six hours.
+    let soon = "select count(*) from job where kind = 'scan' and run_at / 1000 <= unixepoch()";
+    assert_eq!(home.count(soon).await, 1);
+    home.scan().await;
+    assert_eq!(home.state().await, (vec![], 0));
+
+    // The disk is away, and somebody accepts the folder under it.
+    fs::rename(&home.library, &away).unwrap();
+    assert_eq!(home.accept(&home.library).await, StatusCode::BAD_REQUEST);
+    fs::create_dir(&home.library).unwrap();
+    assert_eq!(home.accept(&home.library).await, StatusCode::NO_CONTENT);
+    home.scan().await;
+    assert_eq!(home.state().await, (vec![], 2));
+    home.shelve("d.wav", &wanted("La Brume", 3)).await;
+    // It comes back: its books are there again, and it keeps its number.
+    fs::remove_dir_all(&home.library).unwrap();
+    fs::rename(&away, &home.library).unwrap();
+    home.scan().await;
+    assert_eq!(home.state().await, (vec![UNKNOWN.to_owned()], 2));
+    assert_eq!(home.accept(&home.library).await, StatusCode::NO_CONTENT);
+    home.scan().await;
+    assert_eq!(home.state().await, (vec![], 1));
+    assert_eq!((home.count(there).await, fs::read(&file).unwrap()), (books, ours));
+
+    // Emptied by hand, with the hidden file.
+    fs::remove_dir_all(&home.library).unwrap();
+    fs::create_dir(&home.library).unwrap();
+    home.scan().await;
+    assert_eq!(home.state().await, (vec![EMPTY.to_owned()], 1));
+    assert_eq!(home.accept(&home.library).await, StatusCode::NO_CONTENT);
+    home.scan().await;
+    assert_eq!(home.state().await, (vec![], 3));
+
+    // It is not a folder of this library, and then it is the only one.
+    assert_eq!(home.accept(&away).await, StatusCode::NOT_FOUND);
+    assert_eq!(home.count(NUMBERS).await, 1);
+    fs::create_dir(&away).unwrap();
+    let uri = format!("/api/v1/libraries/{}", home.id);
+    let folders = Some(json!({ "folders": [away] }));
+    let answer = home.server.call(&home.server.admin, Method::PATCH, &uri, folders).await;
+    assert_eq!((answer.0, home.count(NUMBERS).await), (StatusCode::OK, 0));
+}
+
+/// The database knows less than the disk, or something else.
+#[tokio::test]
+async fn an_old_backup_learns_the_number_of_the_folder() {
+    let home = two_books().await;
+    let number = async || -> String {
+        let sql = "select value from setting where key like 'folder.%'";
+        let read = home.server.app.db.read(move |c| Ok(c.query_row(sql, [], |row| row.get(0))?));
+        read.await.unwrap()
+    };
+    let known = number().await;
+    // From before the first book that Chapiton wrote.
+    home.write("delete from setting where key like 'folder.%'").await;
+    home.scan().await;
+    assert_eq!(number().await, known);
+    // From before somebody accepted this folder.
+    home.write("update setting set value = '8' where key like 'folder.%'").await;
+    home.scan().await;
+    assert_eq!(home.state().await, (vec![UNKNOWN.to_owned()], 0));
+    assert_eq!(home.accept(&home.library).await, StatusCode::NO_CONTENT);
+    home.scan().await;
+    assert_eq!((home.state().await, number().await), ((vec![], 0), known));
+    let uri = format!("/api/v1/libraries/{}?lose_positions=true", home.id);
+    let answer = home.server.call(&home.server.admin, Method::DELETE, &uri, None).await;
+    assert_eq!((answer.0, home.count(NUMBERS).await), (StatusCode::NO_CONTENT, 0));
+}
+
+/// Only the folder of an author can be written, as on some shares.
+#[tokio::test]
+async fn a_library_that_cannot_be_written_has_no_number() {
+    let home = Home::new().await;
+    for (more, name) in [(0, "a.wav"), (30, "b.wav")] {
+        home.download(name, wav(3 * HOUR + more, &[]));
+    }
+    let author = home.library.join("Zoé Durand");
+    fs::create_dir(&author).unwrap();
+    let set = |mode| fs::set_permissions(&home.library, fs::Permissions::from_mode(mode)).unwrap();
+    set(0o555);
+    if File::create(home.library.join("test")).is_ok() {
+        // Nothing stops the root user.
+        return;
+    }
+    home.shelve("a.wav", &wanted("Le Phare", 3)).await;
+    home.scan().await;
+    assert_eq!((home.state().await, home.count(NUMBERS).await), ((vec![], 0), 0));
+    // It could be written once.
+    home.write("insert into setting select 'folder.' || id, '8' from library_folder").await;
+    home.scan().await;
+    assert_eq!(home.state().await, (vec![UNKNOWN.to_owned()], 0));
+    assert_eq!(home.accept(&home.library).await, StatusCode::NO_CONTENT);
+    assert_eq!(home.count(NUMBERS).await, 0);
+    home.shelve("b.wav", &wanted("Le Vent", 3)).await;
+
+    set(0o755);
+    fs::remove_dir_all(&author).unwrap();
+    set(0o555);
+    home.scan().await;
+    assert_eq!(home.state().await, (vec![EMPTY.to_owned()], 0));
+    assert_eq!(home.accept(&home.library).await, StatusCode::CONFLICT);
+    set(0o755);
+    assert_eq!(home.accept(&home.library).await, StatusCode::NO_CONTENT);
+    home.scan().await;
+    assert_eq!(home.state().await, (vec![], 2));
 }
 
 #[tokio::test]
