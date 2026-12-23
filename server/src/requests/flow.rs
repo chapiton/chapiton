@@ -718,7 +718,7 @@ fn one_of_each(releases: Vec<Release>) -> Vec<Release> {
 
 /// In place of what the search before found, except what a program has now.
 fn store(t: &Transaction, id: i64, ranked: &[super::choose::Ranked]) -> Result<()> {
-    t.execute(
+    let lost = t.execute(
         "delete from found_release where request_id = ?1
              and release_key not in (select release_key from download
                  where request_id = ?1 and state = 'starting')
@@ -728,6 +728,10 @@ fn store(t: &Transaction, id: i64, ranked: &[super::choose::Ranked]) -> Result<(
             json!(ranked.iter().map(|one| &one.release.key).collect::<Vec<_>>()).to_string()
         ],
     )?;
+    if lost > 0 {
+        // The torrent of one of these may be on the disk.
+        jobs::enqueue(t, &WATCH, "", &Value::Null, Duration::ZERO)?;
+    }
     let mut insert = t.prepare_cached(
         "insert into found_release (request_id, release_key, rank, title, size, indexer, indexer_id,
              private, seeders, link, verdict, reasons)

@@ -1384,12 +1384,20 @@ async fn the_torrent_of_what_is_given_up_does_not_stay() {
     }
 
     // No program was ever asked for it.
-    let world = World::with(&["prowlarr", "torbox"], vec![as_file("Good one")]).await;
-    let id = world.ask(SALT).await;
-    world.until("(select searches = 1 from request)").await;
-    assert_eq!(world.torrents().len(), 1);
-    world.post(&format!("/requests/{id}/refuse"), json!({})).await;
-    world.until_no_torrent().await;
+    for end in ["refused", "gone from its site"] {
+        let world = World::with(&["prowlarr", "torbox"], vec![as_file("Good one")]).await;
+        let id = world.ask(SALT).await;
+        world.until("(select searches = 1 from request)").await;
+        assert_eq!(world.torrents().len(), 1, "{end}");
+        if end == "refused" {
+            world.post(&format!("/requests/{id}/refuse"), json!({})).await;
+        } else {
+            world.programs(|programs| programs.releases.clear());
+            world.change("update request set looked_at = 0").await;
+            world.next_job().await;
+        }
+        world.until_no_torrent().await;
+    }
 }
 
 /// Prowlarr may take a minute to give a torrent. What an administrator takes back
