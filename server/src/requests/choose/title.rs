@@ -5,16 +5,16 @@
 //! them, the way that releases are made explains others, and one word that is
 //! left is enough for a doubt.
 
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use super::{
     book::{Book, Name, Phrase},
     words::{
-        AROUND_LANGUAGES, ARTICLES, BITRATES, BY, CODES, DICTIONARY, DISCS, FORMATS, JOINERS,
-        LETTERS, NOT_ENGLISH, OF, PARTS, SERIES, SEVERAL, Sense, TO, UNITS, USUAL_BITRATES,
-        VOLUMES,
+        AROUND_LANGUAGES, ARTICLES, BITRATES, BY, CODES, DICTIONARY, DISCS, FORMATS, HOURS,
+        JOINERS, LETTERS, MINUTES, NOT_ENGLISH, OF, PARTS, SERIES, SEVERAL, Sense, TO, UNITS,
+        USUAL_BITRATES, VOLUMES,
     },
 };
 use crate::text::fold;
@@ -90,6 +90,7 @@ pub struct Text {
     languages: Vec<&'static str>,
     speaks: Vec<&'static str>,
     kbps: Option<u32>,
+    lasts: Vec<RangeInclusive<i64>>,
     /// The end of each "read by".
     readers: Vec<usize>,
     /// It is the title of the book, and not of a release.
@@ -362,15 +363,17 @@ impl Text {
             "" => self.unit(at + 1),
             glued => (glued, at + 1),
         };
-        // "12h30" and "12h30m".
-        let is_time = unit
-            .strip_prefix('h')
-            .is_some_and(|minutes| digits(minutes.trim_end_matches(char::is_alphabetic)).is_some());
+        if (unit != "m" || !glued.is_empty())
+            && let Some((lasts, end)) = self.lasts(i64::from(number), unit, end)
+        {
+            self.lasts.push(lasts);
+            self.set(at..end, Role::Technical);
+            return Some(end);
+        }
         let is_unit = match unit {
-            "m" => !glued.is_empty(),
             // "Les Nuits 2 CD" may be the second volume.
             "cd" => !glued.is_empty() || !self.follows_name(at),
-            unit => is_time || UNITS.contains(&unit),
+            unit => UNITS.contains(&unit),
         };
         let mut is_bitrate = BITRATES.contains(&unit);
         if is_bitrate && self.words.get(end).is_some_and(|w| w.text == "s" && w.gap == "/") {
@@ -387,6 +390,39 @@ impl Text {
             self.set(at..end, Role::Technical);
             end
         })
+    }
+
+    /// The least and the most minutes that "12h30" or "750 min" says, and where it
+    /// ends. `end` is the end of its first unit.
+    fn lasts(&self, number: i64, unit: &str, end: usize) -> Option<(RangeInclusive<i64>, usize)> {
+        if MINUTES.contains(&unit) {
+            return Some((number..=number, end));
+        }
+        let glued = unit.strip_prefix('h').map(|rest| rest.trim_end_matches(char::is_alphabetic));
+        let minutes = match glued.and_then(digits) {
+            Some(minutes) => Some((minutes, end)),
+            None if HOURS.contains(&unit) => self.minutes(end),
+            None => return None,
+        };
+        let hours = number * 60;
+        Some(match minutes {
+            Some((minutes, end)) => (hours + i64::from(minutes)..=hours + i64::from(minutes), end),
+            // "12h" is 12 h 50, or 11 h 40.
+            None => (hours - 30..=hours + 59, end),
+        })
+    }
+
+    /// The end of "12 h 30 min", "12 hours, 30 minutes" and "12 hours and 30 minutes".
+    fn minutes(&self, at: usize) -> Option<(u32, usize)> {
+        let at = at + usize::from(self.words.get(at).is_some_and(|word| word.is_sign));
+        let text = self.text(at);
+        let number = text.trim_end_matches(char::is_alphabetic);
+        let (unit, end) = match &text[number.len()..] {
+            "" => (self.text(at + 1), at + 2),
+            unit => (unit, at + 1),
+        };
+        let is_here = self.touches(at) && self.is_unknown(at) && MINUTES.contains(&unit);
+        digits(number).filter(|_| is_here).map(|minutes| (minutes, end))
     }
 
     fn is_number(&self, at: usize) -> bool {
@@ -896,6 +932,8 @@ pub struct Reading {
     pub speaks: Vec<&'static str>,
     pub is_foreign: bool,
     pub kbps: Option<u32>,
+    /// The least and the most minutes, for each time that it says how long it lasts.
+    pub lasts: Vec<RangeInclusive<i64>>,
     /// Whether the reader is the one of the book, if it names one.
     pub narrator: Option<bool>,
 }
@@ -953,6 +991,7 @@ impl Reading {
             languages: text.languages,
             speaks: text.speaks,
             kbps: text.kbps,
+            lasts: text.lasts,
         }
     }
 }

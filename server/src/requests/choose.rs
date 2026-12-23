@@ -31,6 +31,11 @@ const GOOD: RangeInclusive<i64> = 48..=160;
 const DIFFERENCE: i64 = 2;
 /// How long a book lasts at least, when the catalogue does not say it.
 const SHORTEST_MS: i64 = 30 * 60 * 1000;
+/// In parts of a hundred, and the least of all. Files are accepted with the same, in
+/// `shelve::check`.
+const SHORTER: i64 = 3;
+const LONGER: i64 = 5;
+const MINUTE_MS: i64 = 60 * 1000;
 /// With as many people who share it, a release comes fast.
 const MANY_SEEDERS: i64 = 5;
 
@@ -72,6 +77,7 @@ pub fn rank(book: &Wanted, releases: Vec<Release>) -> Vec<Ranked> {
         opinion.read_name(&wanted, &reading);
         opinion.read_volume(&wanted, &reading);
         opinion.read_language(&wanted, &reading, &language(&release.site_language), habits);
+        opinion.read_duration(book.duration_ms, &reading);
         opinion.read_size(book.duration_ms, &reading, &release);
         opinion.describe(book.duration_ms, &reading, &release);
         (opinion, release)
@@ -306,6 +312,28 @@ impl Opinion {
         };
         if !is_right {
             self.doubt("language_unknown");
+        }
+    }
+
+    /// "Jack Rider - 61 Hours" says how long it lasts, or is the title of another book.
+    fn read_duration(&mut self, duration_ms: i64, reading: &Reading) {
+        // How long all the volumes last says nothing of this one.
+        if reading.is_pack || reading.lasts.is_empty() {
+            return;
+        }
+        if duration_ms <= 0 {
+            // Nobody knows how long the book lasts, so nothing tells which one it is.
+            return self.doubt("duration_unknown");
+        }
+        let tolerance = |part: i64| MINUTE_MS.max(duration_ms / 100 * part);
+        let shortest = duration_ms - tolerance(SHORTER);
+        let longest = duration_ms + tolerance(LONGER);
+        let is_close = |lasts: &RangeInclusive<i64>| {
+            lasts.end() * MINUTE_MS >= shortest && lasts.start() * MINUTE_MS <= longest
+        };
+        if !reading.lasts.iter().all(is_close) {
+            // The title says that it lasts longer or less long than the book.
+            self.doubt("other_duration");
         }
     }
 

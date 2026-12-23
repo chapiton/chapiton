@@ -228,7 +228,8 @@ only `Good` is taken without a person.
 - The language is what the title names, else the one of its technical words ("lu par"), else the one of the site. But
   Prowlarr says "en-US" for the sites that hold every language. There, what says nothing is in English, unless its title
   or the other releases of the site show that it may not be.
-- A size is only judged against the duration of the catalogue, never by itself.
+- A size is only judged against the duration of the catalogue, never by itself. So is a duration in a title: "Zoé Marin -
+  61 Hours" may be another book, and is a doubt unless "Zoé Marin" is known to last about as long.
 
 ## From a download to the library
 

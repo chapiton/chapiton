@@ -109,7 +109,9 @@ fn french_titles() {
             ("Anne Durand - [Les Royaumes 01] - Les Nuits de sel", Good, ""),
             ("Anne Durand - La saga des Royaumes, livre I - Les Nuits de sel", Good, ""),
             ("Les Nuits de sel d'Anne Durand, lu par Paul Morel", Good, "wanted_narrator"),
-            ("Anne Durand - Les Nuits de sel (lu par Zoé Petit) 12h30", Good, "other_narrator"),
+            ("Anne Durand - Les Nuits de sel (lu par Zoé Petit) 9h55", Good, "other_narrator"),
+            // Another reader takes longer, but nothing tells it from another book.
+            ("Anne Durand - Les Nuits de sel (lu par Zoé Petit) 12h30", Doubtful, "other_duration"),
             ("Anne Durand - Les Nuits de sel - 10 CD - MP3 128 - 350 Mo", Good, ""),
             ("Anne Durand - Les Nuits de sel [B0SALT0001] Voix Claire", Good, ""),
             ("Anne Durand - Les Nuits de sel (version française)", Good, ""),
@@ -1298,6 +1300,95 @@ fn the_first_volume_is_never_good_for_another_one() {
         }
     }
     assert!(mistakes.is_empty(), "{}", mistakes.join("\n"));
+}
+
+/// "61 Hours" is how long it lasts, or the title of another book.
+#[test]
+fn a_duration_in_the_title_is_the_one_of_the_book() {
+    // In minutes. The credits may be missing, or a publisher may speak first.
+    for (minutes, right, wrong) in [
+        (
+            21 * 60 + 2,
+            [
+                "21h02",
+                "21h02m",
+                "21 h 02 min",
+                "21h 2m",
+                "21 hours 2 minutes",
+                "21 hours, 2 minutes",
+                "21 heures et 2 minutes",
+                "1262 min",
+                "21h",
+                "21 hours",
+                "20h40",
+                "21h50",
+            ],
+            ["61 Hours", "61h02", "24 heures", "19 hours", "23h", "20h20", "22h10", "30 min"],
+        ),
+        // "13h" and "12h" are both 12 h 40.
+        (
+            12 * 60 + 40,
+            [
+                "12h",
+                "13h",
+                "12 hours",
+                "13 heures",
+                "12h40",
+                "12h41",
+                "12h 40min",
+                "760 minutes",
+                "12 hours and 40 mins",
+                "12h20",
+                "13h10",
+                "12h39m",
+            ],
+            ["11h", "14h", "61 Hours", "12h05", "13h30", "1h", "40 min", "0h40"],
+        ),
+    ] {
+        let mut ash = book("fr", "Cendre", "Hugo Marchal", "");
+        ash.duration_ms = minutes * 60_000;
+        let mut unknown = book("fr", "Cendre", "Hugo Marchal", "");
+        unknown.duration_ms = 0;
+        for shape in ["Cendre [@]", "Cendre - @", "Cendre @ MP3", "Cendre [MP3 - @]"] {
+            let title = |lasts: &str| {
+                let title = format!("Hugo Marchal - {} FRENCH", shape.replace('@', lasts));
+                Release { size: minutes * 60 * 8000, ..release(&title) }
+            };
+            for lasts in right {
+                let ranked = judge(&ash, title(lasts));
+                assert_eq!(ranked.verdict, Good, "{shape} {lasts}: {:?}", ranked.reasons);
+            }
+            for lasts in wrong {
+                let ranked = judge(&ash, title(lasts));
+                assert_eq!(ranked.verdict, Doubtful, "{shape} {lasts}: {:?}", ranked.reasons);
+                assert_eq!(ranked.reasons[0], "other_duration", "{shape} {lasts}");
+            }
+            // Nobody can tell.
+            let ranked = judge(&unknown, title(right[0]));
+            assert_eq!(ranked.verdict, Doubtful, "{shape}");
+            assert!(ranked.reasons.contains(&"duration_unknown"), "{shape}");
+        }
+    }
+    let rider = book("en", "Jack Rider", "Ada Fields", "Jack Rider#1");
+    check(
+        &rider,
+        &[
+            ("Ada Fields - Jack Rider", Good, ""),
+            ("Ada Fields - Jack Rider - 10 Hours", Good, ""),
+            ("Ada Fields - Jack Rider - 61 Hours", Doubtful, "other_duration"),
+            ("Ada.Fields.Jack.Rider.61.Hours.MP3", Doubtful, "other_duration"),
+            ("Ada Fields - Jack Rider - 61 Hours [10h02]", Doubtful, "other_duration"),
+        ],
+    );
+    // The title comes first, and what is left is the duration.
+    let hours = book("en", "Jack Rider: 61 Hours", "Ada Fields", "Jack Rider#14");
+    check(
+        &hours,
+        &[
+            ("Ada Fields - 61 Hours [10h02]", Good, ""),
+            ("Ada Fields - 61 Hours [12h02]", Doubtful, "other_duration"),
+        ],
+    );
 }
 
 /// The dictionary knows all of these titles. The second one is another book.

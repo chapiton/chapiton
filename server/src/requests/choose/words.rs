@@ -508,8 +508,11 @@ pub const OF: [&str; 4] = ["of", "sur", "von", "de"];
 pub const TO: [&str; 6] = ["a", "au", "bis", "through", "to", "&"];
 
 pub const BITRATES: [&str; 6] = ["kbps", "kbit", "kbits", "kbs", "kb", "k"];
-/// After a number, as in "350 MB", "12 h" or "10 CD".
-pub const UNITS: [&str; 26] = [
+/// After a number, in how long a book lasts.
+pub const HOURS: [&str; 7] = ["h", "hr", "hrs", "hour", "hours", "heure", "heures"];
+pub const MINUTES: [&str; 5] = ["m", "min", "mins", "mn", "minutes"];
+/// After a number, as in "350 MB" or "10 CD".
+pub const UNITS: [&str; 14] = [
     "khz",
     "hz",
     "mb",
@@ -518,24 +521,12 @@ pub const UNITS: [&str; 26] = [
     "go",
     "mib",
     "gib",
-    "h",
-    "hr",
-    "hrs",
-    "hour",
-    "hours",
-    "heure",
-    "heures",
-    "min",
-    "mins",
-    "mn",
-    "minutes",
     "cd",
     "cds",
     "discs",
     "disques",
     "chapters",
     "chapitres",
-    "m",
 ];
 /// Bitrates that are often written without their unit, next to the format.
 pub const USUAL_BITRATES: [&str; 10] =
