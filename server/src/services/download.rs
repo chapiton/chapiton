@@ -61,6 +61,9 @@ pub struct Download {
     pub folder: String,
 }
 
+/// What a program says of one download. It may fail on one, and not on the others.
+pub type Said = std::result::Result<Download, Problem>;
+
 /// What became of a download that Chapiton does not want any more.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Removed {
@@ -129,7 +132,7 @@ impl Program {
     }
 
     /// Gives one answer for each id, in the same order.
-    pub async fn states(self, app: &App, ids: &[String]) -> Result<Vec<Download>> {
+    pub async fn states(self, app: &App, ids: &[String]) -> Result<Vec<Said>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }

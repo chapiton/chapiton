@@ -192,6 +192,8 @@ What must stay true:
   folder of its own only says where it is, so its files are read too.
 - **A private torrent does not go to TorBox**, whose servers would use the account of the person on the tracker. The
   caller of `add` has to say that an administrator allowed it, for the tracker of this very torrent.
+- **A program may fail on one download and not on the others** (`Said`). TorBox is asked for all of them at the same
+  time: one that it says nothing about takes as long as an answer may take, and holds no other back.
 - **What waits in the queue of TorBox is only removed if it was not there before**: a person may have put it there.
 - **What TorBox receives gets its tag, or is taken back**, whatever fails in between and even if nobody waits any more.
   What cannot be taken back at once is tried again by the next `add`, until the server stops.

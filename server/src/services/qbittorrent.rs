@@ -9,7 +9,7 @@ use reqwest::{
 use serde::{Deserialize, de::DeserializeOwned};
 
 use super::{
-    Answer, Download, File, Problem, Removed, Service, State, Torrent, call,
+    Answer, Download, File, Problem, Removed, Said, Service, State, Torrent, call,
     settings::{Access, access, numbers},
     short,
     torrent::{Source, check_hash},
@@ -234,12 +234,12 @@ async fn ours(app: &App) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
-pub(super) async fn states(app: &App, ids: &[String]) -> Result<Vec<Download>> {
+pub(super) async fn states(app: &App, ids: &[String]) -> Result<Vec<Said>> {
     let rows = ours(app).await?;
     let download = |id: &String| {
         let hashes = hashes_of(id);
         let row = rows.iter().find(|row| row.is_one_of(&hashes));
-        row.map_or_else(|| Download::gone(id), |row| describe(id, row))
+        Ok(row.map_or_else(|| Download::gone(id), |row| describe(id, row)))
     };
     Ok(ids.iter().map(download).collect())
 }

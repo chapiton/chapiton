@@ -8,6 +8,7 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::pin,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -48,10 +49,11 @@ use serde_json::Value;
 use tokio::{
     fs::{self, OpenOptions},
     io::{AsyncWriteExt, BufWriter},
+    task::JoinSet,
 };
 
 use super::{
-    Download, File, PrivateToTorbox, Problem, Removed, Service, State, Torrent,
+    Download, File, PrivateToTorbox, Problem, Removed, Said, Service, State, Torrent,
     download::all_apart,
     lost,
     prowlarr::Release,
@@ -450,26 +452,41 @@ async fn take_back(api: &Api, left: &mut Vec<Left>) {
     }
 }
 
-pub(super) async fn states(app: &App, ids: &[String]) -> Result<Vec<Download>> {
-    let api = Api::of(app).await?;
+/// They are asked for at the same time: one that TorBox says nothing about takes
+/// as long as a program may take, and does not hold the others back.
+pub(super) async fn states(app: &App, ids: &[String]) -> Result<Vec<Said>> {
+    let api = Arc::new(Api::of(app).await?);
     let numbers: Vec<_> = ids.iter().filter_map(|id| number(id)).collect();
     let mut items = Vec::new();
     for some in numbers.chunks(ITEMS_IN_A_CALL) {
         items.extend(api.list(some, some.len()).await?);
     }
-    let mut downloads = Vec::new();
-    for id in ids {
+    let mut asked = JoinSet::new();
+    for (at, id) in ids.iter().enumerate() {
         let known = items.iter().find(|item| item.id.is_some() && item.id == number(id));
-        let item = match (known, number(id)) {
-            (None, Some(number)) => look_again(&api, number).await?,
-            (known, _) => known.cloned(),
-        };
-        downloads.push(match item {
-            None => Download::gone(id),
-            Some(item) => describe(&api, id, &item).await?,
-        });
+        let (api, id, known) = (Arc::clone(&api), id.clone(), known.cloned());
+        asked.spawn(async move { (at, download(&api, &id, known).await) });
     }
-    Ok(downloads)
+    let mut answers = vec![Err(Problem::NoAnswer); ids.len()];
+    while let Some(ended) = asked.join_next().await {
+        let (at, download) = ended.map_err(|_| Error::Interrupted)?;
+        answers[at] = match download {
+            Err(Error::Outside(_, problem)) => Err(problem),
+            download => Ok(download?),
+        };
+    }
+    Ok(answers)
+}
+
+async fn download(api: &Api, id: &str, known: Option<Item>) -> Result<Download> {
+    let item = match (known, number(id)) {
+        (None, Some(number)) => look_again(api, number).await?,
+        (known, _) => known,
+    };
+    match item {
+        None => Ok(Download::gone(id)),
+        Some(item) => describe(api, id, &item).await,
+    }
 }
 
 /// A torrent that was just added may not be in the list yet: it is not gone.

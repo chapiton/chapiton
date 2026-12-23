@@ -146,6 +146,8 @@ struct Programs {
     queries: Vec<String>,
     torrents: Vec<Value>,
     items: Vec<Value>,
+    /// TorBox never tells more about this one than its list does.
+    broken: i64,
     /// How many files TorBox began to give.
     sent: usize,
     /// Where qBittorrent has its files, on this machine.
@@ -375,6 +377,7 @@ fn torbox(state: &mut Programs, path: &str, seen: &Seen) -> Response {
             items.truncate(seen.query("limit").parse().unwrap());
             if items.is_empty() { refused(404) } else { said(json!(items)) }
         }
+        "torrents/myitem" if seen.query("id") == state.broken.to_string() => refused(500),
         "torrents/myitem" => match place(state, &serde_json::from_str(seen.query("id")).unwrap()) {
             Some(at) => said(state.items[at].clone()),
             None => refused(404),
@@ -1800,6 +1803,37 @@ async fn an_old_reason_is_gone_during_the_next_try() {
     assert_eq!((&first["state"], &first["next_at"]), (&json!("shelving"), &Value::Null));
     world.programs(|programs| programs.held = "");
     world.until_state("done").await;
+}
+
+#[tokio::test]
+async fn one_torrent_that_torbox_says_nothing_about_holds_no_other_back() {
+    // The best one is the one that came last.
+    let world = World::with(&["prowlarr", "torbox"], vec![known("Good 3", 'a')]).await;
+    let first = world.ask("B0BOOK0001").await;
+    world.until_downloading('a').await;
+    world.programs(|programs| programs.releases.push(known("Good 2", 'b')));
+    let second = world.ask("B0BOOK0002").await;
+    world.until_downloading('b').await;
+    world.programs(|programs| {
+        programs.broken = 50;
+        programs.finish_item(50);
+        programs.finish_item(51);
+    });
+    world.until(&format!("(select state = 'done' from request where id = {second})")).await;
+    world.until(&format!("(select reason = 'service' from request where id = {first})")).await;
+    let (_, mine) = world.listener(Method::GET, "/requests", Value::Null).await;
+    assert_eq!(mine["items"][1]["state"], "downloading");
+    // Nor does it when nobody wants it any more. The next one gets the free number.
+    world.until("(select count(*) = 1 from download)").await;
+    world.post(&format!("/requests/{first}/refuse"), json!({})).await;
+    world.programs(|programs| programs.releases.push(known("Good 1", 'c')));
+    let third = world.ask("B0BOOK0003").await;
+    world.until_downloading('c').await;
+    world.programs(|programs| programs.finish_item(51));
+    world.until(&format!("(select state = 'done' from request where id = {third})")).await;
+    world.until("(select count(*) = 1 from download)").await;
+    world.programs(|programs| programs.broken = 0);
+    world.until("not exists (select 1 from download)").await;
 }
 
 /// The owner gave their own torrent our category by mistake, before the request.

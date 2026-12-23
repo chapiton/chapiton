@@ -29,8 +29,8 @@ use crate::{
     jobs::{self, Kind, Task},
     metadata::Metadata,
     services::{
-        Download, Link, PrivateToTorbox, Problem, Program, Removed, Service, State as Progress,
-        Torrent, is_set,
+        Download, Link, PrivateToTorbox, Problem, Program, Removed, Said, Service,
+        State as Progress, Torrent, is_set,
         prowlarr::{self, Release},
         torbox,
     },
@@ -808,9 +808,10 @@ async fn is_strange(app: &App, service: Service, problem: Problem) -> bool {
     }
     // Any number will do: that it does not have this one is an answer.
     let one = ["1".to_owned()];
+    let says = |answers: Result<Vec<Said>>| answers.is_ok_and(|all| all.iter().all(Said::is_ok));
     match service {
-        Service::Torbox => Program::Torbox.states(app, &one).await.is_ok(),
-        Service::Qbittorrent => Program::Qbittorrent.states(app, &one).await.is_ok(),
+        Service::Torbox => says(Program::Torbox.states(app, &one).await),
+        Service::Qbittorrent => says(Program::Qbittorrent.states(app, &one).await),
         _ => prowlarr::indexers(app).await.is_ok(),
     }
 }
@@ -1057,8 +1058,11 @@ async fn watch(app: &App, task: &Task) -> Result<()> {
                             followed(t)?.into_iter().map(|one| (one.id, one)).collect();
                         let mut moves = false;
                         for (one, answer) in some.iter().zip(&answers) {
-                            if let Some(one) = now.get(&one.id).filter(|one| !one.is_leaving) {
-                                moves |= settle(t, one, answer, stalled)?;
+                            let one = now.get(&one.id).filter(|one| !one.is_leaving);
+                            let Some(one) = one else { continue };
+                            match answer {
+                                Ok(answer) => moves |= settle(t, one, answer, stalled)?,
+                                Err(problem) => no_answer(t, one, program.service(), *problem)?,
                             }
                         }
                         Ok(moves)
@@ -1066,7 +1070,11 @@ async fn watch(app: &App, task: &Task) -> Result<()> {
                     .await?
             }
             Err(Error::Outside(service, problem)) => {
-                app.db.write(move |t| no_answer(t, &some, service, problem)).await?;
+                app.db
+                    .write(move |t| {
+                        some.iter().try_for_each(|one| no_answer(t, one, service, problem))
+                    })
+                    .await?;
                 false
             }
             Err(error) => return Err(error),
@@ -1101,15 +1109,13 @@ async fn watch(app: &App, task: &Task) -> Result<()> {
 }
 
 /// Nothing is lost, and nobody has to do anything if it comes back.
-fn no_answer(t: &Transaction, some: &[Followed], service: Service, problem: Problem) -> Result<()> {
+fn no_answer(t: &Transaction, one: &Followed, service: Service, problem: Problem) -> Result<()> {
     let detail = json!({ "service": service, "problem": problem }).to_string();
-    let mut statement = t.prepare_cached(
+    t.prepare_cached(
         "update request set reason = 'service', detail = ?2, updated_at = ?3
          where id = ?1 and state = 'downloading' and (reason <> 'service' or detail <> ?2)",
-    )?;
-    for one in some {
-        statement.execute(params![one.request, detail, now_ms()])?;
-    }
+    )?
+    .execute(params![one.request, detail, now_ms()])?;
     Ok(())
 }
 
@@ -1212,13 +1218,17 @@ async fn leave(app: &App, one: Followed) -> Result<()> {
     let fetched = fetched.map(|folder| (folder, "shared"));
     let ids = [one.remote.clone()];
     let answer = match program.states(app, &ids).await {
-        Ok(mut answers) => answers.pop(),
+        Ok(mut answers) => match answers.pop() {
+            Some(Ok(answer)) => answer,
+            // It says nothing about this one.
+            _ => return Ok(()),
+        },
         // An administrator took the program away: nobody can ask it any more.
         Err(Error::Outside(_, Problem::NotSet)) => return forget(app, one, fetched).await,
         Err(Error::Outside(..)) => return Ok(()),
         Err(error) => return Err(error),
     };
-    let Some(answer) = answer.filter(|answer| answer.state != Progress::Gone) else {
+    if answer.state == Progress::Gone {
         let now = now_ms();
         if one.doubt_at.is_some_and(|since| now - since >= DOUBT_MS) {
             return forget(app, one, fetched).await;
@@ -1227,7 +1237,7 @@ async fn leave(app: &App, one: Followed) -> Result<()> {
         let sql = "update download set doubt_at = min(coalesce(doubt_at, ?2), ?2) where id = ?1";
         app.db.write(move |t| Ok(t.execute(sql, [id, now]).map(drop)?)).await?;
         return Ok(());
-    };
+    }
     if one.stays {
         return forget(app, one, fetched.or(Some((answer.folder, "shared")))).await;
     }
