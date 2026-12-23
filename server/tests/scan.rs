@@ -24,6 +24,7 @@ use chapiton::{
     db::Db,
     http,
     jobs::{self, Kind, Rules, Stop, Task},
+    metadata::{self, Metadata},
     scan::{self, walk::Walk},
 };
 use common::{ADMIN, LISTENER, Server};
@@ -286,6 +287,11 @@ fn wav(seconds: usize, tags: &[(&str, &str)]) -> Vec<u8> {
         &chunk(b"id3 ", &tags[..tags.len() - PLAIN.len()]),
     ];
     chunk(b"RIFF", &content.concat())
+}
+
+fn names(list: &Value, name: &str) -> Vec<String> {
+    let names = list.as_array().unwrap().iter();
+    names.map(|one| one[name].as_str().unwrap().to_owned()).collect()
 }
 
 /// Paths below the library folder, with the reason of each.
@@ -1296,6 +1302,134 @@ async fn chapters_come_from_the_tags_or_from_the_files() {
         home.add("Trois/a.mp3", with_tag(&tag));
         home.scan().await;
     }
+}
+
+#[tokio::test]
+async fn the_names_of_the_files_are_those_of_the_chapters() {
+    let home = Home::new().await;
+    let whole = || mp3(&[("TALB", "Le Phare"), ("TIT2", "Le Phare"), ("TPE1", "Anne Durand")]);
+    for name in ["01 - Le départ", "02 - Le Phare - Le port", "03 - Piste 3"] {
+        home.add(&format!("Le Phare/{name}.mp3"), whole());
+        home.add(&format!("La Mer/{name}.mp3"), whole());
+    }
+    home.add("Le Phare/04 - Le retour.mp3", mp3(&[("TALB", "Le Phare"), ("TIT2", "Fin")]));
+    let chapters = json!([{ "start": 0, "title": "Un" }, { "start": 1, "title": "Deux" }]);
+    home.add("La Mer/metadata.json", json!({ "chapters": chapters }).to_string());
+    home.scan().await;
+    let (phare, mer) = (home.id("Le Phare").await, home.id("La Mer").await);
+    let chapters = async |id| names(&home.book(id).await["chapters"], "title");
+    assert_eq!(chapters(phare).await, ["Le départ", "Le Phare - Le port", "", "Fin"]);
+    assert_eq!(chapters(mer).await, ["Un", "Deux"]);
+
+    // Another name is enough, and nothing is opened for it but the first file.
+    for name in ["02 - Le Phare - Le port", "03 - Piste 3", "04 - Le retour"] {
+        poison(&home.root.join(format!("Le Phare/{name}.mp3")));
+    }
+    home.rename("Le Phare/03 - Piste 3.mp3", "Le Phare/03 - La tempête.mp3");
+    assert_eq!(problems(&home, &home.scan().await), vec![]);
+    let expected = ["Le départ", "Le Phare - Le port", "La tempête", "Fin"];
+    assert_eq!(chapters(phare).await, expected);
+}
+
+#[tokio::test]
+async fn a_translator_is_not_an_author() {
+    let home = Home::new().await;
+    let by = |authors: &str| mp3(&[("TALB", "Le Phare"), ("TPE1", authors)]);
+    home.add("a/1.mp3", by("Zoé Petit - traductrice, Anne Durand"));
+    home.add("b/1.mp3", by("Zoé Petit - traductrice"));
+    home.add("c/1.mp3", by("Le Phare"));
+    let json = json!({ "authors": ["Jean-Marc Roy", "Léa Roy - illustrateur", "X - Y"] });
+    home.add("c/metadata.json", json.to_string());
+    home.scan().await;
+    for (path, expected) in [
+        ("a", vec!["Anne Durand"]),
+        ("b", vec!["Zoé Petit"]),
+        ("c", vec!["Jean-Marc Roy", "X - Y"]),
+    ] {
+        let book = home.book(home.id(path).await).await;
+        assert_eq!(names(&book["authors"], "name"), expected, "{path}");
+    }
+}
+
+/// The library was read by a version that knew nothing of the names of the files
+/// and of the roles.
+#[tokio::test]
+async fn better_rules_reach_the_books_that_nobody_touched() {
+    let home = Home::new().await;
+    let tag = [("TALB", "Le Phare"), ("TIT2", "Le Phare")];
+    let authors = ("TPE1", "Zoé Petit - traductrice; Anne Durand");
+    for folder in ["a", "b"] {
+        home.add(&format!("{folder}/01 - Le départ.mp3"), mp3(&[tag[0], tag[1], authors]));
+        home.add(&format!("{folder}/02 - Le port.mp3"), mp3(&tag));
+    }
+    home.add("a/cover.jpg", picture(20, 20));
+    home.add("a/bruit.mp3", "this is not a sound");
+    let new = mp3(&[("TIT2", "Un format que ce serveur sait lire")]);
+    home.add("b/03 - Fin.mp3", vec![b'?'; new.len()]);
+    home.add("b/cover.jpg", "this is not a picture");
+    let mut broken = vec![
+        ("a/bruit.mp3", "file_broken"),
+        ("b/03 - Fin.mp3", "file_broken"),
+        ("b/cover.jpg", "cover_broken"),
+    ];
+    assert_eq!(problems(&home, &home.scan().await), pairs(&broken));
+    let (a, b) = (home.id("a").await, home.id("b").await);
+    let write = home.server.app.db.write(move |t| {
+        for id in [a, b] {
+            let authors = ["Zoé Petit - traductrice", "Anne Durand"].map(str::to_owned).into();
+            let title = "Le Phare".to_owned();
+            metadata::write(t, id, &Metadata { title, authors, ..Metadata::default() })?;
+            t.execute("update chapter set title = '' where item_id = ?1", [id])?;
+            let sql = "select fingerprint from item where id = ?1";
+            let mut fingerprint: Vec<u8> = t.query_row(sql, [id], |row| row.get(0))?;
+            fingerprint[32] &= 1;
+            t.execute("update item set fingerprint = ?2 where id = ?1", params![id, fingerprint])?;
+        }
+        Ok(())
+    });
+    write.await.unwrap();
+    // One of them was corrected.
+    let change = json!({ "authors": ["Moi"] });
+    assert_eq!(home.admin(Method::PATCH, &format!("/items/{b}"), change).await.0, StatusCode::OK);
+    let chapters = json!([{ "start_ms": 0, "title": "À moi" }]);
+    let uri = format!("/items/{b}/chapters");
+    assert!(home.admin(Method::PUT, &uri, chapters).await.0.is_success());
+    home.listen(a, 1500).await;
+    let before = home.book(a).await;
+    assert_eq!(names(&before["chapters"], "title"), ["", ""]);
+    assert_eq!(names(&before["authors"], "name"), ["Zoé Petit - traductrice", "Anne Durand"]);
+
+    let read = home.root.join("b/03 - Fin.mp3");
+    let before_it = date(&read);
+    fs::write(&read, new).unwrap();
+    set_date(&read, before_it);
+    broken.remove(1);
+    let broken = pairs(&broken);
+
+    // Of each book, only the file that says what it is, and those that no one could read.
+    for path in ["a/02 - Le port.mp3", "a/cover.jpg", "b/02 - Le port.mp3"] {
+        poison(&home.root.join(path));
+    }
+    let outcome = home.scan().await;
+    assert_eq!(counts(&outcome), [2, 0, 2, 0, 0], "{outcome}");
+    assert_eq!(problems(&home, &outcome), broken);
+    let after = home.book(a).await;
+    assert_eq!(names(&after["chapters"], "title"), ["Le départ", "Le port"]);
+    assert_eq!(names(&after["authors"], "name"), ["Anne Durand"]);
+    assert_eq!((&after["cover"], &after["files"]), (&before["cover"], &before["files"]));
+    assert_eq!(home.positions().await, [("a".to_owned(), 1500)]);
+    let corrected = home.book(b).await;
+    assert_eq!(names(&corrected["chapters"], "title"), ["À moi"]);
+    assert_eq!(names(&corrected["authors"], "name"), ["Moi"]);
+    let people = home.rows("select name, books from person order by name").await;
+    assert_eq!(people, [("Anne Durand".to_owned(), 1), ("Moi".to_owned(), 1)]);
+
+    // Once is enough.
+    poison_all(&home.root);
+    let outcome = home.scan().await;
+    assert_eq!(counts(&outcome), [2, 0, 0, 0, 0], "{outcome}");
+    assert_eq!(problems(&home, &outcome), broken);
+    assert_eq!(home.book(a).await, after);
 }
 
 #[tokio::test]

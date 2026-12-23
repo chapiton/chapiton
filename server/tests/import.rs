@@ -743,7 +743,7 @@ async fn books_are_recognised_by_their_best_proof() {
             there(
                 "title",
                 "l’ete, CINQ",
-                elsewhere("5", json!({ "authorName": "Paul Durand, Ada MOREL" })),
+                elsewhere("5", json!({ "authorName": "Paul Durand - traducteur, Ada MOREL" })),
             ),
             there("six", "Six", elsewhere("6", json!({ "asin": "B0CCCCCCCC" }))),
             there(
@@ -815,7 +815,12 @@ async fn a_doubt_is_not_a_match() {
         vec![
             elsewhere("double", "Double", json!({})),
             elsewhere("abridged", "Abrégé", json!({})),
-            elsewhere("homonym", "Homonyme", json!({})),
+            // Who is an author here only translated the other one.
+            elsewhere(
+                "homonym",
+                "Homonyme",
+                json!({ "authorName": "Ada Morel, Jean Petit - traducteur" }),
+            ),
             // "Volume 1" of another series.
             elsewhere(
                 "volume",

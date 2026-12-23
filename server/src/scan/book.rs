@@ -9,6 +9,7 @@ use std::{
 use super::{
     Problem, Reason,
     audio::{self, Sound},
+    chapters,
     json::{self, Json},
     names,
     walk::{Book, File},
@@ -213,9 +214,9 @@ pub fn read(
     let are_known = content.tracks.iter().all(|track| track.chapters.is_some());
     content.has_outer_chapters = has_outer_chapters || !are_known;
     if !content.has_outer_chapters || !json.chapters.is_empty() {
-        let title = content.metadata.as_ref().map(|metadata| metadata.title.as_str());
-        let chapters = chapters(&content.tracks, json.chapters, title.unwrap_or_default());
-        content.chapters = Some(chapters);
+        let nobody = Metadata::default();
+        let metadata = content.metadata.as_ref().unwrap_or(&nobody);
+        content.chapters = Some(chapters::of(&content.tracks, json.chapters, metadata));
     }
     Ok(content)
 }
@@ -327,6 +328,7 @@ fn describe(book: &Book, mut metadata: Metadata, tags: Metadata, title: String) 
     {
         series.number = number;
     }
+    metadata.authors = names::writers(&metadata.authors);
     if metadata.title.is_empty() {
         // Its folder is named with spaces only.
         metadata.title = "?".to_owned();
@@ -358,38 +360,4 @@ fn fill(metadata: &mut Metadata, other: Metadata) {
     metadata.year = metadata.year.or(other.year);
     metadata.asin = metadata.asin.take().or(other.asin);
     metadata.isbn = metadata.isbn.take().or(other.isbn);
-}
-
-/// The chapters of the book. The first one starts with it, none after its end.
-fn chapters(tracks: &[Track], known: Vec<(i64, String)>, book: &str) -> Vec<(i64, String)> {
-    let end: i64 = tracks.iter().map(|track| track.duration_ms).sum();
-    let mut chapters: Vec<_> = known.into_iter().filter(|(start, _)| *start < end).collect();
-    if chapters.is_empty() {
-        // A title that all the files share is the one of the book.
-        let shared = tracks.iter().all(|track| key(&track.title) == key(&tracks[0].title));
-        let mut start = 0;
-        for track in tracks {
-            let inside = track.chapters.as_deref().unwrap_or_default();
-            if inside.is_empty() && tracks.len() > 1 {
-                let real = !shared && key(&track.title) != key(book);
-                chapters.push((start, if real { track.title.clone() } else { String::new() }));
-            }
-            let inside = inside.iter().filter(|(at, _)| *at < track.duration_ms);
-            chapters.extend(inside.map(|(at, title)| (start + at, title.clone())));
-            start += track.duration_ms;
-        }
-    }
-    chapters.sort_by_key(|(start, _)| *start);
-    if let Some(first) = chapters.first_mut() {
-        first.0 = 0;
-    }
-    chapters.dedup_by_key(|(start, _)| *start);
-    for (_, title) in &mut chapters {
-        *title = names::clip(title, names::MAX_NAME);
-        if names::is_only_a_number(title) {
-            // The page counts them in the language of the person.
-            title.clear();
-        }
-    }
-    chapters
 }

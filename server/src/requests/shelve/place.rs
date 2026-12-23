@@ -49,7 +49,8 @@ pub struct Place {
 impl Place {
     /// `Author/Series/02 - Title` or `Author/Title`, as `names::read` understands them.
     pub fn new(root: &Path, book: &Metadata) -> Result<Self> {
-        let author = book.authors.iter().find_map(|name| folder_name(name));
+        let authors = names::writers(&book.authors);
+        let author = authors.iter().find_map(|name| folder_name(name));
         let series = book.series.first().filter(|_| author.is_some());
         let series = series.and_then(|series| Some((folder_name(&series.name)?, &series.number)));
         let number = series.as_ref().and_then(|(_, number)| plain_number(number));
@@ -544,6 +545,7 @@ mod tests {
             ("Zoé Durand", "", "", "CD1", "Zoé Durand/_CD1_"),
             ("Zoé Durand", "", "", "???", "Zoé Durand/_"),
             ("..", "", "", "..", "Luc Martin/_"),
+            ("Zoé Petit - traductrice", "", "", "Le Phare", "Luc Martin/Le Phare"),
         ] {
             assert_eq!(path(dir.path(), &book(author, series, number, title)), expected);
         }
