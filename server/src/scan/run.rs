@@ -25,7 +25,7 @@ use super::{
     watch,
 };
 use crate::{
-    Result,
+    Error, Result,
     app::{App, now_ms},
     jobs::{self, Stop, Task},
     metadata::{self, Metadata},
@@ -169,6 +169,23 @@ pub async fn one_book(app: &App, task: &Task, item: i64) -> Result<bool> {
         })
         .await?;
     Ok(waiting)
+}
+
+/// Reads the folder of a book that was just put there whole, however recent it is. All its files are
+/// one book. Gives its number, or `None` if it could not be read.
+pub async fn new_book(app: &App, task: &Task, folder: i64, path: &str) -> Result<Option<i64>> {
+    let sql = "select library_id, path from library_folder where id = ?1";
+    let read = |row: &rusqlite::Row| Ok((row.get(0)?, row.get::<_, String>(1)?));
+    let place = app.db.read(move |c| Ok(c.query_row(sql, [folder], read).optional()?)).await?;
+    let (library, root) = place.ok_or(Error::NotFound)?;
+    let mut scan = Scan::new(app, &task.stop, library).await?;
+    scan.enter(folder, &root);
+    let Some(walk) = scan.open(path).await? else { return Ok(None) };
+    let (_, found) = scan.next(walk).await?;
+    if let Some(book) = found.filter(|book| !book.sounds.is_empty()) {
+        scan.book(book).await?;
+    }
+    Ok(scan.seen.into_iter().next())
 }
 
 /// The job has only ended when the last clone of its `Stop` is gone, so each

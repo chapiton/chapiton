@@ -40,6 +40,19 @@ impl Source {
     }
 }
 
+/// What there is at this place, `length` bytes at most.
+pub fn read_at(mut file: impl Read + Seek, at: u64, length: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.seek(SeekFrom::Start(at))?;
+    file.take(length).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Written with the largest part first.
+pub fn number(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0, |number, &byte| number << 8 | u64::from(byte))
+}
+
 impl From<File> for Source {
     fn from(file: File) -> Self {
         Self {

@@ -8,6 +8,7 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::pin,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -16,7 +17,10 @@ use ::torbox::{
         self,
         configuration::Configuration,
         downloads_api::{GetDownloadListParams, get_download_list},
-        queued_api::{ControlQueuedDownloadsParams, control_queued_downloads},
+        queued_api::{
+            ControlQueuedDownloadsParams, GetQueuedDownloadsParams, control_queued_downloads,
+            get_queued_downloads,
+        },
         torrents_api::{
             ControlTorrentParams, CreateTorrentParams, EditTorrentItemParams,
             GetTorrentCachedAvailabilityBatchParams, GetTorrentParams,
@@ -45,10 +49,11 @@ use serde_json::Value;
 use tokio::{
     fs::{self, OpenOptions},
     io::{AsyncWriteExt, BufWriter},
+    task::JoinSet,
 };
 
 use super::{
-    Download, File, PrivateToTorbox, Problem, Service, State, Torrent,
+    Download, File, PrivateToTorbox, Problem, Removed, Said, Service, State, Torrent,
     download::all_apart,
     lost,
     prowlarr::Release,
@@ -197,6 +202,21 @@ impl Api {
         }
     }
 
+    /// What waits for a place in the account, or `None` if nobody knows.
+    async fn queued(&self) -> Option<Vec<i64>> {
+        let params = GetQueuedDownloadsParams {
+            r#type: Some("torrent".to_owned()),
+            bypass_cache: Some(true),
+            ..Default::default()
+        };
+        let list = match self.send(get_queued_downloads(&self.config, params)).await {
+            Ok(answer) => answer.data.flatten()?,
+            Err(refusal) if refusal.code == "ITEM_NOT_FOUND" => return Some(Vec::new()),
+            Err(_) => return None,
+        };
+        list.as_array()?.iter().map(|one| one["id"].as_i64()).collect()
+    }
+
     async fn delete_queued(&self, id: i64) -> Result<()> {
         let control_queued_download = ControlQueuedDownload {
             operation: "delete".to_owned(),
@@ -309,6 +329,7 @@ async fn add_and_tag(app: &App, torrent: &Torrent) -> Result<String> {
     let api = Api::of(app).await?;
     take_back(&api, &mut left).await;
     let before = api.list(&[], 1).await?.pop().map(|item| (item.created_at, item.id));
+    let queued = api.queued().await;
     let created = match create(app, &api, torrent).await {
         // It may have the torrent even so.
         Err(error @ Error::Outside(_, Problem::NoAnswer | Problem::Failed)) => {
@@ -318,8 +339,10 @@ async fn add_and_tag(app: &App, torrent: &Torrent) -> Result<String> {
     }?;
     let Some(id) = created.torrent_id else {
         // All the places of the plan are taken. The queue of TorBox changes the
-        // id later: we would lose it, so we come back instead.
-        left.extend(created.queued_id.map(Left::Queued));
+        // id later: we would lose it, so we come back instead. A person may have
+        // put the same torrent there before: it stays theirs.
+        let is_new = |id: &i64| queued.is_some_and(|queued| !queued.contains(id));
+        left.extend(created.queued_id.filter(is_new).map(Left::Queued));
         take_back(&api, &mut left).await;
         return Err(problem(Problem::Busy));
     };
@@ -429,26 +452,41 @@ async fn take_back(api: &Api, left: &mut Vec<Left>) {
     }
 }
 
-pub(super) async fn states(app: &App, ids: &[String]) -> Result<Vec<Download>> {
-    let api = Api::of(app).await?;
+/// They are asked for at the same time: one that TorBox says nothing about takes
+/// as long as a program may take, and does not hold the others back.
+pub(super) async fn states(app: &App, ids: &[String]) -> Result<Vec<Said>> {
+    let api = Arc::new(Api::of(app).await?);
     let numbers: Vec<_> = ids.iter().filter_map(|id| number(id)).collect();
     let mut items = Vec::new();
     for some in numbers.chunks(ITEMS_IN_A_CALL) {
         items.extend(api.list(some, some.len()).await?);
     }
-    let mut downloads = Vec::new();
-    for id in ids {
+    let mut asked = JoinSet::new();
+    for (at, id) in ids.iter().enumerate() {
         let known = items.iter().find(|item| item.id.is_some() && item.id == number(id));
-        let item = match (known, number(id)) {
-            (None, Some(number)) => look_again(&api, number).await?,
-            (known, _) => known.cloned(),
-        };
-        downloads.push(match item {
-            None => Download::gone(id),
-            Some(item) => describe(&api, id, &item).await?,
-        });
+        let (api, id, known) = (Arc::clone(&api), id.clone(), known.cloned());
+        asked.spawn(async move { (at, download(&api, &id, known).await) });
     }
-    Ok(downloads)
+    let mut answers = vec![Err(Problem::NoAnswer); ids.len()];
+    while let Some(ended) = asked.join_next().await {
+        let (at, download) = ended.map_err(|_| Error::Interrupted)?;
+        answers[at] = match download {
+            Err(Error::Outside(_, problem)) => Err(problem),
+            download => Ok(download?),
+        };
+    }
+    Ok(answers)
+}
+
+async fn download(api: &Api, id: &str, known: Option<Item>) -> Result<Download> {
+    let item = match (known, number(id)) {
+        (None, Some(number)) => look_again(api, number).await?,
+        (known, _) => known,
+    };
+    match item {
+        None => Ok(Download::gone(id)),
+        Some(item) => describe(api, id, &item).await,
+    }
 }
 
 /// A torrent that was just added may not be in the list yet: it is not gone.
@@ -522,12 +560,12 @@ pub(super) async fn files(app: &App, id: &str) -> Result<Vec<File>> {
     files.collect::<Option<_>>().ok_or(problem(Problem::Failed))
 }
 
-pub(super) async fn remove(app: &App, id: &str) -> Result<bool> {
-    let Some(id) = number(id) else { return Ok(false) };
+pub(super) async fn remove(app: &App, id: &str) -> Result<Removed> {
+    let Some(id) = number(id) else { return Ok(Removed::Nothing) };
     let api = Api::of(app).await?;
     match api.torrent(id, false).await {
-        Ok(torrent) if is_ours(&torrent) => api.delete(id).await.map(|()| true),
-        Ok(_) | Err(Error::Outside(_, Problem::Gone)) => Ok(false),
+        Ok(torrent) if is_ours(&torrent) => api.delete(id).await.map(|()| Removed::Done),
+        Ok(_) | Err(Error::Outside(_, Problem::Gone)) => Ok(Removed::Nothing),
         Err(error) => Err(error),
     }
 }

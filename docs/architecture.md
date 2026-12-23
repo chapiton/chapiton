@@ -60,8 +60,8 @@ library, and that a small home machine does not notice.
 
 - **The number of what was removed never comes back.** SQLite gives the last number again, and a phone that was offline,
   a page that stayed open or a scan that runs would change what came after. So accounts, sessions, libraries, their
-  folders, books, files, bookmarks, lists, jobs, requests and downloads have `autoincrement`. People, series and
-  sittings do not: nothing is changed by their number. A test asks for this choice for each new table.
+  folders, books, files, bookmarks, lists, jobs, requests, downloads and kept files have `autoincrement`. People,
+  series and sittings do not: nothing is changed by their number. A test asks for this choice for each new table.
 - **After a restore the next numbers start above the date**, in milliseconds, times 16. The backup does not know what
   was given after it, and the database that knows may be lost. On average the server gives far less than 16 numbers in a
   millisecond, so they stay below the date. Inside one large transaction it may give more.
@@ -159,7 +159,8 @@ library, and that a small home machine does not notice.
   it finds lose the end `-daily` of their name: the server never deletes them.
 - The database and its copies hold password hashes: only their owner can read them (0600).
 - **A file of a backup is kept like a password**, also one that was downloaded. It holds the keys and the password of
-  Prowlarr, qBittorrent and TorBox in clear text, so that a restore brings everything back.
+  Prowlarr, qBittorrent and TorBox in clear text, so that a restore brings everything back, except the permissions to
+  send private torrents to TorBox: an administrator gives them again.
 - A file that comes from elsewhere is never used as it is: only its rows are written in new tables. This also brings it
   to the version of the server.
 - A restore is one transaction of the writer. Before it, the requests that run are dropped, as if their clients had
@@ -183,7 +184,8 @@ the rest of the server needs from it:
 - `Torrent`: what `prowlarr::torrent` makes of a link, with its info hash. It is private if the release or the file says
   so.
 - `Program`: qBittorrent or TorBox. `add` gives an id, then `states`, `files` and `remove` take it. No trait: there are
-  two of them. `files` is an error while nobody knows them. `remove` gives `false` if nothing of ours was there.
+  two of them. `files` is an error while nobody knows them. `remove` says whether it is done, whether nothing of ours
+  was there, or in which folder the files stay.
 - `Download`: where one is. `State` is `waiting`, `running`, `done`, `stuck`, `failed` or `gone`.
 - `Problem`: why a program did not do what was asked. `is_of_the_release` tells a bad release from a program that is
   away for a while: only the first one is worth another release.
@@ -195,10 +197,16 @@ What must stay true:
   itself.
 - **Only what Chapiton added is changed.** In qBittorrent it has the category `chapiton`, in TorBox the tag `chapiton`.
   Both are checked again on our side before each removal. A torrent that qBittorrent already has elsewhere is not added.
-- **Each download of qBittorrent has a folder of its own**, `chapiton/{info hash}` in its usual folder. The files are
-  only removed with the torrent if it is still there, and if no other torrent has its files in it. Else they stay.
+- **Each download of qBittorrent has a folder of its own**, `chapiton/{info hash}` in its usual folder. A torrent
+  that is elsewhere is never removed, whatever its category says: it was there before, or somebody moved it. The files
+  are only removed with the torrent if no other one has its files in this folder, or was made of it. The list of all
+  the torrents comes in pages, so it is read twice: if the two are not the same, the files stay. A torrent without a
+  folder of its own only says where it is, so its files are read too.
 - **A private torrent does not go to TorBox**, whose servers would use the account of the person on the tracker. The
   caller of `add` has to say that an administrator allowed it, for the tracker of this very torrent.
+- **A program may fail on one download and not on the others** (`Said`). TorBox is asked for all of them at the same
+  time: one that it says nothing about takes as long as an answer may take, and holds no other back.
+- **What waits in the queue of TorBox is only removed if it was not there before**: a person may have put it there.
 - **What TorBox receives gets its tag, or is taken back**, whatever fails in between and even if nobody waits any more.
   What cannot be taken back at once is tried again by the next `add`, until the server stops.
 - **An address that a stranger wrote only leads to the Internet**: a redirection, or a link in an answer. `public::ask`
@@ -234,6 +242,93 @@ only `Good` is taken without a person.
   or the other releases of the site show that it may not be.
 - A size is only judged against the duration of the catalogue, never by itself.
 
+## From a download to the library
+
+`requests/shelve.rs` puts a downloaded folder in the library.
+
+- **The downloaded files belong to somebody who shares them.** They are read or linked, and never written, moved or
+  deleted. A linked file has two names and one content, so nothing ever writes in an audio file of the library. The
+  cover and `metadata.json` are always files of their own.
+- **Whoever shares the folder may change it at any time.** A file is opened without following a link, and must be the
+  one that was found: same disk, same number on it, same size, same date, and a real path below the download.
+- **Everything is checked before anything is written.** An error of the disk, a file that is not complete or a stop is
+  an error, and is tried again.
+- **A file is broken only when it holds less than it announces.** One that was made through a pipe, in fragments, or
+  cut out of a longer one without being encoded again announces nothing, or the length of another file. The scan
+  measures what it holds (`scan/flac.rs`, `scan/streamed.rs`), and the duration decides, as for an MP3 file. FLAC files
+  that were joined without being encoded again count from the start in each part: they keep the longest length known.
+- **One sign alone never refuses.** There are three: the name of the release, which was accepted before, its tags and
+  its duration. `check.rs` has one table for the last two. Tags that name another book are a doubt if the duration is
+  right, and a refusal if not. Another volume of the series, without the title, is refused in both cases.
+- **The name of an album is read as the one of a release**, with `choose::says`: there is one dictionary, and a word
+  that nothing explains is a doubt here too. But a file has other tags, so the author and the language may be missing in
+  an album. Another language is a doubt, whatever the duration is: a translation is often as long. The start of a title
+  alone, "Tides" for "Tides: Low Water", is enough with the right duration, and so is "Tides (Abridged)". The exact
+  title of the catalogue is never the one of another book. An album with nothing but a year is a doubt: "1984" is one.
+- **A doubt is not the fault of the release.** The files are whole and may be the book, so a person decides, and nothing
+  is deleted. What a person accepts goes in as it is, all the files in their order, unless one of them is broken. After
+  a refusal, the next release may be better.
+- A folder with several books gives the right one only if everything that is left out is another book. There the title
+  must be whole, and nothing in the name may be a doubt.
+- **One rename shows the book.** It is made ready in a hidden folder beside its place, whose name is always the same
+  for the same book. The next run removes what a crash left there. If the crash came after the rename, the next run
+  finds the same book with the same files in its place, and only reads it.
+- What exists in the library is never written over: the book gets another name beside it, "Title (2)". No book goes
+  inside the folder of another one.
+
+## Requests
+
+`requests/flow.rs` leads a wish to the library, with three jobs: a search, one look at all the downloads, and the way
+into the library. `people.rs` and `admin.rs` are the addresses.
+
+- **A state changes in one transaction with the job that goes on from there.** So a server that stops anywhere goes on.
+  `flow::plan` adds the job that is missing all the same, and stops a request whose job crashed three times.
+- **The row of a download is there before the program is asked.** After a stop in between, the same program is asked for
+  the same release, and gives back the download that it has.
+- **A book of the library is never fetched**: this is asked with the wish, before each search, and before a download
+  goes into the library. Another edition is the same book if the title and an author are the same. If only a short form
+  of the title is the same, or if there is no author, the durations must agree too.
+- **A release that proved to be bad stays in `refused_release`**, even when the request is gone. A program that is away,
+  a full disk or a folder that is not mounted say nothing about a release: the request waits, longer each time.
+- **`rank` never sees a refused release with the others**: a good one that was refused would hide the next choice. It
+  may take a second, so it only runs in the job, on a thread of its own.
+- **One answer proves nothing.** A download that failed or is gone must be so for a while. An error counts against a
+  release only if the program answers well otherwise.
+- **What nobody wants leaves its program, except what qBittorrent has whole**: it goes on giving it to others, and
+  `kept_files` tells the administrator where it is. Only an administrator has it removed, by naming the release that
+  they saw. A page that stayed open cannot speak about the one that came after.
+- **A restore removes nothing.** What was leaving in the backup may have been asked for again since, and only the
+  content that was replaced knew it. So `prepare` marks it (`flow::keep_what_was_leaving`): it stays in its program,
+  whole or not, and in `kept_files`. The rest goes on from the backup. At worst a book is fetched twice.
+- **A restore takes back every permission to send private torrents to TorBox** (`settings::take_permissions_back`): it
+  may have been withdrawn since, and the owner can lose their account for ever. What TorBox has is only followed.
+- **The rule of a tracker is read just before TorBox is asked**, not before Prowlarr gave the torrent or while
+  qBittorrent says no, which may take minutes: a permission that is withdrawn meanwhile is not used. Accepted: one that
+  is withdrawn while Chapiton already talks to TorBox comes too late.
+- **Accepted: one release may be in both programs** if the server dies between the answer of TorBox and the database,
+  and the permission for TorBox goes at that moment: qBittorrent is asked next. The one in TorBox stays there
+  until the owner of the account removes it.
+- **A download is asked for again once its files are there**: TorBox may need hours. What was refused meanwhile does not
+  go into the library, nor does a book that somebody else brought.
+- **The folder of qBittorrent is found by its end**, because another container names it in another way (`folders.rs`).
+  The own folder of a torrent needs both of its names. If somebody moved a torrent, only its own files are taken. A
+  folder that others share, or two that match, need a person.
+- **The files decide, then a person.** If it is not certain that they are the book, the request stops, and nothing is
+  removed or refused. An administrator who looked at them can say that they are. Taking a release by hand does not say
+  it: they only saw its name.
+- **A book that is on its way cannot be taken back.** It counts for each person who asked until its end. Else someone
+  could fill the disk with one book after the other.
+- **An ask counts for an hour, even if it is taken back** (`recent_ask`), because trackers punish an account that
+  searches all the time. A request that nobody wants any more stays for this hour too, and nobody sees it (`left_at`):
+  whoever asks for the book again finds it where it was, with the date of the next search.
+- **What an administrator says with a refusal is for those who had asked at that moment** (`reads_word`): it may name
+  one of them. Somebody who asks later only reads that the book is refused.
+- **No request waits for ever without an administrator who knows it.** `moved_at` is when it last went on: to another
+  step, or with more of its download. What stands still for `stalled_hours` is in the list `to_do`, whatever the reason:
+  a program that was taken away, a torrent that never has its turn, or a book that nobody has. It goes on by itself all
+  the same. `retry` takes it to another program if its own is not set any more.
+- `reason` is a word that the page turns into a sentence. `detail` is only for an administrator.
+
 ## Moving in from Audiobookshelf
 
 - `import/` reads a running server, with GET only. There is no API compatible with its apps.
@@ -254,7 +349,6 @@ only `Good` is taken without a person.
 
 - **Audio files.** Write a new file next to the old one, check it (duration, chapters), then replace the old one by a
   rename. Do not start ffmpeg to change a tag.
-- **Requests and library share the database.** Whether a book is already there is one query, made before any search.
 
 ## Why Rust and Svelte
 

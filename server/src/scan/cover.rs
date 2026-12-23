@@ -135,8 +135,13 @@ pub fn keep(data_dir: &Path, temporary: &Temporary) -> Result<Cover> {
 
 /// Known by its first bytes: names and headers may lie.
 pub fn kind_of(picture: &Path) -> io::Result<Option<&'static str>> {
+    kind(File::open(picture)?)
+}
+
+/// The same for a picture that is open already.
+pub fn kind(picture: impl Read) -> io::Result<Option<&'static str>> {
     let mut head = Vec::new();
-    File::open(picture)?.take(12).read_to_end(&mut head)?;
+    picture.take(12).read_to_end(&mut head)?;
     Ok(match head[..] {
         [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
         [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some("image/png"),
