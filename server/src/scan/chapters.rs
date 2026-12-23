@@ -3,13 +3,16 @@
 
 use super::{
     book::Track,
-    names::{self, DASHES, MAX_NAME},
+    names::{self, COUNTERS, DASHES, MAX_NAME, VOLUMES},
 };
-use crate::text::key;
+use crate::{
+    metadata::Metadata,
+    text::{fold, key},
+};
 
 /// What the page writes before the number of a chapter without a name.
 const CHAPTERS: [&str; 2] = ["chapter", "chapitre"];
-/// With a number, these are the name of a chapter: "Partie 12".
+/// With a number, these are the name of a chapter, also in "Chapitre12".
 const SECTIONS: [&str; 6] = ["chapter", "chapitre", "kapitel", "part", "partie", "teil"];
 /// Between the number of a file and the rest of its name.
 const MARKS: [char; 7] = ['-', '–', '—', '.', '_', ')', ']'];
@@ -20,7 +23,7 @@ const TOLERANCE_MS: u64 = 2000;
 
 /// The first one starts with the book, none after its end. `known` are those of
 /// the file beside the book: the best ones, if it has any.
-pub fn of(tracks: &[Track], known: Vec<(i64, String)>, book: &str) -> Vec<(i64, String)> {
+pub fn of(tracks: &[Track], known: Vec<(i64, String)>, book: &Metadata) -> Vec<(i64, String)> {
     let end: i64 = tracks.iter().map(|track| track.duration_ms).sum();
     let mut chapters: Vec<_> = known.into_iter().filter(|(start, _)| *start < end).collect();
     if chapters.is_empty() {
@@ -54,11 +57,11 @@ pub fn of(tracks: &[Track], known: Vec<(i64, String)>, book: &str) -> Vec<(i64, 
 
 /// Of the chapters that are a whole file: its tag, or its name if the tag says
 /// nothing that the title of the book does not say.
-fn titles(tracks: &[Track], book: &str) -> Vec<String> {
+fn titles(tracks: &[Track], book: &Metadata) -> Vec<String> {
     let tags = own(tracks.iter().map(|track| track.title.as_str()), book);
     let files = own(tracks.iter().map(|track| stem(&track.path)), book);
     let titles = tracks.iter().zip(tags).zip(files).map(|((track, tag), file)| {
-        let is_own = !tag.is_empty() && key(&track.title) != key(book);
+        let is_own = !tag.is_empty() && key(&track.title) != key(&book.title);
         if is_own { track.title.clone() } else { file }
     });
     titles.collect()
@@ -71,7 +74,8 @@ fn stem(path: &str) -> &str {
 
 /// What each of these names says alone, without the number of its place and what
 /// all of them repeat, such as the title of the book. Empty if it only counts.
-fn own<'a>(names: impl Iterator<Item = &'a str>, book: &str) -> Vec<String> {
+fn own<'a>(names: impl Iterator<Item = &'a str> + Clone, book: &Metadata) -> Vec<String> {
+    let has_spaces = names.clone().any(|name| name.contains(' '));
     let spaced = |name: &str| {
         // "02_la_lampe" has no other space, and "Le Phare -  01" has one more.
         let name = if name.contains(' ') { name.to_owned() } else { name.replace('_', " ") };
@@ -82,28 +86,83 @@ fn own<'a>(names: impl Iterator<Item = &'a str>, book: &str) -> Vec<String> {
     let names = names.iter().map(String::as_str).collect();
     // The number is before the title or after it. It leaves only once: the chapter
     // in "02 - 13 jours" is "13 jours".
-    let names = without_repeated(without_number(without_repeated(names, book)), book);
-    let only_count = only_count(&names);
+    let title = &book.title;
+    let names = without_repeated(without_number(without_repeated(names, title)), title);
+    let only_count = only_count(&names, has_spaces, book);
     let is_empty = |name| only_count || names::is_only_a_number(name);
     names.into_iter().map(|name| if is_empty(name) { "" } else { name }.to_owned()).collect()
 }
 
-/// Whether only their digits tell them apart, as "PH-01" and "PH-02".
-fn only_count(names: &[&str]) -> bool {
-    let words = |name: &&str| -> Vec<String> {
+/// Whether only a number tells them apart, and the words before it are not a name that
+/// somebody gave: they are tied to it, as in "PH-01" and "livre01", or are those of the
+/// book, as in "Le Phare T1 01". "Jour 1" and "Livre 3" are such names.
+fn only_count(names: &[&str], has_spaces: bool, book: &Metadata) -> bool {
+    let names: Vec<_> = names.iter().map(|name| fold(name)).collect();
+    let words = |name: &str| -> Vec<String> {
         let name = key(name);
         let words = name.split(|c: char| c.is_ascii_digit() || c == ' ');
         words.filter(|word| !word.is_empty()).map(str::to_owned).collect()
     };
-    let same = names.first().map(words).unwrap_or_default();
-    !same.iter().any(|word| SECTIONS.contains(&word.trim_end_matches('s')))
-        && names.iter().all(|name| words(name) == same)
+    let Some(first) = names.first() else { return false };
+    let same = words(first);
+    if same.iter().any(|word| SECTIONS.contains(&word.trim_end_matches('s')))
+        || names.iter().any(|name| words(name) != same)
+    {
+        return false;
+    }
+    let (before, after) = first.split_at(start_of_number(&names));
+    // Another program wrote "ph_01", and "_" is a space here.
+    let before = if has_spaces { before } else { before.trim_end() };
+    let is_tied = before.rsplit(' ').next().is_some_and(|word| word.contains(char::is_alphabetic));
+    is_tied || is_the_book(before, book) && is_the_book(after, book)
+}
+
+/// Where the first number starts that is not the same in all of them.
+fn start_of_number(names: &[String]) -> usize {
+    let shared = |one: &str, other: &str| {
+        let same = one.char_indices().zip(other.chars()).find(|((_, a), b)| a != b);
+        same.map_or(one.len().min(other.len()), |((at, _), _)| at)
+    };
+    let first = &names[0];
+    let end = names.iter().fold(first.len(), |end, name| shared(&first[..end], name));
+    first[..end].trim_end_matches(|c: char| c.is_ascii_digit()).len()
+}
+
+/// Whether these words are all in the names of the book and of its people, or count.
+/// "T1" does too, but not "Livre" without a number: it is a part of the book.
+fn is_the_book(text: &str, book: &Metadata) -> bool {
+    let is_digit = |c: char| c.is_ascii_digit();
+    let series = book.series.iter().map(|series| &series.name);
+    let names = [&book.title].into_iter().chain(series).chain(&book.authors).chain(&book.narrators);
+    // "Le Phare" is also "LePhare".
+    let names: Vec<_> = names
+        .flat_map(|name| [name.as_str(), short(name)])
+        .map(|name| (key(name), key(name).replace(|c| c == ' ' || is_digit(c), "")))
+        .collect();
+    let text = key(text);
+    let mut words = text.split(' ').peekable();
+    while let Some(whole) = words.next() {
+        let word = whole.trim_end_matches(is_digit);
+        let has_number =
+            word != whole || words.peek().is_some_and(|next| next.starts_with(is_digit));
+        let is_known = word.is_empty()
+            || COUNTERS.contains(&word)
+            || has_number && VOLUMES.contains(&word)
+            || names.iter().any(|(name, tied)| tied == word || name.split(' ').any(|n| n == word));
+        if !is_known {
+            return false;
+        }
+    }
+    true
+}
+
+/// "Le Phare: Les Marées 2" is often "Le Phare" in the names of its files.
+fn short(title: &str) -> &str {
+    title.split([':', '(']).next().unwrap_or_default()
 }
 
 fn without_repeated<'a>(mut names: Vec<&'a str>, book: &str) -> Vec<&'a str> {
-    // "Le Phare: Les Marées 2" is often "Le Phare" in the names of its files.
-    let short = book.split([':', '(']).next().unwrap_or_default();
-    let titles = [key(book), key(short)];
+    let titles = [key(book), key(short(book))];
     while let Some(shorter) = shorten(&names, &titles) {
         names = shorter;
     }
@@ -213,6 +272,7 @@ fn without_duration(title: &str, duration_ms: i64, place: usize) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metadata::Volume;
 
     const MINUTE: i64 = 60 * 1000;
 
@@ -226,7 +286,14 @@ mod tests {
             ..Track::default()
         };
         let tracks: Vec<_> = files.iter().map(track).collect();
-        of(&tracks, Vec::new(), book).into_iter().map(|(_, title)| title).collect()
+        let book = Metadata {
+            title: book.to_owned(),
+            authors: vec!["Zoé Durand".to_owned()],
+            narrators: vec!["Luc Petit".to_owned()],
+            series: vec![Volume { name: "Les Marées".to_owned(), number: String::new() }],
+            ..Metadata::default()
+        };
+        of(&tracks, Vec::new(), &book).into_iter().map(|(_, title)| title).collect()
     }
 
     /// The same for files whose tags only have the title of the book.
@@ -292,24 +359,57 @@ mod tests {
             ["Le Phare--0001", "Le Phare--0002"],
             ["01 - Saga - 1", "02 - Saga - 2"],
             ["Le Phare (1 sur 2)", "Le Phare (2 sur 2)"],
-            ["LePhare 01", "LePhare 02"],
-            ["PH-01", "PH-02"],
-            ["livre01", "livre02"],
-            ["Le Phare T1 01", "Le Phare T1 02"],
+            ["Plage 1", "Plage 2"],
         ] {
             assert_eq!(named_by_files(files), ["", ""], "{files:?}");
         }
-        // The page would write another number, or another word.
-        for files in [
-            ["Partie 12", "Partie 13"],
-            ["Chapitre12", "Chapitre13"],
-            ["Chapitres 1 à 5", "Chapitres 6 à 12"],
-        ] {
-            assert_eq!(named_by_files(files), files);
-        }
-        assert_eq!(named_by_files(["PH-01", "PH-02 fin"]), ["PH-01", "PH-02 fin"]);
         let book = "Le Phare: Les Marées 2";
         assert_eq!(named(book, &[(book, "Le Phare 01"), (book, "Le Phare 02")]), ["", ""]);
+    }
+
+    #[test]
+    fn a_word_and_a_number_are_a_name_if_a_person_wrote_them() {
+        for files in [
+            // A word that touches the number, or is tied to it.
+            ["livre01", "livre02"],
+            ["PH-01", "PH-02"],
+            ["01 - ph_09", "02 - ph_10"],
+            ["ph_01", "ph_02"],
+            ["01_ph_01", "02_ph_02"],
+            ["PartieUnLu1 fin", "PartieUnLu2 fin"],
+            // The names of the book and of its people.
+            ["LePhare 01", "LePhare 02"],
+            ["Le Phare T1 01", "Le Phare T1 02"],
+            ["Le Phare Tome 1 09", "Le Phare Tome 1 10"],
+            ["Phare CD1 01", "Phare CD1 02"],
+            ["Durand 1", "Durand 2"],
+            ["Marées 2 Luc Petit 1", "Marées 2 Luc Petit 2"],
+            ["Zoé Durand, Le Phare 1", "Zoé Durand, Le Phare 2"],
+        ] {
+            assert_eq!(named_by_files(files), ["", ""], "{files:?}");
+            let tags = files.map(|tag| (tag, "01 - Le Phare"));
+            assert_eq!(named("Le Phare", &tags), ["", ""], "{files:?}");
+        }
+        for files in [
+            ["Jour 1", "Jour 2"],
+            ["Jour 9", "Jour 10"],
+            ["Acte 2", "Acte 3"],
+            ["Livre 3", "Livre 4"],
+            ["Le Phare Livre 1", "Le Phare Livre 2"],
+            ["Le Phare, jour 1", "Le Phare, jour 2"],
+            ["Jour 1 (1-3)", "Jour 2 (4-6)"],
+            ["1h du matin", "2h du matin"],
+            ["Partie 12", "Partie 13"],
+            // The page would write another number.
+            ["Chapitre12", "Chapitre13"],
+            ["Chapitres 1 à 5", "Chapitres 6 à 12"],
+            ["PH-01", "PH-02 fin"],
+        ] {
+            assert_eq!(named_by_files(files), files);
+            let tags = files.map(|tag| (tag, "01 - Le Phare"));
+            assert_eq!(named("Le Phare", &tags), files);
+        }
+        assert_eq!(named_by_files(["01 - Jour 1", "02 - Jour 2"]), ["Jour 1", "Jour 2"]);
     }
 
     #[test]
@@ -338,10 +438,11 @@ mod tests {
         };
         let tracks = [track(&inside), track(&inside)];
         let expected = [(0, "Un"), (30_000, "Deux"), (60_500, "Un"), (90_000, "Deux")];
-        assert_eq!(of(&tracks, Vec::new(), ""), chapters(&expected));
+        let book = Metadata::default();
+        assert_eq!(of(&tracks, Vec::new(), &book), chapters(&expected));
         let known = [(MINUTE, "Deux"), (500, "Un"), (MINUTE, "Encore"), (2 * MINUTE, "Après")];
         let expected = [(0, "Un"), (MINUTE, "Deux")];
-        assert_eq!(of(&tracks, chapters(&known), ""), chapters(&expected));
+        assert_eq!(of(&tracks, chapters(&known), &book), chapters(&expected));
     }
 
     #[test]
@@ -351,7 +452,8 @@ mod tests {
             let duration_ms = titles.len() as i64 * MINUTE;
             let chapters = Some(inside.collect());
             let track = Track { duration_ms, chapters, ..Track::default() };
-            of(&[track], Vec::new(), "Le Phare").into_iter().map(|(_, title)| title).collect()
+            let book = Metadata::default();
+            of(&[track], Vec::new(), &book).into_iter().map(|(_, title)| title).collect()
         };
         // The page writes the number of the chapter itself.
         let titles = ["Chapter 001 - 00:01:00", "Chapitre 2 (1:01)", "003 - 00:00:59"];

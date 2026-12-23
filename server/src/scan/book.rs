@@ -214,9 +214,9 @@ pub fn read(
     let are_known = content.tracks.iter().all(|track| track.chapters.is_some());
     content.has_outer_chapters = has_outer_chapters || !are_known;
     if !content.has_outer_chapters || !json.chapters.is_empty() {
-        let title = content.metadata.as_ref().map(|metadata| metadata.title.as_str());
-        let chapters = chapters::of(&content.tracks, json.chapters, title.unwrap_or_default());
-        content.chapters = Some(chapters);
+        let nobody = Metadata::default();
+        let metadata = content.metadata.as_ref().unwrap_or(&nobody);
+        content.chapters = Some(chapters::of(&content.tracks, json.chapters, metadata));
     }
     Ok(content)
 }

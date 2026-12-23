@@ -62,10 +62,23 @@ const WORKS: [&str; 17] = [
 
 const DISCS: [&str; 4] = ["cd", "disc", "disk", "disque"];
 /// With numbers and no other word, these only count: "Track 3 of 12", "cd1_12".
-const COUNTERS: [&str; 9] =
-    ["track", "audiotrack", "piste", "cd", "disc", "disk", "disque", "of", "sur"];
+pub const COUNTERS: [&str; 12] = [
+    "track",
+    "audiotrack",
+    "piste",
+    "plage",
+    "file",
+    "fichier",
+    "cd",
+    "disc",
+    "disk",
+    "disque",
+    "of",
+    "sur",
+];
 const PARTS: [&str; 3] = ["part", "partie", "teil"];
-const VOLUMES: [&str; 9] = ["tome", "volume", "vol.", "vol", "book", "livre", "episode", "t", "#"];
+pub const VOLUMES: [&str; 9] =
+    ["tome", "volume", "vol.", "vol", "book", "livre", "episode", "t", "#"];
 
 /// Without spaces around it, and not longer than `limit` bytes.
 pub fn clip(value: &str, limit: usize) -> String {
