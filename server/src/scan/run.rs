@@ -391,7 +391,7 @@ impl<'a> Scan<'a> {
         });
         let opened = opened.await.unwrap_or_else(|error| {
             if let Error::Io(error) = error {
-                tracing::warn!("{}", access::refused("read", &self.root, &error));
+                tracing::warn!("{}", access::refused(&self.root, None, &error));
             }
             Err(Reason::FolderUnreadable)
         });

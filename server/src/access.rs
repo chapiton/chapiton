@@ -8,13 +8,15 @@ use std::{
     path::Path,
 };
 
-/// `wish` is what the server wanted: "read" or "write in".
-pub fn refused(wish: &str, path: &Path, error: &io::Error) -> String {
+/// `data` is the folder of the server, if that is where it wants to write. If not, it wants to read
+/// the folder of a library.
+pub fn refused(path: &Path, data: Option<&Path>, error: &io::Error) -> String {
+    let wish = if data.is_some() { "write in" } else { "read" };
     let advice = match error.kind() {
         io::ErrorKind::NotFound => {
             ". Mount the folder there: see \"volumes\" in the compose file".to_owned()
         }
-        io::ErrorKind::PermissionDenied => rights(path),
+        io::ErrorKind::PermissionDenied => rights(path, data),
         io::ErrorKind::ReadOnlyFilesystem => {
             ". Mount a folder there that is not read-only".to_owned()
         }
@@ -23,24 +25,36 @@ pub fn refused(wish: &str, path: &Path, error: &io::Error) -> String {
     format!("cannot {wish} {}: {error}{advice}", path.display())
 }
 
-/// Who owns it, who asks, and which of the two can change.
-fn rights(path: &Path) -> String {
+/// Who owns it, who asks, and which of the two can change. The folder of a library may be a whole
+/// disk: no command here goes through it, because it would take the files of others from them.
+fn rights(path: &Path, data: Option<&Path>) -> String {
     // The file itself may not exist: its folder is then what refuses.
-    let owned = path.ancestors().find_map(|place| Some((place.display(), Owner::of(place)?)));
+    let owned = path.ancestors().find_map(|place| Some((place, Owner::of(place)?)));
     // Linux gives this folder to the user of the process. Others have no such folder.
     let (Some((place, owner)), Some(user)) = (owned, Owner::of(Path::new("/proc/self"))) else {
         return String::new();
     };
+    let named = place.display();
     if owner.user == user.user {
+        let rights = if data.is_some() { "u+rwX" } else { "u+rX" };
         return format!(
-            ". {place} belongs to {owner}, who runs the server, and its rights refuse it. Change \
-             them on the machine (chmod -R u+rwX)"
+            ". {named} belongs to {owner}, who runs the server, and its rights refuse it. Change \
+             them on the machine (chmod {rights})"
         );
     }
-    let mut advice = format!(
-        ". {place} belongs to {owner} and the server runs as {user}. Give it to this user on the \
-         machine (chown -R {user})"
-    );
+    let mut advice = format!(". {named} belongs to {owner} and the server runs as {user}. ");
+    advice += &match data {
+        // All of it: with the database alone the server would start, and its backups fail.
+        Some(data) if place.starts_with(data) => format!(
+            "If only this server uses {}, give it to this user on the machine (chown -R {user})",
+            data.display()
+        ),
+        Some(data) => format!(
+            "Make {} on the machine and give it to this user (chown {user})",
+            data.display()
+        ),
+        None => "Let this user read it on the machine".to_owned(),
+    };
     // Nobody should run the server as root because of a message.
     if owner.user != 0 {
         advice += &format!(", or start the server with \"user: {owner}\" in the compose file");
@@ -90,14 +104,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_folder_of_another_user_is_given_or_the_server_changes() {
+    fn only_the_folder_of_the_server_changes_hands() {
         let user = Owner::of(Path::new("/proc/self")).unwrap();
-        let refusal = io::ErrorKind::PermissionDenied.into();
-        // Of root, who never runs the server.
-        let said = refused("write in", Path::new("/new/folder"), &refusal);
-        if user.user != 0 {
-            assert!(said.contains(&format!("/ belongs to 0:0 and the server runs as {user}")));
-            assert!(said.ends_with(&format!("(chown -R {user})")), "{said}");
+        // All of these belong to root, who never runs the server.
+        if user.user == 0 {
+            return;
+        }
+        let said = |path: &str, data: Option<&str>| {
+            let refusal = io::ErrorKind::PermissionDenied.into();
+            refused(Path::new(path), data.map(Path::new), &refusal)
+        };
+        let ours = said("/etc/chapiton.lock", Some("/etc"));
+        assert!(ours.contains(&format!("/etc belongs to 0:0 and the server runs as {user}")));
+        assert!(ours.contains("If only this server uses /etc"), "{ours}");
+        assert!(ours.ends_with(&format!("(chown -R {user})")), "{ours}");
+        // The folder above may be a whole disk, and so may the one of the books.
+        let new = said("/etc/new/data", Some("/etc/new/data"));
+        assert!(new.contains("/etc belongs to 0:0") && new.contains("Make /etc/new/data"), "{new}");
+        assert!(new.ends_with(&format!("(chown {user})")), "{new}");
+        for books in ["/etc", "/etc/new/books"] {
+            let said = said(books, None);
+            assert!(said.starts_with(&format!("cannot read {books}")), "{said}");
+            assert!(said.contains("/etc belongs to 0:0") && !said.contains("chown"), "{said}");
         }
     }
 }

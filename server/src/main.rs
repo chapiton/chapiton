@@ -82,7 +82,7 @@ fn serve() -> Outcome {
 /// Two servers in one folder would do every job twice. The system takes the lock
 /// back when the process ends, however it ends.
 fn lock(data_dir: &Path) -> Result<File, Box<dyn std::error::Error>> {
-    let why = |path: &Path, error: &io::Error| refused("write in", path, error);
+    let why = |path: &Path, error: &io::Error| refused(path, Some(data_dir), error);
     fs::create_dir_all(data_dir).map_err(|error| why(data_dir, &error))?;
     let path = data_dir.join("chapiton.lock");
     let file = File::options().write(true).create(true).truncate(false).open(&path);

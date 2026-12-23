@@ -53,7 +53,7 @@ fn a_data_folder_that_refuses_is_named_with_what_to_change() {
             let user = owner(dir.path());
             assert!(said.contains(&format!("{} belongs to {user}", refused.display())), "{said}");
             // It is theirs already: only its rights are wrong.
-            assert!(said.contains("chmod -R u+rwX") && !said.contains("chown"), "{said}");
+            assert!(said.contains("(chmod u+rwX)") && !said.contains("chown"), "{said}");
         }
     }
 }
