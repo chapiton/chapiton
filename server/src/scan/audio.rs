@@ -479,15 +479,58 @@ mod tests {
             let sound = read_source(&open(content), name, true, &Stop::default()).unwrap();
             (sound.duration_ms, sound.tags.album())
         };
-        for (count, album) in [(1, "Vent"), (MAX_COMMENTS, "Vent"), (MAX_COMMENTS + 1, "")] {
-            let comments = comments(count);
+        let few = comments(1);
+        // Nobody looks for the number after so long a name.
+        let hidden = [&70_000_u32.to_le_bytes()[..], &[b'x'; 70_000], &few[4..]].concat();
+        for (comments, album) in [
+            (&few, "Vent"),
+            (&comments(MAX_COMMENTS), "Vent"),
+            (&comments(MAX_COMMENTS + 1), ""),
+            (&hidden, ""),
+        ] {
             let expected = (1000, album.to_owned());
-            assert_eq!(read("opus", &opus(&comments)), expected, "{count}");
-            assert_eq!(read("ogg", &vorbis(&comments)), expected, "{count}");
+            assert_eq!(read("opus", &opus(comments)), expected);
+            assert_eq!(read("ogg", &vorbis(comments)), expected);
             // The reader takes every block, and keeps the last one.
-            for blocks in [&[(4, &comments[..])][..], &[(4, &comments), (4, &self::comments(1))]] {
-                assert_eq!(read("flac", &flac(blocks)), expected, "{count}");
+            for blocks in [&[(4, &comments[..])][..], &[(4, comments), (4, &few)]] {
+                assert_eq!(read("flac", &flac(blocks)), expected);
             }
+            // Just before the sound.
+            let last = [&(comments.len() as u32).to_be_bytes()[1..], comments].concat();
+            let last = [&SILENCE[..42], &[0x84], &last, &SILENCE[8256..]].concat();
+            assert_eq!(read("flac", &last), expected);
+        }
+    }
+
+    /// A picture is a comment too, and much longer than what is read to count them.
+    #[test]
+    fn a_picture_in_the_comments_does_not_hide_the_tags() {
+        let picture = [3, 9]
+            .iter()
+            .flat_map(|length: &u32| length.to_be_bytes())
+            .chain(*b"image/png")
+            .chain([0; 20])
+            .chain(150_000_u32.to_be_bytes())
+            .chain([1; 150_000])
+            .collect::<Vec<u8>>();
+        let letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let letter = |bits: u32| letters[(bits & 63) as usize];
+        assert_eq!(picture.len() % 3, 2);
+        let text = picture.chunks(3).flat_map(|three| {
+            let bits =
+                three.iter().chain(&[0; 2]).take(3).fold(0, |bits, &b| bits << 8 | u32::from(b));
+            let end = if three.len() == 3 { letter(bits) } else { b'=' };
+            [letter(bits >> 18), letter(bits >> 12), letter(bits >> 6), end]
+        });
+        let text: Vec<u8> = b"METADATA_BLOCK_PICTURE=".iter().copied().chain(text).collect();
+        let two = [b"\0\0\0\0\x02\0\0\0", &(text.len() as u32).to_le_bytes()[..], &text].concat();
+        let two = [&two[..], b"\x0a\0\0\0ALBUM=Vent"].concat();
+        for (name, content) in
+            [("opus", opus(&two)), ("ogg", vorbis(&two)), ("flac", flac(&[(4, &two)]))]
+        {
+            let sound = read_source(&open(&content), name, true, &Stop::default()).unwrap();
+            assert_eq!(&*sound.tags.album(), "Vent", "{name}");
+            assert_eq!(sound.picture.map(|picture| picture.len()), Some(150_000), "{name}");
         }
     }
 

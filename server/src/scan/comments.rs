@@ -14,17 +14,17 @@ pub fn count(comments: &[u8]) -> Option<u32> {
 }
 
 /// The same from the start of an Ogg file, whose second packet has the comments after a `name` of
-/// so many letters. A packet may be cut in several pages.
+/// so many letters. A packet may be cut in several pages, and its end may be further.
 pub fn count_in_ogg(file: &[u8], name: usize) -> Option<u32> {
     let (mut at, mut packet, mut comments) = (0, 0, Vec::new());
-    while packet < 2 && file.get(at..)?.starts_with(b"OggS") {
-        let count = usize::from(*file.get(at + 26)?);
-        let pieces = file.get(at + 27..at + 27 + count)?;
-        at += 27 + count;
+    while packet < 2
+        && let Some(pieces) = pieces(file, at)
+    {
+        at += 27 + pieces.len();
         for &length in pieces {
             let end = at + usize::from(length);
             if packet == 1 {
-                comments.extend(file.get(at..end.min(file.len())).unwrap_or_default());
+                comments.extend(file.get(at..end).unwrap_or_default());
             }
             at = end;
             // A shorter piece is the last one of its packet.
@@ -32,6 +32,12 @@ pub fn count_in_ogg(file: &[u8], name: usize) -> Option<u32> {
         }
     }
     self::count(comments.get(name..)?)
+}
+
+/// The lengths of the pieces of packets that are in the page that starts there.
+fn pieces(file: &[u8], at: usize) -> Option<&[u8]> {
+    let page = file.get(at..).filter(|page| page.starts_with(b"OggS"))?;
+    page.get(27..27 + usize::from(*page.get(26)?))
 }
 
 #[cfg(test)]
@@ -66,15 +72,17 @@ mod tests {
             assert_eq!(count(&comments), Some(70_000));
             assert_eq!(count(&comments[..comments.len() - 1]), None);
             for first in [19, 255, 600] {
-                let packets =
-                    [&vec![b'h'; first][..], &[b"OpusTags", &comments[..]].concat(), b"end"];
+                let packet = [b"OpusTags", &comments[..], &[1; 2000]].concat();
                 for page in [1, 2, 255] {
-                    let file = ogg(&packets, page);
-                    assert_eq!(count_in_ogg(&file, 8), Some(70_000), "{program}, {first}, {page}");
-                    for length in 0..file.len() {
-                        let found = count_in_ogg(&file[..length], 8);
-                        assert!(matches!(found, None | Some(70_000)), "{length}");
-                    }
+                    let file = ogg(&[&vec![b'h'; first], &packet, b"end"], page);
+                    // Once its piece is there, the file may end anywhere: in a piece, in the head
+                    // of a page or between two of them.
+                    let found: Vec<_> =
+                        (0..=file.len()).map(|length| count_in_ogg(&file[..length], 8)).collect();
+                    let least = file.len() - 1500;
+                    let is_right = |found: &Option<u32>| *found == Some(70_000);
+                    assert!(found[least..].iter().all(is_right), "{program}, {first}, {page}");
+                    assert!(found.iter().all(|found| found.is_none() || is_right(found)));
                 }
             }
         }

@@ -120,8 +120,9 @@ library, and that a small home machine does not notice.
 - The file goes with the folder to a new disk. A number that the database does not know is learned, for a backup from
   before it. A folder without a number, because Chapiton only reads it, has one sign: empty, its disk may be away.
 - The scan then says `folder_empty` or `folder_unknown`. After a copy without the hidden files, or when somebody emptied
-  the folder, an administrator accepts it as it is with `POST /libraries/{id}/accept`. It takes the number of the folder,
-  or writes one. A mistake loses nothing: the books are missing until the right disk is back and is accepted.
+  the folder, an administrator accepts it as it is with `POST /libraries/{id}/accept`. The database takes the number of
+  the folder, or a new one is written. A mistake loses nothing: the books are missing until the right disk is back and
+  is accepted.
 - **A refusal of the disk says nothing about a file.** What is known stays, and the next scan reads it again. The
   readers of tags take an error for the end of the file, so they read through `Source`, which remembers it.
 - **A folder is left alone while it changes.** Dates of less than a minute, of its files or of the folder itself, put it
@@ -129,7 +130,8 @@ library, and that a small home machine does not notice.
 - A link is followed only if it leads to the same library folder. `GET /files/{id}` has the same rule.
 - The scan never enters the data folder of the server, and a library cannot be in it.
 - **A tag may say anything.** What one file may take has a limit before it is read: bytes, number of chapters, points of
-  a picture. A few hundred kB can ask for gigabytes.
+  a picture. A few hundred kB can ask for gigabytes. `lofty` keeps every tag of a FLAC or of an Ogg file, so their
+  number is read before (`scan/comments.rs`). Above 5,000 the book stays, with the name of its folder.
 - The watcher only makes the page right sooner. Network shares say nothing, so every library is scanned every six hours.
   It adds jobs and writes nothing else.
 - **A start and a restore scan everything at once.** The disk went on without the database, and the backups have no
