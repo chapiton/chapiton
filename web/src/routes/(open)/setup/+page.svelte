@@ -28,10 +28,16 @@
 			remember(user, 'passkey' in way ? { passkey: way.passkey.credential_id } : {});
 			await goto('/');
 		} catch (error) {
-			if (!(error instanceof ApiError && error.status === 409)) throw error;
-			// Somebody else was faster.
-			say(text.alreadySetUp);
-			await goto('/sign-in');
+			if (!(error instanceof ApiError)) throw error;
+			if (error.reason === 'wrong_code') {
+				// The server was started again since the first step.
+				checking.wrong = { code: text.wrongCode };
+				await goto('/setup', { replace: true });
+			} else if (error.status === 409) {
+				// Somebody else was faster.
+				say(text.alreadySetUp);
+				await goto('/sign-in');
+			} else throw error;
 		}
 	}
 </script>
@@ -49,7 +55,7 @@
 		{@render step(1)}
 		<form
 			onsubmit={checking.submit(next, {
-				code: ({ reason }) => reason === 'code' && text.wrongCode
+				code: ({ reason }) => reason === 'wrong_code' && text.wrongCode
 			})}
 		>
 			<Field

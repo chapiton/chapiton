@@ -21,7 +21,7 @@ export interface Page {
 
 export type Sort = 'title' | 'added';
 
-export const libraries = (fetcher?: typeof fetch) => get<Library[]>('/libraries', fetcher);
+export const libraries = (fetcher?: typeof fetch) => get<Library[]>('/libraries', { fetcher });
 
 export function items(
 	library: number,
@@ -30,8 +30,8 @@ export function items(
 ) {
 	const query = new URLSearchParams({ sort, limit: String(limit) });
 	if (after) query.set('after', after);
-	return get<Page>(`/libraries/${library}/items?${query}`, fetcher);
+	return get<Page>(`/libraries/${library}/items?${query}`, { fetcher });
 }
 
 export const search = (q: string, fetcher?: typeof fetch) =>
-	get<{ books: Item[] }>(`/search?${new URLSearchParams({ q })}`, fetcher);
+	get<{ books: Item[] }>(`/search?${new URLSearchParams({ q })}`, { fetcher });

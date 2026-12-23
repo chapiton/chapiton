@@ -17,14 +17,15 @@ export interface Invitation {
 	expires_at: number;
 }
 
-export const people = (fetcher?: typeof fetch) => get<Person[]>('/users', fetcher);
+export const people = (fetcher?: typeof fetch) => get<Person[]>('/users', { fetcher });
 
 export const setDisabled = (id: number, disabled: boolean) =>
 	send<Person>('PATCH', `/users/${id}`, { disabled });
 
 export const removePerson = (id: number) => send('DELETE', `/users/${id}`);
 
-export const invitations = (fetcher?: typeof fetch) => get<Invitation[]>('/invitations', fetcher);
+export const invitations = (fetcher?: typeof fetch) =>
+	get<Invitation[]>('/invitations', { fetcher });
 
 /** The code is never given again. */
 export const invite = (whom: { name: string } | { user: number }) =>

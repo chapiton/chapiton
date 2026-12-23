@@ -1,7 +1,7 @@
 import { isRedirect } from '@sveltejs/kit';
 import { device } from '#lib/device.ts';
 import type { Assertion, NewPasskey } from '#lib/passkeys.ts';
-import { ApiError, get, send } from './client.ts';
+import { ApiError, ask, get, send } from './client.ts';
 
 type Fetch = typeof fetch;
 
@@ -54,33 +54,33 @@ export interface Session {
 
 // Without an account
 
-export const setup = (fetcher?: Fetch) => get<{ needed: boolean }>('/setup', fetcher);
+export const setup = (fetcher?: Fetch) => get<{ needed: boolean }>('/setup', { fetcher });
 
 /** Without a name the server makes no account: it looks at the code, which comes
  * first, then refuses the name. Nobody makes a passkey for a wrong code. */
 export const checkCode = (code: string) =>
-	send('POST', '/setup', { code, name: '', password: '' }).catch((error) => {
+	ask('/setup', { code, name: '', password: '' }).catch((error) => {
 		const refusesTheName = error instanceof ApiError && error.status === 400;
-		if (!refusesTheName || error.reason === 'code') throw error;
+		if (!refusesTheName || error.reason === 'wrong_code') throw error;
 	});
 
-export const challenge = () => send<Challenge>('POST', '/passkeys/challenge', {});
+export const challenge = () => ask<Challenge>('/passkeys/challenge', {});
 
 export const setUp = (code: string, name: string, way: NewWayIn) =>
 	send<SignedIn>('POST', '/setup', { code, name, device, ...way });
 
 export const signIn = (way: { name: string; password: string } | { passkey: Assertion }) =>
-	send<SignedIn>('POST', '/session', { device, ...way });
+	ask<SignedIn>('/session', { device, ...way });
 
 export const lookAtInvitation = (code: string, fetcher?: Fetch) =>
-	send<Invitation>('POST', '/invitation/look', { code }, fetcher);
+	ask<Invitation>('/invitation/look', { code }, { fetcher });
 
 export const acceptInvitation = (code: string, name: string, way: NewWayIn) =>
 	send<SignedIn>('POST', '/invitation', { code, name, device, ...way });
 
 // Signed in
 
-export const me = (fetcher?: Fetch) => get<User>('/me', fetcher);
+export const me = (fetcher?: Fetch) => get<User>('/me', { fetcher });
 
 /** For the pages where people arrive: whoever is in has nothing to do there. */
 export async function isSignedIn(fetcher?: Fetch) {
@@ -96,22 +96,22 @@ export async function isSignedIn(fetcher?: Fetch) {
 
 export const signOut = () => send('DELETE', '/session');
 
-export const passkeys = (fetcher?: Fetch) => get<Passkey[]>('/me/passkeys', fetcher);
+export const passkeys = (fetcher?: Fetch) => get<Passkey[]>('/me/passkeys', { fetcher });
 
 /** For a new passkey, or to prove who is there. */
-export const myChallenge = () => send<Challenge>('POST', '/me/passkeys/challenge', {});
+export const myChallenge = () => ask<Challenge>('/me/passkeys/challenge', {});
 
 export const addPasskey = (passkey: NewPasskey) => send<Passkey>('POST', '/me/passkeys', passkey);
 
 export const removePasskey = (id: number) => send('DELETE', `/me/passkeys/${id}`);
 
 export const prove = (way: { password: string } | { passkey: Assertion }) =>
-	send('POST', '/me/proof', way);
+	ask('/me/proof', way);
 
 /** `current` is left out by somebody who has no password yet. */
 export const changePassword = (change: { current?: string; new: string }) =>
 	send('POST', '/me/password', change);
 
-export const sessions = (fetcher?: Fetch) => get<Session[]>('/me/sessions', fetcher);
+export const sessions = (fetcher?: Fetch) => get<Session[]>('/me/sessions', { fetcher });
 
 export const endSession = (id: number) => send('DELETE', `/me/sessions/${id}`);

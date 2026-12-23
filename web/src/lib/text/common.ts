@@ -30,6 +30,8 @@ export const text = inLanguage({
 		tooShort: (least: number) => `Il faut ${least} caractères au moins.`,
 
 		noAnswer: 'Chapiton ne répond pas. Vérifiez votre connexion, puis réessayez.',
+		maybeDone:
+			'Chapiton ne répond pas. C’est peut-être fait quand même : rechargez la page pour le voir avant de recommencer.',
 		tooMany: 'Trop d’essais. Attendez une minute, puis réessayez.',
 		notAllowed: 'Seule la personne qui s’occupe de Chapiton peut faire cela.',
 		gone: 'Ceci n’existe plus. Revenez en arrière, puis réessayez.',
@@ -71,6 +73,8 @@ export const text = inLanguage({
 		tooShort: (least) => `At least ${least} characters are needed.`,
 
 		noAnswer: 'Chapiton does not answer. Check your connection, then try again.',
+		maybeDone:
+			'Chapiton does not answer. It may have been done all the same: load the page again to see it before you start over.',
 		tooMany: 'Too many tries. Wait a minute, then try again.',
 		notAllowed: 'Only the person who looks after Chapiton can do this.',
 		gone: 'This is not here any more. Go back, then try again.',
@@ -97,7 +101,7 @@ export function failure(error: unknown): string {
 	}
 	switch (error.status) {
 		case 0:
-			return text.noAnswer;
+			return error.reason === 'maybe_done' ? text.maybeDone : text.noAnswer;
 		case 403:
 			return text.notAllowed;
 		case 404:
