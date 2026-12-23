@@ -87,6 +87,8 @@ pub struct Book {
     pub language: String,
     pub is_foreign: bool,
     pub is_english: bool,
+    /// In its subtitle.
+    pub has_genre: bool,
 }
 
 impl Book {
@@ -132,6 +134,7 @@ impl Book {
             language: language(&metadata.language),
             is_foreign: metadata.title.chars().any(|c| c.is_alphabetic() && !c.is_ascii()),
             is_english: fold(&metadata.title).split(' ').any(|word| ENGLISH.contains(&word)),
+            has_genre: Text::has_genre(&metadata.subtitle),
         };
         book.read_title(&metadata.title);
         book.read_subtitle(&metadata.subtitle);

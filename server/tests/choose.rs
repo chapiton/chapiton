@@ -476,8 +476,19 @@ fn what_the_catalogue_adds_to_a_title() {
         &horror,
         &[
             ("Anne Durand - Contes de sel : Horreur", Good, ""),
+            ("Anne Durand - Contes de sel : Horreur [Policier]", Good, ""),
             ("Anne Durand - Contes de sel : Policier", Doubtful, "title_cut"),
             ("Anne Durand - Contes de sel", Doubtful, "title_cut"),
+        ],
+    );
+    let mut horror = book("fr", "Contes de sel", "Anne Durand", "");
+    horror.metadata.subtitle = "Horreur".to_owned();
+    check(
+        &horror,
+        &[
+            ("Anne Durand - Contes de sel : Horreur", Good, ""),
+            ("Anne Durand - Contes de sel : Policier", Doubtful, "unknown_words"),
+            ("Anne Durand - Contes de sel [CD]", Good, ""),
         ],
     );
     let whole = book("fr", "Les Royaumes - L'intégrale", "Anne Durand", "");

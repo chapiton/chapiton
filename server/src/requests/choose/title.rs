@@ -94,6 +94,9 @@ pub struct Text {
     readers: Vec<usize>,
     /// It is the title of the book, and not of a release.
     is_of_book: bool,
+    /// A genre is a part of the title: "Contes noirs : Horreur" is not "Contes
+    /// noirs : Policier".
+    keeps_genre: bool,
 }
 
 /// Whether it separates more than two words of one name.
@@ -165,7 +168,7 @@ impl Text {
     }
 
     pub fn of_book(text: &str) -> Self {
-        let mut text = Self { is_of_book: true, ..Self::new(text) };
+        let mut text = Self { is_of_book: true, keeps_genre: true, ..Self::new(text) };
         // "I, Lantern" is one name, and not the first volume of "Lantern".
         let is_letter = LETTERS[0].contains(&text.text(0));
         if is_letter && text.words.get(1).is_some_and(|word| word.gap.trim() == ",") {
@@ -173,6 +176,12 @@ impl Text {
             text.words[0].text += &next.text;
         }
         text
+    }
+
+    pub fn has_genre(text: &str) -> bool {
+        let mut text = Self::new(text);
+        text.read_words();
+        text.senses.contains(&Sense::Genre)
     }
 
     pub fn text(&self, at: usize) -> &str {
@@ -267,11 +276,12 @@ impl Text {
         };
         let entries = DICTIONARY.iter().filter_map(|(sense, languages, words)| {
             let is_alone = |length: &usize| self.breaks(at) && self.breaks(at + length);
-            let lengths = words.iter().filter_map(|words| starts(words));
-            // "Contes noirs : Horreur" is not "Contes noirs : Policier".
-            let is_label = |length: &usize| !self.is_of_book && is_alone(length);
-            let length =
-                lengths.filter(|length| *sense != Sense::Label || is_label(length)).max()?;
+            let is_used = |length: &usize| match sense {
+                Sense::Label => is_alone(length),
+                Sense::Genre => is_alone(length) && !self.keeps_genre,
+                _ => true,
+            };
+            let length = words.iter().filter_map(|words| starts(words)).filter(is_used).max()?;
             Some((length, *sense, *languages))
         });
         let (length, sense, languages) = entries.max_by_key(|entry| entry.0)?;
@@ -866,7 +876,7 @@ pub struct Reading {
 
 impl Reading {
     pub fn new(title: &str, book: &Book) -> Self {
-        let mut text = Text::new(title);
+        let mut text = Text { keeps_genre: book.has_genre, ..Text::new(title) };
         let title = text.read_names(book);
         text.read_words();
         text.read_numbers(book.title_series);

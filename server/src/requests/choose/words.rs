@@ -20,8 +20,10 @@ pub enum Sense {
     Dramatized,
     /// Read by a machine.
     Machine,
-    /// A genre and the like: it says something only alone between two marks.
+    /// It is a word of a title, unless it is alone between two marks.
     Label,
+    /// The same, for a book that does not tell its own.
+    Genre,
     Ebook,
     Comic,
     Film,
@@ -95,11 +97,11 @@ pub const DICTIONARY: &[Entry] = &[
         ],
     ),
     (Plain, "de", &["ungekurzt", "ungekuerzt", "ungekurzte lesung"]),
+    (Label, "", &["cd"]),
     (
-        Label,
+        Genre,
         "",
         &[
-            "cd",
             "dark fantasy",
             "fantasy",
             "fiction",
@@ -114,7 +116,7 @@ pub const DICTIONARY: &[Entry] = &[
         ],
     ),
     (
-        Label,
+        Genre,
         "en",
         &[
             "autobiography",
@@ -127,7 +129,7 @@ pub const DICTIONARY: &[Entry] = &[
         ],
     ),
     (
-        Label,
+        Genre,
         "fr",
         &[
             "autobiographie",
