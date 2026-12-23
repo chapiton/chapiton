@@ -53,25 +53,25 @@ pub fn mp3(file: &Source, stop: &Stop) -> Result<Option<Sound>> {
     let mut stream = Stream::new(file, parse_mp3, stop)?;
     let Some((start, first)) = stream.next(0)? else { return Ok(None) };
     let end = stream.end;
-    if let Some(samples) = stream.announced(start, first)? {
-        return Ok(Some(sound(first, samples)));
-    }
-    if end - start > SMALL && stream.is_constant(start, first)? {
-        let samples = (end - start) * 8 * first.sample_rate / first.bitrate;
-        return Ok(Some(sound(first, samples)));
-    }
-    stream.count(start).map(|samples| Some(sound(first, samples)))
+    let seconds = if let Some(samples) = stream.announced(start, first)? {
+        samples as f64 / first.sample_rate as f64
+    } else if end - start > SMALL && stream.is_constant(start, first)? {
+        ((end - start) * 8) as f64 / first.bitrate as f64
+    } else {
+        stream.count(start)?
+    };
+    Ok(Some(sound(first, seconds)))
 }
 
 pub fn aac(file: &Source, stop: &Stop) -> Result<Option<Sound>> {
     let mut stream = Stream::new(file, parse_aac, stop)?;
     let Some((start, first)) = stream.next(0)? else { return Ok(None) };
-    stream.count(start).map(|samples| Some(sound(first, samples)))
+    stream.count(start).map(|seconds| Some(sound(first, seconds)))
 }
 
-fn sound(frame: Frame, samples: u64) -> Sound {
+fn sound(frame: Frame, seconds: f64) -> Sound {
     Sound {
-        duration_ms: (samples * 1000 / frame.sample_rate) as i64,
+        duration_ms: (seconds * 1000.0) as i64,
         channels: frame.channels.into(),
         sample_rate: frame.sample_rate as i64,
     }
@@ -220,8 +220,10 @@ impl<'a> Stream<'a> {
         Ok(true)
     }
 
-    fn count(&mut self, start: u64) -> Result<u64> {
-        let (mut at, mut samples, mut frames) = (start, 0, 0_u32);
+    /// How many seconds all the frames last. Files that were joined may have
+    /// several sample rates.
+    fn count(&mut self, start: u64) -> Result<f64> {
+        let (mut at, mut seconds, mut frames) = (start, 0.0, 0_u32);
         loop {
             let frame = match self.frame(at)? {
                 Some(frame) => frame,
@@ -230,11 +232,11 @@ impl<'a> Stream<'a> {
                         at = found;
                         frame
                     }
-                    None => return Ok(samples),
+                    None => return Ok(seconds),
                 },
             };
             at += frame.length;
-            samples += frame.samples;
+            seconds += frame.samples as f64 / frame.sample_rate as f64;
             frames += 1;
             if frames.is_multiple_of(10_000) {
                 self.stop.check()?;
@@ -350,6 +352,16 @@ mod tests {
         let mut stream = Stream::new(&whole, parse_mp3, &stop).unwrap();
         let (start, first) = stream.next(0).unwrap().unwrap();
         assert!(stream.is_constant(start, first).unwrap());
+    }
+
+    /// An opening with music, then a voice at half the sample rate.
+    #[test]
+    fn each_frame_lasts_as_long_as_its_own_rate_says() {
+        let mut voice = [0; 208];
+        voice[..4].copy_from_slice(&[0xff, 0xf3, 0x80, 0xc0]);
+        let joined = file(&[sound(1000), voice.repeat(3000)].concat());
+        let found = mp3(&joined, &Stop::default()).unwrap().unwrap().duration_ms;
+        assert_eq!(found, 26_122 + 78_367);
     }
 
     #[test]
