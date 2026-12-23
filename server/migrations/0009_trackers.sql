@@ -19,22 +19,20 @@ alter table found_release add column info_hash text;
 -- asked for this very one. After a pause the others ask first.
 alter table found_release add column limits integer not null default 0;
 
--- The sites that have a release now, or had it in a search of this request. A
--- private torrent may be on several of them, and each one must allow that TorBox
--- gets it.
-create table release_site (
-    -- As in found_release. Also the info hashes of the torrent, once it was read:
-    -- another site may have it under another key.
-    release_key text    not null,
-    request_id  integer not null references request (id) on delete cascade,
-    indexer_id  integer not null,
-    indexer     text    not null,
+-- The sites that have a torrent, or had it when somebody looked. A private one may be
+-- on several of them, and each must allow that TorBox gets it. It belongs to no
+-- request: the account of the owner is still there once the book is.
+create table torrent_site (
+    info_hash  text    not null,
+    -- As Prowlarr had them then: requests::sites finds the site of today.
+    indexer_id integer not null,
+    indexer    text    not null,
     -- Once it was private there, it stays so.
-    private     integer not null,
-    primary key (release_key, request_id, indexer_id, indexer)
+    private    integer not null,
+    primary key (info_hash, indexer_id, indexer)
 ) strict, without rowid;
 
-create index release_site_by_request on release_site (request_id);
-
-insert into release_site
-select release_key, request_id, indexer_id, indexer, private from found_release;
+-- Some of these keys are not info hashes. They have the number of their site in
+-- them, and are never those of another torrent.
+insert into torrent_site
+select release_key, indexer_id, indexer, max(private) from found_release group by 1, 2, 3;

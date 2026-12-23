@@ -108,6 +108,13 @@ pub async fn rule(app: &App, name: &str, id: i64, private: bool) -> Result<Rule>
     Ok(chosen.map_or_else(|| Rule::usual(private), Rule::from))
 }
 
+/// Whether an administrator said that TorBox may have the private torrents of this
+/// tracker.
+pub fn is_private_allowed(connection: &Connection, id: i64, name: &str) -> Result<bool> {
+    let is_it = |one: &Chosen| one.id == id && one.name == name && one.private_to_torbox;
+    Ok(chosen(connection)?.iter().any(is_it))
+}
+
 fn chosen(connection: &Connection) -> Result<Vec<Chosen>> {
     Ok(settings::get(connection, TRACKERS)?.unwrap_or_default())
 }

@@ -33,7 +33,7 @@ use crate::{
     services::{
         Download, Link, Pause, Place, PrivateToTorbox, Problem, Program, Removed, Service,
         State as Progress, Torrent, is_known, is_set,
-        prowlarr::{self, Release},
+        prowlarr::{self, Indexer, Release},
         torbox,
     },
     text::key,
@@ -219,7 +219,6 @@ fn stop(t: &Transaction, id: i64, reason: &str, detail: &Value) -> Result<()> {
 /// The book is in the library. What was found for it is of no use any more.
 fn done(t: &Transaction, id: i64, item: i64) -> Result<()> {
     t.prepare_cached("delete from found_release where request_id = ?1")?.execute([id])?;
-    t.prepare_cached("delete from release_site where request_id = ?1")?.execute([id])?;
     t.prepare_cached(
         "update request set state = ?2, reason = '', detail = 'null', failures = 0, next_at = null,
              item_id = ?3, updated_at = ?4
@@ -452,6 +451,18 @@ struct Found {
     asked: Option<Program>,
 }
 
+impl Found {
+    /// The same torrent of another site is another one.
+    fn number(&self) -> String {
+        format!("{} {}", self.key, self.site.id)
+    }
+
+    /// Those that are known without its torrent.
+    fn hashes(&self) -> Vec<String> {
+        [Some(&self.key), self.info_hash.as_ref()].into_iter().flatten().cloned().collect()
+    }
+}
+
 /// Why no program can take a release.
 type Unusable = (Service, Problem);
 
@@ -484,6 +495,8 @@ enum Step {
     Refused,
     Unusable(Unusable),
     Limited(Limited),
+    /// Its site is not in Prowlarr any more, or has another number there.
+    Gone,
 }
 
 /// What a search says beside the releases.
@@ -500,24 +513,32 @@ async fn search(app: &App, task: &Task) -> Result<()> {
         return Ok(());
     };
     let (mut passed, mut unusable, mut limited) = (Vec::new(), None, None);
-    let mut looked: Option<Looked> = None;
+    let (mut looked, mut listed, mut was_gone) = (None::<Looked>, None, false);
     loop {
         task.stop.check()?;
         let is_fresh = looked.is_some() || now_ms() - request.looked_at < FRESH_MS;
         let (this, not_these) = (request.clone(), passed.clone());
         let next = app.db.read(move |c| next(c, &this, &not_these, is_fresh)).await?;
         if let Some(found) = next {
-            let key = found.key.clone();
-            match start(app, &request, found).await? {
+            if listed.is_none() {
+                // Without an answer this is known later.
+                listed = prowlarr::indexers(app).await.ok();
+            }
+            let this = found.number();
+            match start(app, &request, found, listed.as_deref()).await? {
                 Step::Ended => break,
                 Step::Refused => {}
                 Step::Unusable(why) => {
-                    passed.push(key);
+                    passed.push(this);
                     unusable = unusable.or(Some(why));
                 }
                 Step::Limited(site) => {
-                    passed.push(key);
+                    passed.push(this);
                     limited = Limited::first(limited, site);
+                }
+                Step::Gone => {
+                    passed.push(this);
+                    was_gone = true;
                 }
             }
             continue;
@@ -529,7 +550,7 @@ async fn search(app: &App, task: &Task) -> Result<()> {
         }
         // The search has a date of its own: this run came for the end of a pause.
         let date = request.looked_at + search_pause(request.searches);
-        if let Some(site) = limited.take_if(|_| now_ms() < date) {
+        if let Some(site) = limited.take_if(|_| !was_gone && now_ms() < date) {
             let id = request.id;
             app.db
                 .write(move |t| {
@@ -543,7 +564,7 @@ async fn search(app: &App, task: &Task) -> Result<()> {
             break;
         }
         match look(app, &request).await {
-            Ok(this) => looked = Some(this),
+            Ok((this, all)) => (looked, listed) = (Some(this), Some(all)),
             Err(Error::Outside(service, problem)) => {
                 not_now(app, &request, service, problem).await?;
                 break;
@@ -669,7 +690,7 @@ fn next(
                   and state = 'starting' and release_key = found.release_key) as asked
          from found_release as found
          where found.request_id = ?1
-             and found.release_key not in (select value from json_each(?2))
+             and found.release_key || ' ' || indexer_id not in (select value from json_each(?2))
              and (asked is not null or
                  (chosen or (verdict = 'good' and ?3))
                  and not exists (select 1 from refused_release as refused
@@ -702,17 +723,20 @@ fn next(
     }))
 }
 
-/// Asks every indexer, and keeps what they found.
-async fn look(app: &App, request: &Request) -> Result<Looked> {
+/// Asks every indexer, and keeps what they found. Gives all those of Prowlarr too.
+async fn look(app: &App, request: &Request) -> Result<(Looked, Vec<Indexer>)> {
     let queries = queries(&request.book.metadata);
     let asin = request.asin.clone();
     let refused = Arc::new(app.db.read(move |c| refused(c, &asin)).await?);
     let (mut all, mut looked) = (Vec::new(), Looked { is_sure: true, limited: None });
-    let (mut unasked, mut sites) = (Vec::new(), Vec::new());
+    let (mut unasked, mut sites, mut listed) = (Vec::new(), Vec::new(), Vec::new());
     for query in &queries {
         let found = prowlarr::search(app, query, prowlarr::PATIENCE).await?;
-        sites.extend(found.releases.iter().map(|one| (one.key.clone(), Site::of(one))));
+        // Any other key has the number of its site in it, and no other site has it.
+        let hashes = found.releases.iter();
+        sites.extend(hashes.filter_map(|one| Some((one.info_hash.clone()?, Site::of(one)))));
         looked.is_sure &= found.silent.is_empty();
+        listed = found.listed;
         for (indexer, pause) in found.limited {
             unasked.push(indexer.id);
             let Pause { problem, until, .. } = pause;
@@ -736,17 +760,17 @@ async fn look(app: &App, request: &Request) -> Result<Looked> {
         if is_good || query == &queries[queries.len() - 1] {
             ranked.truncate(MAX_FOUND);
             looked.is_sure &= !ranked.is_empty();
-            let id = request.id;
+            let (id, all) = (request.id, listed.clone());
             app.db
                 .write(move |t| {
                     store(t, id, &ranked, &unasked)?;
-                    sites::learn(t, id, &sites, &found.listed)
+                    sites::learn(t, &sites, &all)
                 })
                 .await?;
             break;
         }
     }
-    Ok(looked)
+    Ok((looked, listed))
 }
 
 /// The releases that are not tried now for this book.
@@ -777,6 +801,7 @@ fn queries(book: &Metadata) -> Vec<String> {
 /// The same torrent may be on several sites. If one of them is private, it is a
 /// private one, whatever the others say. `sites` knows all of them.
 fn one_of_each(releases: Vec<Release>) -> Vec<Release> {
+    let place = |one: &Release| (one.private, one.seeders);
     let mut places = HashMap::<String, usize>::new();
     let mut all = Vec::<Release>::with_capacity(releases.len());
     for release in releases {
@@ -787,7 +812,7 @@ fn one_of_each(releases: Vec<Release>) -> Vec<Release> {
             }
             Some(at) => {
                 let known = &mut all[*at];
-                if (release.private, release.seeders) > (known.private, known.seeders) {
+                if place(&release) > place(known) {
                     *known = release;
                 }
             }
@@ -863,8 +888,8 @@ fn store(
 }
 
 /// The rule of the tracker of a release, and those of its programs that are set.
-async fn programs_of(app: &App, found: &Found) -> Result<(Rule, Vec<Program>)> {
-    let rule = settings::rule(app, &found.site.name, found.site.id, found.site.private).await?;
+async fn programs_of(app: &App, site: &Site) -> Result<(Rule, Vec<Program>)> {
+    let rule = settings::rule(app, &site.name, site.id, site.private).await?;
     let mut programs = Vec::new();
     for program in rule.programs.iter().copied() {
         if is_set(app, program.service()).await? {
@@ -875,12 +900,8 @@ async fn programs_of(app: &App, found: &Found) -> Result<(Rule, Vec<Program>)> {
 }
 
 /// Those that may have this release now, in their order.
-fn allowed(
-    found: &Found,
-    mut programs: Vec<Program>,
-    torbox: Option<PrivateToTorbox>,
-) -> Vec<Program> {
-    if torbox.is_none() {
+fn allowed(found: &Found, mut programs: Vec<Program>, is_torbox_allowed: bool) -> Vec<Program> {
+    if !is_torbox_allowed {
         programs.retain(|program| *program != Program::Torbox);
     }
     // Those before the one that was asked said no. If TorBox was asked and may
@@ -891,62 +912,79 @@ fn allowed(
     programs
 }
 
-/// Gives a release to the first program that takes it.
-async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
+/// Gives a release to the first program that takes it. `listed` are the sites of
+/// Prowlarr, if it said them.
+async fn start(
+    app: &App,
+    request: &Request,
+    found: Found,
+    listed: Option<&[Indexer]>,
+) -> Result<Step> {
     const PRIVATE: Step = Step::Unusable((Service::Torbox, Problem::PrivateTorrent));
     let not_set = |rule: &Rule| {
         let service = rule.programs.last().map_or(Service::Qbittorrent, |one| one.service());
         Ok(Step::Unusable((service, Problem::NotSet)))
     };
-    let (rule, set) = programs_of(app, &found).await?;
-    if set.is_empty() {
+    // An administrator may have given it another name since the search, and the rule
+    // is for the one of today.
+    let (mut site, mut is_gone) = (found.site.clone(), false);
+    if let Some(listed) = listed {
+        match listed.iter().find(|one| one.id == site.id) {
+            Some(today) => site.name.clone_from(&today.name),
+            None => is_gone = true,
+        }
+    }
+    let (rule, set) = programs_of(app, &site).await?;
+    if set.is_empty() && !is_gone {
         return not_set(&rule);
     }
     // A tracker counts each fetch: what is known now is not learned with one.
-    let (id, keys) = (request.id, vec![found.key.clone()]);
-    let sites = app.db.read(move |c| sites::of(c, id, &keys)).await?;
-    let programs = allowed(&found, set, sites::torbox(app, &found.site, &sites).await?);
-    if programs.is_empty() {
-        return Ok(PRIVATE);
+    let mut is_torbox_allowed = !is_gone;
+    if let Some(listed) = listed.map(<[_]>::to_vec) {
+        let (here, hashes) = (found.site.clone(), found.hashes());
+        let answer = app.db.read(move |c| sites::torbox(c, &here, &hashes, &listed));
+        is_torbox_allowed &= answer.await?.is_some();
     }
-    let torrent = match fetch(app, request, &found, &programs).await? {
+    let no_program = |is_gone| if is_gone { Step::Gone } else { PRIVATE };
+    let programs = allowed(&found, set, is_torbox_allowed);
+    if programs.is_empty() {
+        return Ok(no_program(is_gone));
+    }
+    let torrent = match fetch(app, request, &found, &programs, is_gone).await? {
         Ok(torrent) => torrent,
         Err(step) => return Ok(step),
     };
     // Prowlarr may take a minute, and so may the turn of this release: only what an
     // administrator says now counts.
     let turn = app.requests.0.programs.lock().await;
-    let (rule, set) = programs_of(app, &found).await?;
+    let (rule, set) = programs_of(app, &site).await?;
     if set.is_empty() {
         return not_set(&rule);
     }
-    // What only the file tells counts for this site, and whatever the key of the
-    // release: another site may have the same torrent, and only a magnet of it.
-    let here = Site { private: torrent.is_private() || found.site.private, ..found.site.clone() };
-    let (site, mut keys) = (here.clone(), torrent.hashes().to_vec());
-    keys.push(found.key.clone());
-    let learned = app.db.write(move |t| {
-        keys.iter().try_for_each(|key| sites::add(t, id, key, &site))?;
-        sites::of(t, id, &keys)
-    });
-    let sites = learned.await?;
-    let programs = allowed(&found, set, sites::torbox(app, &here, &sites).await?);
-    let Some(last) = programs.last().copied() else { return Ok(PRIVATE) };
+    let programs = allowed(&found, set, is_torbox_allowed);
+    let Some(last) = programs.last().copied() else { return Ok(no_program(is_gone)) };
     let mut refusal = None;
     for program in programs {
-        let mut private = PrivateToTorbox::Refused;
+        // A public site may have become private since the search, and nothing in a
+        // magnet tells it. The program before may have taken a minute to say no.
+        let mut listed = Vec::new();
         if program == Program::Torbox {
-            let Some(sites) = sites_now(app, request, &here, sites.clone()).await? else {
-                return Ok(Step::Ended);
+            listed = match prowlarr::indexers(app).await {
+                Ok(listed) => listed,
+                Err(Error::Outside(service, problem)) => {
+                    not_now(app, request, service, problem).await?;
+                    return Ok(Step::Ended);
+                }
+                Err(error) => return Err(error),
             };
-            // The program before may have taken a minute to say no.
-            match sites::torbox(app, &here, &sites).await? {
-                Some(answer) => private = answer,
-                None => continue,
+            is_gone = !listed.iter().any(|one| one.id == site.id);
+            if is_gone {
+                continue;
             }
         }
-        match add(app, request, &found, program, &torrent, private).await? {
+        match add(app, request, &found, program, &torrent, listed).await? {
             Added::Ended => return Ok(Step::Ended),
+            Added::Private => {}
             Added::No { service, problem, tries } => {
                 refusal = Some((service, problem));
                 // It may have the torrent. The next one would fetch it twice.
@@ -960,40 +998,8 @@ async fn start(app: &App, request: &Request, found: Found) -> Result<Step> {
     drop(turn);
     match refusal {
         Some((service, problem)) => blame(app, request, &found, service, problem).await,
-        None => Ok(PRIVATE),
+        None => Ok(no_program(is_gone)),
     }
-}
-
-/// A public site may have become private since the search, and nothing in a magnet
-/// tells it. `None` if nobody knows it now of this one: the request waits.
-async fn sites_now(
-    app: &App,
-    request: &Request,
-    here: &Site,
-    mut sites: Vec<Site>,
-) -> Result<Option<Vec<Site>>> {
-    if here.private && sites.iter().all(|site| site.private) {
-        return Ok(Some(sites));
-    }
-    let listed = match prowlarr::indexers(app).await {
-        Ok(listed) => listed,
-        Err(Error::Outside(service, problem)) => {
-            not_now(app, request, service, problem).await?;
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
-    };
-    if !here.private && !listed.iter().any(|one| one.id == here.id) {
-        let detail = json!({ "tracker": here.name, "problem": Problem::Gone });
-        try_later(app, request, "tracker", detail).await?;
-        return Ok(None);
-    }
-    for site in &mut sites {
-        // With another name it may be another site. A doubt is private.
-        site.private |=
-            !listed.iter().any(|one| one.id == site.id && one.name == site.name && !one.private);
-    }
-    Ok(Some(sites))
 }
 
 /// The torrent of a release, or why this is over for now. A file is fetched once,
@@ -1003,6 +1009,7 @@ async fn fetch(
     request: &Request,
     found: &Found,
     programs: &[Program],
+    is_gone: bool,
 ) -> Result<std::result::Result<Torrent, Step>> {
     let is_file = matches!(found.link.place, Place::Prowlarr { .. });
     let name = torrents::name(&found.key, &found.site.name, found.site.id, found.site.private)?;
@@ -1010,6 +1017,9 @@ async fn fetch(
         let hash = found.info_hash.as_deref();
         if let Some(torrent) = torrents::read(app, &name, found.link.private, hash).await? {
             return Ok(Ok(torrent));
+        }
+        if is_gone {
+            return Ok(Err(Step::Gone));
         }
         if let Some((service, problem)) = trouble_of_all(app, programs).await? {
             if found.asked.is_none() {
@@ -1134,6 +1144,8 @@ fn word(problem: Problem) -> Result<String> {
 enum Added {
     /// It has it, or nobody wants it any more.
     Ended,
+    /// TorBox may not have it.
+    Private,
     No {
         service: Service,
         problem: Problem,
@@ -1142,18 +1154,33 @@ enum Added {
 }
 
 /// The row is there before the program is asked, so that a crash in between
-/// never makes two downloads. The caller has the turn of the programs.
+/// never makes two downloads. The caller has the turn of the programs. `listed` are
+/// the sites of Prowlarr now, for TorBox.
 async fn add(
     app: &App,
     request: &Request,
     found: &Found,
     program: Program,
     torrent: &Torrent,
-    private: PrivateToTorbox,
+    listed: Vec<Indexer>,
 ) -> Result<Added> {
     let (id, release) = (request.id, found.clone());
     let remote = program.known_id(torrent).unwrap_or_default();
-    let begun = app.db.write(move |t| begin(t, id, &release, program, &remote)).await?;
+    // What only the file tells counts for this site, and whatever the key of the
+    // release: another site may have the same torrent, and only a magnet of it.
+    let here = Site { private: torrent.is_private() || found.site.private, ..found.site.clone() };
+    let hashes = torrent.hashes().to_vec();
+    let work = move |t: &Transaction| {
+        hashes.iter().try_for_each(|hash| sites::add(t, hash, &here))?;
+        // Another search may have found it on a private site a moment ago.
+        let private = match program {
+            Program::Torbox => sites::torbox(t, &here, &hashes, &listed)?,
+            Program::Qbittorrent => Some(PrivateToTorbox::Refused),
+        };
+        let Some(private) = private else { return Ok(None) };
+        Ok(Some((begin(t, id, &release, program, &remote)?, private)))
+    };
+    let Some((begun, private)) = app.db.write(work).await? else { return Ok(Added::Private) };
     let Some((download, tries)) = begun else { return Ok(Added::Ended) };
     match program.add(app, torrent, private).await {
         Ok(remote) => {

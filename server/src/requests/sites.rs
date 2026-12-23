@@ -2,7 +2,8 @@
 //!
 //! A private torrent belongs to each private site that has it, and the owner may
 //! lose their account on any of them. So what an administrator allowed for one of
-//! them says nothing for the others, even if only that one has it now.
+//! them says nothing for the others, even if only that one has it now. The account
+//! is still there after the request, so what is known does not end with it.
 
 use rusqlite::{Connection, Transaction, params};
 use serde_json::json;
@@ -10,7 +11,6 @@ use serde_json::json;
 use super::settings;
 use crate::{
     Result,
-    app::App,
     services::{
         PrivateToTorbox,
         prowlarr::{Indexer, Release},
@@ -30,69 +30,82 @@ impl Site {
         let private = release.private || release.link.private;
         Self { id: release.indexer_id, name: release.indexer.clone(), private }
     }
+
+    /// What Prowlarr lists today for it. A person may give a site another name, or add
+    /// it again, and then it has another number. If two sites of today share one of
+    /// them each, nobody knows which one it is: it is both.
+    fn today<'a>(&self, listed: &'a [Indexer]) -> Vec<&'a Indexer> {
+        let is_same = |one: &&Indexer| one.id == self.id && one.name == self.name;
+        if let Some(one) = listed.iter().find(is_same) {
+            return vec![one];
+        }
+        listed.iter().filter(|one| one.id == self.id || one.name == self.name).collect()
+    }
 }
 
-/// What a search found, by the key of the release, and all the sites of Prowlarr. A
-/// public site that is not there any more is forgotten: nobody can ask about it. But
-/// if its number is a private one now, it may be the same one with another name.
-pub fn learn(
-    t: &Transaction,
-    request: i64,
-    found: &[(String, Site)],
-    listed: &[Indexer],
-) -> Result<()> {
-    let all = listed.iter().map(|site| json!([site.id, site.name, site.private]));
-    let all = json!(all.collect::<Vec<_>>()).to_string();
-    t.execute(
-        "update release_site set private = 1 where request_id = ?1
-             and exists (select 1 from json_each(?2) where value ->> 0 = indexer_id
-                 and value ->> 2)",
-        params![request, all],
+/// What a search found, by info hash, and all the sites of Prowlarr. A public site
+/// that is not there any more is forgotten: nobody can ask about it.
+pub fn learn(t: &Transaction, found: &[(String, Site)], listed: &[Indexer]) -> Result<()> {
+    let mut statement = t.prepare_cached(
+        "select distinct indexer_id, indexer from torrent_site where not private",
     )?;
-    t.execute(
-        "delete from release_site where request_id = ?1 and not private
-             and not exists (select 1 from json_each(?2) where value ->> 0 = indexer_id
-                 and value ->> 1 = indexer)",
-        params![request, all],
-    )?;
-    found.iter().try_for_each(|(key, site)| add(t, request, key, site))
+    let public = statement
+        .query_map([], |row| Ok(Site { id: row.get(0)?, name: row.get(1)?, private: false }))?;
+    for site in public.collect::<rusqlite::Result<Vec<_>>>()? {
+        let today = site.today(listed);
+        let sql = if today.is_empty() {
+            "delete from torrent_site where not private and indexer_id = ?1 and indexer = ?2"
+        } else if today.iter().any(|one| one.private) {
+            "update torrent_site set private = 1 where indexer_id = ?1 and indexer = ?2"
+        } else {
+            continue;
+        };
+        t.execute(sql, params![site.id, site.name])?;
+    }
+    found.iter().try_for_each(|(hash, site)| add(t, hash, site))
 }
 
 /// Once it was private there, it stays so.
-pub fn add(t: &Transaction, request: i64, key: &str, site: &Site) -> Result<()> {
+pub fn add(t: &Transaction, hash: &str, site: &Site) -> Result<()> {
     t.prepare_cached(
-        "insert into release_site (release_key, request_id, indexer_id, indexer, private)
-         select ?1, ?2, ?3, ?4, ?5 where exists (select 1 from request where id = ?2)
+        "insert into torrent_site (info_hash, indexer_id, indexer, private) values (?1, ?2, ?3, ?4)
          on conflict do update set private = max(private, excluded.private)",
     )?
-    .execute(params![key, request, site.id, site.name, site.private])?;
+    .execute(params![hash, site.id, site.name, site.private])?;
     Ok(())
 }
 
-/// Every site that is known for one of these keys. What another request knows of a
-/// private one counts too.
-pub fn of(connection: &Connection, request: i64, keys: &[String]) -> Result<Vec<Site>> {
+/// The one place that decides whether TorBox may have a torrent that `here` gives. If
+/// a site that has it is private, or was, an administrator said so for each of these.
+/// `None` if it may not. A doubt is private: so is a site that nobody can ask about.
+pub fn torbox(
+    connection: &Connection,
+    here: &Site,
+    hashes: &[String],
+    listed: &[Indexer],
+) -> Result<Option<PrivateToTorbox>> {
     let mut statement = connection.prepare_cached(
-        "select indexer_id, indexer, max(private) from release_site
-         where release_key in (select value from json_each(?1)) and (private or request_id = ?2)
-         group by indexer_id, indexer",
+        "select indexer_id, indexer, private from torrent_site
+         where info_hash in (select value from json_each(?1))",
     )?;
-    let sites = statement.query_map(params![json!(keys).to_string(), request], |row| {
+    let known = statement.query_map([json!(hashes).to_string()], |row| {
         Ok(Site { id: row.get(0)?, name: row.get(1)?, private: row.get(2)? })
     })?;
-    Ok(sites.collect::<rusqlite::Result<_>>()?)
-}
-
-/// The one place that decides whether TorBox may have a torrent that `here` gives. If
-/// a site of it is private, an administrator said so for each private one. `None` if
-/// it may not.
-pub async fn torbox(app: &App, here: &Site, sites: &[Site]) -> Result<Option<PrivateToTorbox>> {
     let mut answer = PrivateToTorbox::Refused;
-    for site in sites.iter().chain([here]).filter(|site| site.private) {
-        if !settings::rule(app, &site.name, site.id, true).await?.private_to_torbox {
+    for site in known.chain([Ok(here.clone())]) {
+        let site = site?;
+        let today = site.today(listed);
+        if today.is_empty() {
             return Ok(None);
         }
-        answer = PrivateToTorbox::AllowedByAdministrator;
+        if site.private || today.iter().any(|one| one.private) {
+            for one in today {
+                if !settings::is_private_allowed(connection, one.id, &one.name)? {
+                    return Ok(None);
+                }
+            }
+            answer = PrivateToTorbox::AllowedByAdministrator;
+        }
     }
     Ok(Some(answer))
 }

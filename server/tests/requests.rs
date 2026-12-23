@@ -213,6 +213,10 @@ impl Programs {
         self.items.iter_mut().find(|item| item["id"] == id).unwrap()
     }
 
+    fn is_private(&self, site: i64) -> bool {
+        site % 2 == 0 || site == 1 && self.is_private_now
+    }
+
     fn count(&self, done: &str) -> usize {
         self.done.iter().filter(|other| other.starts_with(done)).count()
     }
@@ -285,8 +289,7 @@ fn prowlarr(state: &mut Programs, path: &str, seen: &Seen) -> Response {
     match path {
         "/api/v1/indexer" => {
             let indexer = |(id, name): &(i64, &str)| {
-                let is_private = id % 2 == 0 || *id == 1 && state.is_private_now;
-                let privacy = if is_private { "private" } else { "public" };
+                let privacy = if state.is_private(*id) { "private" } else { "public" };
                 let language = if *name == FRENCH_SITE { "fr-FR" } else { "en-US" };
                 json!({ "id": id, "name": name, "enable": true, "protocol": "torrent",
                     "privacy": privacy, "language": language })
@@ -311,7 +314,7 @@ fn prowlarr(state: &mut Programs, path: &str, seen: &Seen) -> Response {
                     .is_none_or(|number| seen.query("query").split(' ').any(|word| word == number))
             };
             let there = state.releases.iter().filter(|known| known.indexer == indexer);
-            let there = there.filter(is_asked_for);
+            let there: Vec<_> = there.filter(is_asked_for).cloned().collect();
             let release = |known: &Known| {
                 let magnet =
                     format!("magnet:?xt=urn:btih:{}&tr=https://t.example/hush/a", known.hash);
@@ -330,9 +333,9 @@ fn prowlarr(state: &mut Programs, path: &str, seen: &Seen) -> Response {
                     "magnetUrl": (!is_file).then_some(magnet),
                     "downloadUrl": is_file.then_some(file) })
             };
-            answer(there.map(release).collect())
+            answer(there.iter().map(release).collect())
         }
-        "/1/download" | "/2/download" | "/3/download" | "/4/download" => {
+        path if path.ends_with("/download") => {
             state.done.push(format!("prowlarr file {}", &path[1..2]));
             if state.down.contains(&"file") {
                 return failure(500, json!({ "message": "hush" }));
@@ -1332,23 +1335,16 @@ async fn the_rule_of_a_tracker_is_for_this_tracker() {
     // Allowed for number 2 of a Prowlarr that is not this one any more.
     assert_eq!(put("/requests/trackers/2", all.clone()).await, StatusCode::NO_CONTENT);
     world.programs(|programs| programs.sites[1].1 = "Other Pier");
-    world.change("update request set looked_at = 0, searches = 0").await;
     world.next_job().await;
     world.until("(select detail like '%not_set%' from request)").await;
     assert_eq!(world.adds(), 0);
     assert_eq!(world.one::<i64>("select count(*) from refused_release").await, 0);
 
-    // What the one before had is still a torrent of that one.
+    // An administrator gave it this name, and says it again: no search is needed.
     assert_eq!(put("/requests/trackers/2", all.clone()).await, StatusCode::NO_CONTENT);
     world.next_job().await;
-    world.until("(select detail like '%private_torrent%' from request)").await;
-    assert_eq!(world.adds(), 0);
-    world.programs(|programs| {
-        programs.releases = vec![Known { indexer: 2, ..known("Good one", 'b') }];
-    });
-    world.change("update request set looked_at = 0").await;
-    world.next_job().await;
-    world.until_downloading('b').await;
+    world.until_downloading('a').await;
+    assert_eq!(world.one::<i64>("select count(distinct indexer) from found_release").await, 1);
     assert_eq!(world.programs(|programs| programs.count("torbox add")), 1);
 
     // It can be taken back while Prowlarr is down, and never written wrongly.
@@ -1648,13 +1644,11 @@ async fn a_permission_that_is_withdrawn_meanwhile_is_not_used() {
 async fn a_site_that_is_not_public_any_more_sends_nothing_to_torbox() {
     let private = json!({ "service": "torbox", "problem": "private_torrent" });
     let away = json!({ "service": "prowlarr", "problem": "failed" });
-    let gone = json!({ "tracker": "Harbour", "problem": "gone" });
     for (case, reason, detail, tries) in [
         ("private", "service", &private, 1),
-        // Another Prowlarr gives this number to another site.
-        ("another", "service", &private, 1),
         ("away", "service", &away, 3),
-        ("gone", "tracker", &gone, 3),
+        // The search says it.
+        ("gone", "nothing", &Value::Null, 3),
     ] {
         let world = World::with(&["prowlarr", "torbox"], vec![known("Good one", 'a')]).await;
         world.programs(|programs| programs.down.push("torbox"));
@@ -1664,7 +1658,6 @@ async fn a_site_that_is_not_public_any_more_sends_nothing_to_torbox() {
             programs.down.clear();
             match case {
                 "private" => programs.is_private_now = true,
-                "another" => programs.sites[0].1 = "Other Pier",
                 "away" => programs.down.push("prowlarr"),
                 _ => programs.sites.clear(),
             }
@@ -1887,6 +1880,81 @@ async fn what_another_request_knows_of_a_site_that_is_private_now_counts() {
     assert_eq!(world.programs(|programs| programs.count("torbox add")), 0);
 }
 
+/// The private site has another name or another number in Prowlarr by now. A public one
+/// has its torrent.
+#[tokio::test]
+async fn a_permission_is_for_the_site_of_today() {
+    for (case, sites, allowed) in [
+        ("the same", &[(2, "Quiet Pier")][..], &[2][..]),
+        ("another name", &[(2, "Old Pier")], &[2]),
+        ("another number", &[(6, "Quiet Pier")], &[6]),
+        ("public now", &[(5, "Quiet Pier")], &[5]),
+        // Nobody knows which of them it is.
+        ("both", &[(6, "Quiet Pier"), (2, "Old Pier")], &[2, 6]),
+        ("gone", &[(4, "Deep Dock")], &[]),
+    ] {
+        let world = World::without_a_program(on_sites(&[2]), &[(1, "Harbour"), (2, "Quiet Pier")]);
+        let world = world.await;
+        world.programs(|programs| {
+            programs.sites = [&[(1, "Harbour")], sites].concat();
+            programs.silent = sites.iter().map(|site| site.0).collect();
+        });
+        world.set("torbox").await;
+        world.search_again(&[1]).await;
+        for site in allowed {
+            world.next_job().await;
+            world.live(1).await;
+            assert_eq!(world.adds(), 0, "{case}");
+            world.allow_private(*site).await;
+        }
+        world.next_job().await;
+        world.live(1).await;
+        assert_eq!(world.programs(|programs| programs.count("torbox add")), allowed.len().min(1));
+        if case == "gone" {
+            // TorBox gets another one, and qBittorrent may have this one.
+            let other = Known { title: "Good two", ..known("Good two", 'b') };
+            world.programs(|programs| programs.releases.push(other));
+            world.change("update request set looked_at = 0").await;
+            world.next_job().await;
+            world.until_downloading('b').await;
+            world.set("qbittorrent").await;
+            world.ask(TIDES).await;
+            world.until_downloading('a').await;
+            let done = world.programs(|programs| programs.done.clone());
+            let expected =
+                ["torbox add", "qbittorrent add"].into_iter().zip([hash('b'), hash('a')]);
+            assert_eq!(
+                done,
+                expected.map(|(add, hash)| format!("{add} {hash}")).collect::<Vec<_>>()
+            );
+        }
+        world.stop().await;
+    }
+}
+
+/// Only the search finds its new number. What waits for another site does not put it off.
+#[tokio::test]
+async fn a_limit_does_not_hide_that_another_site_is_gone() {
+    let on = |indexer| Known { indexer, ..known("Good a", 'a') };
+    let world = World::asleep(&["prowlarr", "torbox"], vec![on(3), as_file("Good b")]).await;
+    world.programs(|programs| {
+        programs.sites = vec![(1, "Harbour"), (3, "Lighthouse")];
+        programs.fetch_limit = Some((429, ""));
+        programs.down.push("full");
+    });
+    world.wake_up();
+    world.ask(SALT).await;
+    world.until_reason("service").await;
+    world.programs(|programs| {
+        programs.sites[1].0 = 5;
+        programs.releases[0].indexer = 5;
+        programs.down.clear();
+    });
+    world.next_job().await;
+    world.until_downloading('a').await;
+    assert_eq!(world.programs(|programs| programs.count("prowlarr file 1")), 1);
+}
+
 /// Two sites that do not say the info hash have two releases. Only the file of the
 /// first one tells that it is the torrent of the second one.
 #[tokio::test]
@@ -1918,8 +1986,8 @@ async fn a_public_site_that_had_the_torrent_may_be_private_now() {
         ("private", 0, 0),
         ("another and private", 0, 0),
         ("public again", 0, 0),
+        ("another", 1, 1),
         // Nobody will ever know more: the next search forgets it.
-        ("another", 0, 1),
         ("gone", 0, 1),
     ] {
         let sites = [(1, "Harbour"), (3, "Lighthouse")];
@@ -1938,7 +2006,7 @@ async fn a_public_site_that_had_the_torrent_may_be_private_now() {
             }
         });
         if case == "public again" {
-            world.change("update release_site set private = 1 where indexer_id = 1").await;
+            world.change("update torrent_site set private = 1 where indexer_id = 1").await;
         }
         world.set("torbox").await;
         for expected in [at_once, after_a_search] {
