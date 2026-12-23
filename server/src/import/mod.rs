@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
-    accounts::{self, Role},
+    accounts::{self, Role, User},
     app::{App, now_ms},
     jobs::{self, Kind, Task},
     settings, text,
@@ -228,6 +228,7 @@ struct Imported {
 /// Creates the new accounts and queues the import. All of it, or nothing.
 async fn start(
     State(app): State<App>,
+    admin: User,
     Json(form): Json<Start>,
 ) -> Result<(StatusCode, Json<Option<Last>>)> {
     let source = form.server.source(&app)?;
@@ -274,6 +275,7 @@ async fn start(
     let waiting = app.clone();
     app.db
         .write(move |t| {
+            accounts::still_admin(t, admin.session)?;
             let unfinished: bool = t.query_row(
                 "select exists (select 1 from job
                      where state in ('queued', 'running') and kind = ?1)",

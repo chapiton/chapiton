@@ -2,10 +2,18 @@
 
 mod common;
 
-use axum::http::{Method, StatusCode};
-use chapiton::{accounts, db::Db};
+use std::convert::Infallible;
+
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode},
+};
+use chapiton::{accounts, db::Db, http};
 use common::{ADMIN, LISTENER, Server};
+use futures_util::{future::join_all, stream};
+use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use tower::ServiceExt;
 
 const PASSWORD: &str = "correct horse";
 
@@ -113,6 +121,22 @@ async fn the_first_account_needs_the_code_of_the_log() {
 
     assert_eq!(anonymous(&server, Method::POST, setup, form(&code)).await, StatusCode::CONFLICT);
     assert_eq!(accounts::prepare_setup(&server.app).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn only_one_of_two_people_is_the_first() {
+    let server = Server::empty();
+    let code = accounts::prepare_setup(&server.app).await.unwrap().unwrap();
+    let answers = join_all(["Ada", "Ben", "Cleo"].map(|name| {
+        let form = json!({ "code": code, "name": name, "password": PASSWORD });
+        anonymous(&server, Method::POST, "/api/v1/setup", Some(form))
+    }));
+    let mut answers = answers.await;
+    answers.sort();
+    assert_eq!(answers, [StatusCode::OK, StatusCode::CONFLICT, StatusCode::CONFLICT]);
+    let count = "select count(*) from user";
+    let count = server.app.db.read(|c| Ok(c.query_row(count, [], |row| row.get::<_, i64>(0))?));
+    assert_eq!(count.await.unwrap(), 1);
 }
 
 /// The page checks the code alone, as its first step.
@@ -272,6 +296,97 @@ async fn the_last_administrator_stays() {
     assert_eq!(call(Method::DELETE, None).await.0, StatusCode::CONFLICT);
     let (_, me) = server.call(&server.admin, Method::GET, "/api/v1/me", None).await;
     assert_eq!(me["role"], "admin");
+}
+
+/// Checking a password takes a while. Whoever knew the old one must not come in behind the change
+/// that shuts them out, nor undo it.
+#[tokio::test]
+async fn a_password_that_was_replaced_meanwhile_opens_nothing() {
+    let own = "/api/v1/me/password";
+    for (uri, form) in [
+        ("/api/v1/session", json!({ "name": "listener", "password": PASSWORD })),
+        (own, json!({ "current": PASSWORD, "new": "another one" })),
+    ] {
+        let server = Server::start().await;
+        let first = Some(json!({ "new": PASSWORD }));
+        let set = server.call(&server.listener, Method::POST, own, first).await.0;
+        assert_eq!(set, StatusCode::NO_CONTENT);
+        let (started, has_started) = tokio::sync::oneshot::channel();
+        let (go_on, may_go_on) = std::sync::mpsc::channel();
+        let replaced = server.app.db.write(move |t| {
+            started.send(()).unwrap();
+            may_go_on.recv().unwrap();
+            Ok(t.execute("update user set password = 'replaced' where id = 2", [])?)
+        });
+        let late = async {
+            has_started.await.unwrap();
+            // The old password is still right, then the request waits for the change.
+            let request = server.call(&server.listener, Method::POST, uri, Some(form));
+            // Passwords are checked one at a time, so the first one is done after these.
+            let others = async {
+                for _ in 0..3 {
+                    let nobody = credentials("nobody", PASSWORD);
+                    anonymous(&server, Method::POST, "/api/v1/session", nobody).await;
+                }
+                go_on.send(()).unwrap();
+            };
+            tokio::join!(request, others).0
+        };
+        let (replaced, (status, _)) = tokio::join!(replaced, late);
+        assert_eq!((replaced.unwrap(), status), (1, StatusCode::UNAUTHORIZED), "{uri}");
+        let left = "select password, (select count(*) from session where user_id = 2) from user
+                        where id = 2";
+        let read = |row: &rusqlite::Row| Ok((row.get(0)?, row.get(1)?));
+        let left = server.app.db.read(move |c| Ok(c.query_row(left, [], read)?)).await;
+        assert_eq!(<(String, i64)>::from(left.unwrap()), ("replaced".to_owned(), 1), "{uri}");
+    }
+}
+
+/// A client sends the end of its request when it wants. Somebody who was an administrator when it
+/// began could wait until their account is closed, and open it again.
+#[tokio::test]
+async fn an_administrator_who_lost_their_rights_meanwhile_changes_nothing() {
+    let account = json!({ "name": "Zoé", "password": PASSWORD, "role": "listener" });
+    let open_again = json!({ "role": "admin", "disabled": false });
+    for lost in [
+        "update user set role = 'listener' where id = 1",
+        "update user set disabled = 1 where id = 1",
+        "delete from session where user_id = 1",
+    ] {
+        for (method, uri, form) in [
+            (Method::POST, "/api/v1/users", &account),
+            (Method::PATCH, "/api/v1/users/1", &open_again),
+        ] {
+            let server = Server::start().await;
+            let users = async || {
+                let sql = "select count(*), sum(role = 'admin' and disabled = 0) from user";
+                let read = |row: &rusqlite::Row| Ok((row.get(0)?, row.get(1)?));
+                let read = server.app.db.read(move |c| Ok(c.query_row(sql, [], read)?));
+                <(i64, i64)>::from(read.await.unwrap())
+            };
+            let (app, form) = (server.app.clone(), form.to_string());
+            // The server only reads this once it let the request in.
+            let late = stream::once(async move {
+                app.db.write(move |t| Ok(t.execute(lost, [])?)).await.unwrap();
+                Ok::<_, Infallible>(form)
+            });
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("host", "127.0.0.1")
+                .header("authorization", format!("Bearer {}", server.admin))
+                .header("content-type", "application/json")
+                .body(Body::from_stream(late))
+                .unwrap();
+            let router = http::router(server.app.clone(), Vec::new());
+            let answer = router.oneshot(request).await.unwrap();
+            assert_eq!(answer.status(), StatusCode::FORBIDDEN, "{lost}, {uri}");
+            let body = answer.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, r#"{"error":"not allowed"}"#, "{lost}, {uri}");
+            let left = i64::from(lost.starts_with("delete"));
+            assert_eq!(users().await, (2, left), "{lost}, {uri}");
+        }
+    }
 }
 
 /// Trying names must not fill the memory.

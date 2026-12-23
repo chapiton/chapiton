@@ -54,6 +54,8 @@ library, and that a small home machine does not notice.
 - **What opens an account for good needs a proof less than ten minutes old on this device** (`recent_proof`): a new
   passkey, a first password, a password or an invitation for the account of somebody else, a new administrator. Whoever
   finds an open page cannot make a way in for themselves.
+- **What opens the server is allowed once more in the transaction** (`still_admin`). A client sends the end of its
+  request when it wants, so an administrator whose account was just closed could open it again.
 - A key that could never sign in is refused when it is made. Later is too late: the person already relies on it.
 - **A new way in leaves nothing of the old ones** (`close`): neither the devices, the passkeys, the password, nor the
   invitations that the account made. This is so for an invitation to an account, a password from an administrator and

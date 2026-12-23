@@ -902,6 +902,20 @@ pub(crate) fn check_new(name: &str, password: &str) -> Result<()> {
     check_password(password)
 }
 
+/// Call this in the transaction that relies on it. Whoever asks was an
+/// administrator when the request came, but a client sends the end of it as late
+/// as it wants, and other programs answer it slowly: they may have lost their
+/// rights since.
+pub(crate) fn still_admin(t: &Transaction, session: i64) -> Result<()> {
+    let right: bool = t.query_row(
+        "select exists (select 1 from session join user on user.id = user_id
+             where session.id = ?1 and role = 'admin' and disabled = 0)",
+        [session],
+        |row| row.get(0),
+    )?;
+    if right { Ok(()) } else { Err(Error::Forbidden) }
+}
+
 async fn add_user(
     State(app): State<App>,
     admin: User,
@@ -912,6 +926,7 @@ async fn add_user(
     let mut created = app
         .db
         .write(move |t| {
+            still_admin(t, admin.session)?;
             if form.role == Role::Admin {
                 recent_proof(t, admin.session)?;
             }
@@ -948,6 +963,7 @@ async fn change_user(
     let mut changed = app
         .db
         .write(move |t| {
+            still_admin(t, admin.session)?;
             // Each opens the server to somebody for good.
             if hash.is_some() || change.role == Some(Role::Admin) {
                 recent_proof(t, admin.session)?;

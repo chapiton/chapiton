@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     DAY_MS, NewPasskey, Role, User, WayIn, check_name, close, create_session, create_user,
-    hash_token, random, recent_proof, signed_in, webauthn::encode,
+    hash_token, random, recent_proof, signed_in, still_admin, webauthn::encode,
 };
 use crate::{
     Error, Result,
@@ -98,13 +98,8 @@ pub async fn invite(
         .db
         .write(move |t| {
             let now = now_ms();
-            // They may have lost their rights or this session since the request came.
-            // What ends their invitations has run already, and would leave this one.
-            let sql = "select exists (select 1 from session join user on user.id = user_id
-                           where session.id = ?1 and role = 'admin' and disabled = 0)";
-            if !t.query_row(sql, [admin.session], |row| row.get(0))? {
-                return Err(Error::Forbidden);
-            }
+            // What ends the invitations of an administrator does not run a second time.
+            still_admin(t, admin.session)?;
             if let Some(user) = form.user {
                 // This opens the account of somebody else.
                 recent_proof(t, admin.session)?;

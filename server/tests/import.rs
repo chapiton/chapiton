@@ -1226,6 +1226,33 @@ async fn an_account_removed_meanwhile_does_not_stop_the_others() {
     assert!(!dump(&server).iter().any(theirs), "somebody else got a position");
 }
 
+/// The other server belongs to whoever asks, so it may answer once their account is closed here.
+#[tokio::test]
+async fn an_administrator_who_lost_their_rights_meanwhile_makes_no_account() {
+    for lost in [
+        "update user set role = 'listener' where id = 1",
+        "update user set disabled = 1 where id = 1",
+        "delete from session where user_id = 1",
+    ] {
+        let server = start().await;
+        let fake = Fake::start(Vec::new()).await;
+        fake.add_person("zoe", "Zoé", json!([]), json!([]));
+        let signs = Arc::new([const { Notify::const_new() }; 2]);
+        let people = json!({ "users": fake.change(|shelf| shelf.people.clone()) });
+        fake.trouble("/api/users", Trouble::Held(people, Arc::clone(&signs)));
+        let new = json!({ "name": "Back", "password": "a good password", "role": "admin" });
+        let form = fake.form(json!([{ "id": "zoe", "new": new }]));
+        let change = async {
+            signs[0].notified().await;
+            run(&server, lost).await;
+            signs[1].notify_one();
+        };
+        let ((status, answer), ()) = tokio::join!(start_import(&server, form), change);
+        assert_eq!((status, answer), (StatusCode::FORBIDDEN, json!({ "error": "not allowed" })));
+        assert_eq!(dump(&server).len(), 2, "{lost}: {:?}", dump(&server));
+    }
+}
+
 /// The import has already found which book is which.
 #[tokio::test]
 async fn a_book_removed_meanwhile_gives_nothing_to_the_next_one() {
