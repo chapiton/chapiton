@@ -105,11 +105,12 @@ export const addPasskey = (passkey: NewPasskey) => send<Passkey>('POST', '/me/pa
 
 export const removePasskey = (id: number) => send('DELETE', `/me/passkeys/${id}`);
 
-/** Until when the server takes the last proof, in milliseconds. 0 when it wants one. */
+/** Until when the server takes the last proof: a date, as all of them in milliseconds. 0 when
+ * it wants one. */
 export async function proofEnds() {
 	try {
 		const { until } = await get<{ until: number | null }>('/me/proof');
-		return (until ?? 0) * 1000;
+		return until ?? 0;
 	} catch (error) {
 		// An older server does not say it: it may want one.
 		if (error instanceof ApiError && [404, 405].includes(error.status)) return 0;

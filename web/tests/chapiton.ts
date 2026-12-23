@@ -169,13 +169,13 @@ export async function prove(page: Page) {
 /** Says for the server how long it still takes the last proof. A new one is good for
  * ten minutes. */
 export async function sayProof(page: Page, minutes: number) {
-	const inSeconds = (minutes: number) => Math.floor(Date.now() / 1000) + 60 * minutes;
-	let until = minutes ? inSeconds(minutes) : null;
+	const after = (minutes: number) => Date.now() + minutes * 60_000;
+	let until = minutes ? after(minutes) : null;
 	await page.route('**/api/v1/me/proof', async (route) => {
 		if (route.request().method() === 'GET') return route.fulfill({ json: { until } });
 		await route.continue();
 		const response = await route.request().response();
-		if (response?.ok()) until = inSeconds(10);
+		if (response?.ok()) until = after(10);
 	});
 }
 
