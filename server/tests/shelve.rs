@@ -36,6 +36,7 @@ const PLAIN: &[u8] = include_bytes!("fixtures/plain.mp3");
 const VBR: &[u8] = include_bytes!("fixtures/vbr.mp3");
 const M4B: &[u8] = include_bytes!("fixtures/chapters.m4b");
 const FLAC: &[u8] = include_bytes!("fixtures/silence.flac");
+const FRAGMENTS: &[u8] = include_bytes!("fixtures/fragments.m4b");
 const OPUS: &[u8] = include_bytes!("fixtures/silence.opus");
 const HOUR: usize = 3600;
 
@@ -565,6 +566,55 @@ async fn what_the_tags_and_the_duration_say_together() {
     let mut book = wanted(ROAD, 0);
     book.metadata.asin = Some("B0TEST0001".to_owned());
     home.shelve("asin.wav", &book).await;
+}
+
+/// These files are whole, but what their start says of their length is nothing, or is not true.
+#[tokio::test]
+async fn a_file_does_not_always_say_how_long_it_is() {
+    let home = Home::new().await;
+    // Where the frames start in this file, and after the eighth of the sixteen that it has.
+    let (start, middle) = (8256, 8256 + 8 * 11);
+    let mut piped = FLAC.to_vec();
+    piped[21..26].fill(0);
+    let unknown = |length: u32| {
+        let mut wav = wav(HOUR, &[]);
+        let place = wav.windows(4).position(|name| name == b"data").unwrap() + 4;
+        wav[place..place + 4].copy_from_slice(&length.to_le_bytes());
+        // Nothing can follow a sound without an end.
+        wav.truncate(place + 4 + HOUR);
+        wav
+    };
+    let mut wrong = Vec::new();
+    for (index, (files, duration_ms)) in [
+        (vec![("a.m4b", FRAGMENTS.to_vec())], 3128),
+        (vec![("a.flac", piped)], 1000),
+        (vec![("a.wav", unknown(0))], HOUR * 1000),
+        (vec![("a.wav", unknown(u32::MAX))], HOUR * 1000),
+        (vec![("a.flac", [FLAC, &[0; 200_000]].concat())], 1000),
+        (
+            vec![
+                ("1.flac", FLAC[..middle].to_vec()),
+                ("2.flac", [&FLAC[..start], &FLAC[middle..]].concat()),
+            ],
+            1000,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (name, content) in &files {
+            home.download(&format!("{index}/{name}"), content);
+        }
+        let mut book = wanted("Le Phare", 0);
+        book.metadata.authors = vec!["o".repeat(index + 1)];
+        let answer = home.trust(&index.to_string(), &book).await;
+        let last = "select coalesce((select duration_ms from item order by id desc), 0)";
+        let last = home.count(last).await;
+        if !matches!(answer, Shelved::Done(_)) || last != duration_ms as i64 {
+            wrong.push((index, answer, last));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 #[tokio::test]

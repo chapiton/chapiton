@@ -3,23 +3,24 @@
 
 use std::{
     fs::File,
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read},
 };
 
 use crate::{
     Result,
     jobs::Stop,
-    scan::{audio::Sound, id3},
+    scan::{
+        audio::Sound,
+        flac::Flac,
+        id3,
+        source::{number, read_at},
+        streamed::{MAX_PARTS, is_unknown},
+    },
 };
 
 /// In bytes for each second. The lightest codecs for speech take three times more.
 const LIGHTEST: i64 = 250;
-/// Some programs make a part for every few seconds of sound. A file made of millions of them would
-/// be read for hours.
-const MAX_PARTS: usize = 100_000;
 const LONGEST_OGG_PAGE: u64 = 27 + 255 + 255 * 255;
-/// Many times more than any program writes.
-const LONGEST_FLAC_FRAME: u64 = 1024 * 1024;
 /// Between what an MP3 file announces and what it holds.
 const TOLERANCE_MS: i64 = 1000;
 
@@ -30,11 +31,13 @@ pub fn is_cut(file: &File, sound: &Sound, stop: &Stop) -> Result<bool> {
         return Ok(true);
     }
     // Whatever the format, tags may come before the sound.
-    let start = id3::after(0, stop, |at, head| read(file, at, 10)?.as_slice().read(head))?;
+    let start = id3::after(0, stop, |at, head| read_at(file, at, 10)?.as_slice().read(head))?;
     let Some(start) = start else { return Ok(true) };
-    let head = read(file, start, 12)?;
+    let head = read_at(file, start, 12)?;
     let is_cut = match &head[..] {
-        [b'f', b'L', b'a', b'C', ..] => is_flac_cut(file, start, size)?,
+        [b'f', b'L', b'a', b'C', ..] => {
+            Flac::read(file, start, stop)?.is_none_or(|flac| flac.is_cut())
+        }
         [b'O', b'g', b'g', b'S', ..] => is_ogg_cut(file, size)?,
         [b'R', b'I', b'F', b'F', ..] => is_chunk_cut(file, size, u32::from_le_bytes, stop)?,
         [b'F', b'O', b'R', b'M', ..] => is_chunk_cut(file, size, u32::from_be_bytes, stop)?,
@@ -44,24 +47,12 @@ pub fn is_cut(file: &File, sound: &Sound, stop: &Stop) -> Result<bool> {
     Ok(is_cut)
 }
 
-/// What there is at this place, `length` bytes at most.
-fn read(mut file: &File, at: u64, length: u64) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    file.seek(SeekFrom::Start(at))?;
-    file.take(length).read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-fn number(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0, |number, &byte| number << 8 | u64::from(byte))
-}
-
 /// Each part says its size, and the one that holds the sound ends after the end of the file.
 fn is_mp4_cut(file: &File, size: u64, stop: &Stop) -> Result<bool> {
     let mut at = 0;
     for _ in 0..MAX_PARTS {
         stop.check()?;
-        let head = read(file, at, 16)?;
+        let head = read_at(file, at, 16)?;
         if head.len() < 8 {
             return Ok(false);
         }
@@ -86,13 +77,12 @@ fn is_chunk_cut(file: &File, size: u64, number: fn([u8; 4]) -> u32, stop: &Stop)
     let mut at = 12;
     for _ in 0..MAX_PARTS {
         stop.check()?;
-        let head = read(file, at, 8)?;
+        let head = read_at(file, at, 8)?;
         let Some((name, length)) = head.split_first_chunk::<4>() else { return Ok(false) };
         let Ok(length) = length.try_into().map(number) else { return Ok(false) };
         let end = at + 8 + u64::from(length);
         if matches!(name, b"data" | b"SSND") {
-            // Who writes without knowing the length yet says the longest one.
-            return Ok(end > size && length != u32::MAX);
+            return Ok(end > size && !is_unknown(length));
         }
         // Each one starts at an even place.
         at = end + u64::from(length % 2);
@@ -102,7 +92,7 @@ fn is_chunk_cut(file: &File, size: u64, number: fn([u8; 4]) -> u32, stop: &Stop)
 
 /// The last page is whole, and says that it is the last one.
 fn is_ogg_cut(file: &File, size: u64) -> io::Result<bool> {
-    let end = read(file, size.saturating_sub(2 * LONGEST_OGG_PAGE), 2 * LONGEST_OGG_PAGE)?;
+    let end = read_at(file, size.saturating_sub(2 * LONGEST_OGG_PAGE), 2 * LONGEST_OGG_PAGE)?;
     let Some(at) = end.windows(4).rposition(|mark| mark == b"OggS") else { return Ok(true) };
     let page = &end[at..];
     let Some(&count) = page.get(26) else { return Ok(true) };
@@ -112,75 +102,13 @@ fn is_ogg_cut(file: &File, size: u64) -> io::Result<bool> {
     Ok(length > page.len() || !is_last)
 }
 
-/// The last frame goes as far as the start of the file says.
-fn is_flac_cut(file: &File, start: u64, size: u64) -> io::Result<bool> {
-    // After the name of the format and the head of the first block.
-    let info = read(file, start + 8, 18)?;
-    if info.len() < 18 {
-        return Ok(true);
-    }
-    let block = number(&info[2..4]);
-    let samples = number(&info[10..18]) & 0xf_ffff_ffff;
-    let longest = match number(&info[7..10]) {
-        0 => LONGEST_FLAC_FRAME,
-        longest => longest.min(LONGEST_FLAC_FRAME),
-    };
-    // Something else may follow the sound.
-    let length = longest + 64 * 1024;
-    let end = read(file, size.saturating_sub(length), length)?;
-    let last = (0..end.len()).rev().find_map(|at| end_of_flac_frame(&end[at..], block));
-    Ok(last.is_none_or(|last| last < samples))
-}
-
-/// The number of samples from the start of the file to the end of the frame that starts here.
-fn end_of_flac_frame(bytes: &[u8], block: u64) -> Option<u64> {
-    let head = bytes.first_chunk::<5>()?;
-    let (size, rate) = (head[2] >> 4, head[2] & 15);
-    if head[0] != 0xff || head[1] & 0xfe != 0xf8 || size == 0 || rate == 15 || head[3] & 1 != 0 {
-        return None;
-    }
-    // Written as UTF-8 writes a letter, with up to seven bytes.
-    let more = match head[4].leading_ones() {
-        0 => 0,
-        count @ 2..=7 => count as usize - 1,
-        _ => return None,
-    };
-    let first = u64::from(head[4]) & (0x7f >> head[4].leading_ones());
-    let place = bytes.get(5..5 + more)?.iter().try_fold(first, |place, &byte| {
-        (byte & 0xc0 == 0x80).then_some(place << 6 | u64::from(byte & 0x3f))
-    })?;
-    let mut at = 5 + more;
-    let mut next = |count: usize| {
-        at += count;
-        bytes.get(at - count..at).map(number)
-    };
-    let samples = match size {
-        1 => 192,
-        2..=5 => 576 << (size - 2),
-        6 => next(1)? + 1,
-        7 => next(2)? + 1,
-        _ => 256 << (size - 8),
-    };
-    next(match rate {
-        12 => 1,
-        13 | 14 => 2,
-        _ => 0,
-    })?;
-    let check = bytes[..at].iter().fold(0_u8, |check, &byte| {
-        (0..8).fold(check ^ byte, |check, _| check << 1 ^ if check & 0x80 == 0 { 0 } else { 7 })
-    });
-    let is_variable = head[1] & 1 == 1;
-    let start = if is_variable { place } else { place * block };
-    (bytes.get(at) == Some(&check)).then_some(start + samples)
-}
-
 /// The first frame of many MP3 files says how many there are. More of them than announced is a
 /// file made of several ones, and is whole.
 fn announces_more(file: &File, start: u64, sound: &Sound) -> io::Result<bool> {
     if sound.codec != "mp3" || sound.sample_rate <= 0 {
         return Ok(false);
     }
-    let head = read(file, start, 4096)?;
+    let head = read_at(file, start, 4096)?;
     let find = |mark: &[u8]| head.windows(4).position(|bytes| bytes == mark);
     let place = match find(b"Xing").or_else(|| find(b"Info")) {
         Some(at) => head.get(at + 7).filter(|flags| **flags & 1 == 1).map(|_| at + 8),
@@ -205,6 +133,7 @@ mod tests {
     const VBR: &[u8] = include_bytes!("../../../tests/fixtures/vbr.mp3");
     const M4B: &[u8] = include_bytes!("../../../tests/fixtures/chapters.m4b");
     const FLAC: &[u8] = include_bytes!("../../../tests/fixtures/silence.flac");
+    const FRAGMENTS: &[u8] = include_bytes!("../../../tests/fixtures/fragments.m4b");
     const OPUS: &[u8] = include_bytes!("../../../tests/fixtures/silence.opus");
     const PLAIN: &[u8] = include_bytes!("../../../tests/fixtures/plain.mp3");
 
@@ -221,14 +150,14 @@ mod tests {
     fn a_file_is_whole_up_to_its_end() {
         let dir = TempDir::new().unwrap();
         // How many bytes may be missing without anybody knowing: 4 kB of an MP3 file, for the scan
-        // as well, and the last frame of a FLAC file.
+        // as well.
         for (name, content, unseen) in
-            [("a.mp3", VBR, 4100), ("a.m4b", M4B, 0), ("a.flac", FLAC, 900), ("a.opus", OPUS, 0)]
+            [("a.mp3", VBR, 4100), ("a.m4b", M4B, 0), ("a.opus", OPUS, 0)]
         {
             let path = dir.path().join(name);
             for before in [&b""[..], b"ID3\x04\0\0\0\0\0\x05tags\0"] {
-                // Only these two have ID3 tags at the start.
-                if !before.is_empty() && !matches!(name, "a.mp3" | "a.flac") {
+                // Only this one has ID3 tags at the start.
+                if !before.is_empty() && name != "a.mp3" {
                     continue;
                 }
                 fs::write(&path, [before, content].concat()).unwrap();
@@ -239,6 +168,42 @@ mod tests {
                     file.set_len((before.len() + length) as u64).unwrap();
                     assert!(!is_whole(&path), "{name}: {length}");
                 }
+            }
+        }
+    }
+
+    /// Nothing tells a file that stops just after a frame, or after a fragment, from one that was
+    /// made so. Its duration does.
+    #[test]
+    fn a_file_may_stop_between_two_parts() {
+        let dir = TempDir::new().unwrap();
+        // The last frame starts at 8421, and is the last one as soon as its head is there.
+        let frames = (1..=15).map(|count| 8256 + 11 * count).chain(8429..FLAC.len());
+        // Less than the head of a part after the end of another one.
+        let parts = [786, 826, 934, 974, 1082, 1122, 1230].iter().flat_map(|at| *at..at + 8);
+        // The list of the fragments, at the end, is not sound.
+        let parts = parts.chain(1242..FRAGMENTS.len());
+        for (name, content, ends) in [
+            ("a.flac", FLAC, frames.collect::<Vec<_>>()),
+            ("a.m4b", FRAGMENTS, parts.collect::<Vec<_>>()),
+        ] {
+            let path = dir.path().join(name);
+            for before in [&b""[..], b"ID3\x04\0\0\0\0\0\x05tags\0"] {
+                if !before.is_empty() && name != "a.flac" {
+                    continue;
+                }
+                fs::write(&path, [before, content].concat()).unwrap();
+                assert!(is_whole(&path), "{name}");
+                let file = File::options().write(true).open(&path).unwrap();
+                let mut whole = Vec::new();
+                // Before that, there is no sound yet.
+                for length in (content.len() - 600..content.len()).rev() {
+                    file.set_len((before.len() + length) as u64).unwrap();
+                    if is_whole(&path) {
+                        whole.insert(0, length);
+                    }
+                }
+                assert_eq!(whole, ends, "{name}");
             }
         }
     }

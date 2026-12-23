@@ -211,6 +211,9 @@ What must stay true:
   one that was found: same disk, same number on it, same size, same date, and a real path below the download.
 - **Everything is checked before anything is written.** An error of the disk, a file that is not complete or a stop is
   an error, and is tried again.
+- **A file is broken only when it holds less than it announces.** One that was made through a pipe, in fragments, or
+  cut out of a longer one without being encoded again announces nothing, or the length of another file. The scan
+  measures what it holds (`scan/flac.rs`, `scan/streamed.rs`), and the duration decides, as for an MP3 file.
 - **One sign alone never refuses.** There are three: the name of the release, which was accepted before, its tags and
   its duration. `check.rs` has one table for the last two. The tags may say less than the title, "The Salt Road" for
   "The Salt Road: A Novel", or more behind a mark, "The Salt Road: A Novel [English]". Tags that name another book are
