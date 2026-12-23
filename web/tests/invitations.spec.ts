@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import { addAuthenticator, call, expect, password, setUp, test } from './chapiton.ts';
+import { addAuthenticator, call, expect, goBack, password, setUp, test } from './chapiton.ts';
 
 test.beforeEach(({ chapiton }) => {
 	test.skip(!chapiton.knowsPasskeys, 'this server does not know the invitations');
@@ -14,11 +14,12 @@ test('somebody new, from the link to the home page', async ({ page, chapiton, vi
 	await page.goto('/settings/people');
 	await page.getByRole('button', { name: 'Inviter quelqu’un' }).click();
 	await page.getByLabel('Son nom').fill('Jeanne');
-	await page.getByRole('button', { name: 'Créer le lien' }).click();
+	// Twice, as many people do: one invitation is enough.
+	await page.getByRole('button', { name: 'Créer le lien' }).dblclick();
 	await expect(page.getByRole('heading', { name: 'Le lien pour Jeanne est prêt' })).toBeFocused();
 	const link = await linkOn(page);
 	await page.getByRole('link', { name: 'Personnes' }).click();
-	await expect(page.getByRole('button', { name: 'Annuler Jeanne' })).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Annuler Jeanne' })).toHaveCount(1);
 
 	// The code is nowhere to be seen, even before the server answers, and loading
 	// the page again keeps it.
@@ -41,10 +42,13 @@ test('somebody new, from the link to the home page', async ({ page, chapiton, vi
 	await visitor.getByRole('button', { name: 'Choisir un mot de passe' }).click();
 	await visitor.getByRole('button', { name: 'Créer mon compte' }).click();
 	await expect(visitor.getByRole('heading', { name: 'Accueil' })).toBeVisible();
-	await visitor.goBack();
+	await goBack(visitor);
 	await expect(visitor.getByRole('heading', { name: 'Accueil' })).toBeVisible();
 
 	// Jeanne is not an administrator.
+	await visitor.getByRole('button', { name: 'Jeanne' }).click();
+	await expect(visitor.getByRole('link', { name: 'Ma connexion' })).toBeVisible();
+	await expect(visitor.getByRole('link', { name: 'Réglages du serveur' })).toBeHidden();
 	await visitor.goto('/settings');
 	await expect(
 		visitor.getByRole('heading', { name: 'Cette page n’est pas pour vous' })
