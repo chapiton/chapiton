@@ -7,7 +7,7 @@ RUN pnpm install --frozen-lockfile
 COPY web .
 RUN pnpm build
 
-FROM --platform=$BUILDPLATFORM rust:1.98.1-slim-trixie@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d771ab7 AS rust
+FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS rust
 FROM rust AS rust-amd64
 ENV MACHINE=x86_64
 FROM rust AS rust-arm64
